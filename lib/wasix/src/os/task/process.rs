@@ -183,6 +183,9 @@ pub struct WasiProcessInner {
     pub cleanup_started: bool,
     /// Shared process memory.
     pub memory: Option<MemoryOps>,
+    /// Whether `memory` belongs to another process. A vfork child starts out
+    /// on the memory of its parent until it runs a module of its own.
+    pub memory_inherited: bool,
     /// The snapshot memory significantly reduce the amount of
     /// duplicate entries in the journal for memory that has not changed
     #[cfg(feature = "journal")]
@@ -438,6 +441,7 @@ impl WasiProcess {
                 wakers: Default::default(),
                 cleanup_started: false,
                 memory: Default::default(),
+                memory_inherited: false,
                 waiting: waiting.clone(),
                 #[cfg(feature = "journal")]
                 snapshot_on: Default::default(),
@@ -621,12 +625,25 @@ impl WasiProcess {
     pub fn register_memory(&self, memory: impl Into<MemoryOps>) {
         let mut inner = self.inner.0.lock().unwrap();
         inner.memory = Some(memory.into());
+        inner.memory_inherited = false;
+    }
+
+    /// Registers the shared memory of the parent for a vfork child. The child
+    /// runs on that memory until it runs a module of its own.
+    pub fn inherit_memory(&self, memory: impl Into<MemoryOps>) {
+        let mut inner = self.inner.0.lock().unwrap();
+        inner.memory = Some(memory.into());
+        inner.memory_inherited = true;
     }
 
     /// Fails every atomic wait on the shared memory of this process.
     /// A thread blocked in a wait then traps and ends.
+    /// A memory that belongs to the parent of a vfork child is left alone.
     pub fn disable_atomics(&self) {
         let inner = self.inner.0.lock().unwrap();
+        if inner.memory_inherited {
+            return;
+        }
         if let Some(memory) = &inner.memory {
             if let Err(err) = memory.disable_atomics() {
                 tracing::trace!(
