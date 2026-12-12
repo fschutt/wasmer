@@ -9,7 +9,10 @@
 use std::num::NonZero;
 use std::string::ToString;
 use std::sync::Arc;
-use std::{path::PathBuf, str::FromStr};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "sys")]
@@ -24,10 +27,7 @@ use wasmer::Engine;
 
 /// The file that remembers the features of a module:
 /// `<cache dir>/features/v1/<sha256 of the module>.txt`.
-fn features_file(wasm_bytes: &[u8]) -> PathBuf {
-    let cache_dir = std::env::var_os("WASMER_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| crate::config::DEFAULT_WASMER_CACHE_DIR.clone());
+fn features_file(cache_dir: &Path, wasm_bytes: &[u8]) -> PathBuf {
     cache_dir
         .join("features")
         .join("v1")
@@ -80,11 +80,16 @@ fn features_from_text(text: &str) -> Option<Features> {
 
 /// `Features::detect_from_wasm` validates the whole module, twice. For a large module this takes
 /// seconds on every start. A module that was seen before keeps its features in a file named by
-/// its hash. A missing or malformed file means that the features are detected again.
+/// its hash in the given cache dir. A missing or malformed file means that the features are
+/// detected again. Without a cache dir nothing is remembered.
 fn detect_features_remembered(
     wasm_bytes: &[u8],
+    cache_dir: Option<&Path>,
 ) -> Result<Features, wasmparser::BinaryReaderError> {
-    let file = features_file(wasm_bytes);
+    let Some(cache_dir) = cache_dir else {
+        return Features::detect_from_wasm(wasm_bytes);
+    };
+    let file = features_file(cache_dir, wasm_bytes);
     if let Some(features) = std::fs::read_to_string(&file)
         .ok()
         .and_then(|text| features_from_text(&text))
@@ -380,9 +385,14 @@ impl RuntimeOptions {
         backend.get_engine(target, self)
     }
 
-    pub fn get_engine_for_module(&self, module_contents: &[u8], target: &Target) -> Result<Engine> {
+    pub fn get_engine_for_module(
+        &self,
+        module_contents: &[u8],
+        target: &Target,
+        cache_dir: Option<&Path>,
+    ) -> Result<Engine> {
         let required_features = self
-            .detect_features_from_wasm(module_contents)
+            .detect_features_from_wasm(module_contents, cache_dir)
             .unwrap_or_default();
 
         self.get_engine_for_features(&required_features, target)
@@ -458,16 +468,18 @@ impl RuntimeOptions {
         self.get_features(&features)
     }
 
-    /// Detect features from a WebAssembly module binary.
+    /// Detect features from a WebAssembly module binary. With a cache dir, the features of a
+    /// module that was seen before are read from a file in that dir.
     pub fn detect_features_from_wasm(
         &self,
         wasm_bytes: &[u8],
+        cache_dir: Option<&Path>,
     ) -> Result<Features, wasmparser::BinaryReaderError> {
         if self.features.all {
             return Ok(Features::all());
         }
 
-        let mut features = detect_features_remembered(wasm_bytes)?;
+        let mut features = detect_features_remembered(wasm_bytes, cache_dir)?;
 
         // Merge with user-configured features
         if !self.features.disable_threads {

@@ -290,8 +290,11 @@ impl Run {
             Some(wasm_bytes) => {
                 tracing::info!("Attempting to detect WebAssembly features from binary");
 
-                self.rt
-                    .get_engine_for_module(wasm_bytes, &Target::default())?
+                self.rt.get_engine_for_module(
+                    wasm_bytes,
+                    &Target::default(),
+                    Some(self.env.cache_dir()),
+                )?
             }
             None => {
                 // No WebAssembly file available for analysis, check if we have a webc package
