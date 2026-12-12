@@ -144,7 +144,7 @@ impl BinFactory {
             // is a filesystem lookup: see this method's docs for why a builtin
             // interpreter is out of reach.
             for _ in 0..MAX_SHEBANG_DEPTH {
-                let (resolved_name, executable, identity) = self
+                let (resolved_name, executable, sample) = self
                     .get_executable_for_spawn(name.as_str(), &env)
                     .await?
                     .ok_or_else(|| SpawnError::BinaryNotFound {
@@ -155,11 +155,11 @@ impl BinFactory {
                 match executable {
                     Executable::Wasm(bytes) => {
                         let data = HashedModuleData::new(bytes.clone());
-                        if let Some(identity) = identity {
+                        if let Some(sample) = sample {
                             self.known_executables.write().unwrap().remember(
-                                identity,
+                                sample.identity,
                                 *data.hash(),
-                                unix_now_ns(),
+                                sample.taken_ns,
                             );
                         }
                         commit_script_args(&env, rewritten_args);
@@ -273,7 +273,7 @@ impl BinFactory {
         &self,
         name: &str,
         env: &WasiEnv,
-    ) -> Result<Option<(String, Executable, Option<HostFileIdentity>)>, SpawnError> {
+    ) -> Result<Option<(String, Executable, Option<FileSample>)>, SpawnError> {
         if name.contains('/') {
             let name = if name.starts_with('/') {
                 name.to_string()
@@ -281,7 +281,7 @@ impl BinFactory {
                 env.state.fs.relative_path_to_absolute(name.to_string())
             };
             let executable = self.get_executable_from_wasi_fs(&name, env).await?;
-            return Ok(executable.map(|(executable, identity)| (name, executable, identity)));
+            return Ok(executable.map(|(executable, sample)| (name, executable, sample)));
         }
 
         for directory in executable_search_path(env) {
@@ -295,10 +295,9 @@ impl BinFactory {
             } else {
                 env.state.fs.relative_path_to_absolute(path)
             };
-            if let Some((executable, identity)) =
-                self.get_executable_from_wasi_fs(&path, env).await?
+            if let Some((executable, sample)) = self.get_executable_from_wasi_fs(&path, env).await?
             {
-                return Ok(Some((path, executable, identity)));
+                return Ok(Some((path, executable, sample)));
             }
         }
 
@@ -309,21 +308,21 @@ impl BinFactory {
         &self,
         path: &str,
         env: &WasiEnv,
-    ) -> Result<Option<(Executable, Option<HostFileIdentity>)>, SpawnError> {
+    ) -> Result<Option<(Executable, Option<FileSample>)>, SpawnError> {
         if let Some(binary) = self.local.read().unwrap().get(path).cloned().flatten() {
             return Ok(Some((Executable::BinaryPackage(binary), None)));
         }
 
         let known = Some(&*self.known_executables);
         match load_executable_from_wasi_fs(env, Path::new(path), self.runtime(), known).await {
-            Ok((executable, identity)) => {
+            Ok((executable, sample)) => {
                 if let Executable::BinaryPackage(package) = &executable {
                     self.local
                         .write()
                         .unwrap()
                         .insert(path.to_string(), Some(package.clone()));
                 }
-                Ok(Some((executable, identity)))
+                Ok(Some((executable, sample)))
             }
             // A script whose shebang cannot be used is not a missing file, and
             // continuing the PATH walk would report the wrong error.
@@ -459,7 +458,7 @@ fn script_command(
     (script.interpreter, args)
 }
 
-/// Also returns the identity of the host file that was read, if it is one.
+/// Also returns the sample of the host file that was read, if it is one.
 ///
 /// If `known` holds this file under the same identity, the file is not read and the module comes
 /// from the module cache.
@@ -468,7 +467,7 @@ async fn load_executable_from_filesystem(
     path: &Path,
     rt: &(dyn Runtime + Send + Sync),
     known: Option<&RwLock<KnownExecutables>>,
-) -> Result<(Executable, Option<HostFileIdentity>), anyhow::Error> {
+) -> Result<(Executable, Option<FileSample>), anyhow::Error> {
     let mut f = fs
         .new_open_options()
         .read(true)
@@ -481,19 +480,24 @@ async fn load_executable_from_filesystem(
         return Ok((load_executable_from_buffer(buf, rt).await?, None));
     }
 
-    // Taken from the file that is read below and before it is read, so a change in between leaves
-    // an identity that no later spawn matches.
-    let identity = f.host_identity();
-    if let (Some(identity), Some(known)) = (&identity, known)
-        && let Some(module) = known_module(known, identity, rt).await
+    // The time is taken first, then the identity, both before the file is read. A change after
+    // that leaves an identity that no later spawn matches. `remember` needs this time. The time
+    // after the read and the hash is wrong for it: a file written just before the identity was
+    // taken could look settled by then.
+    let taken_ns = unix_now_ns();
+    let sample = f
+        .host_identity()
+        .map(|identity| FileSample { identity, taken_ns });
+    if let (Some(sample), Some(known)) = (&sample, known)
+        && let Some(module) = known_module(known, &sample.identity, rt).await
     {
-        return Ok((Executable::Module(module), Some(*identity)));
+        return Ok((Executable::Module(module), Some(*sample)));
     }
 
     let mut data = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut data).await.context("Read failed")?;
     let executable = load_executable_from_buffer(OwnedBuffer::from_bytes(data), rt).await?;
-    Ok((executable, identity))
+    Ok((executable, sample))
 }
 
 async fn load_executable_from_wasi_fs(
@@ -501,7 +505,7 @@ async fn load_executable_from_wasi_fs(
     path: &Path,
     rt: &(dyn Runtime + Send + Sync),
     known: Option<&RwLock<KnownExecutables>>,
-) -> Result<(Executable, Option<HostFileIdentity>), anyhow::Error> {
+) -> Result<(Executable, Option<FileSample>), anyhow::Error> {
     // Resolving through the inode tree follows symlinks and reaches a file that
     // only exists in memory, but it sees only what a preopen covers. Without a
     // matching one the virtual root has nothing to offer, so fall back to
@@ -565,6 +569,15 @@ async fn load_executable_from_buffer(
     }
 }
 
+/// The identity of a host file and the time before it was taken, which is also before the file was
+/// read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileSample {
+    identity: HostFileIdentity,
+    /// Nanoseconds since the Unix epoch.
+    taken_ns: i128,
+}
+
 /// The hash of the bytes of each host executable at its last spawn, with the identity of the file
 /// they were read from.
 ///
@@ -576,8 +589,10 @@ struct KnownExecutables {
 }
 
 impl KnownExecutables {
-    /// A file that changed less than this long ago is not remembered. The clock of a file system
-    /// ticks in steps, and a second change within the same step would leave the identity as it was.
+    /// A file that changed less than this long before its identity was taken is not remembered. The
+    /// clock of a file system ticks in steps, and a second change within the same step would leave
+    /// the identity as it was. Once the identity was taken that long after the last change, no
+    /// later change can share its step.
     const SETTLE_NS: i128 = 2_000_000_000;
 
     /// Bounds the memory of an embedder that runs for a long time.
@@ -588,8 +603,10 @@ impl KnownExecutables {
         (known == identity).then_some(*hash)
     }
 
-    fn remember(&mut self, identity: HostFileIdentity, hash: ModuleHash, now_ns: i128) {
-        if now_ns - identity.modified_ns.max(identity.changed_ns) <= Self::SETTLE_NS {
+    /// `taken_ns` is the time before the identity was taken, not the time of this call: the file is
+    /// read and hashed in between, and that can take longer than the settling time.
+    fn remember(&mut self, identity: HostFileIdentity, hash: ModuleHash, taken_ns: i128) {
+        if taken_ns - identity.modified_ns.max(identity.changed_ns) <= Self::SETTLE_NS {
             return;
         }
         let key = (identity.device, identity.inode);
@@ -1081,7 +1098,9 @@ mod tests {
         use super::SECOND;
         use crate::{
             WasiEnv, WasiEnvBuilder,
-            bin_factory::{Executable, KnownExecutables, load_executable_from_wasi_fs},
+            bin_factory::{
+                Executable, KnownExecutables, load_executable_from_wasi_fs, unix_now_ns,
+            },
         };
 
         /// A WebAssembly module without contents, and the same length with another byte.
@@ -1144,7 +1163,7 @@ mod tests {
                     .await
                     .unwrap();
             assert!(matches!(executable, Executable::Module(_)), "seen before");
-            assert_eq!(found, Some(file));
+            assert_eq!(found.map(|sample| sample.identity), Some(file));
 
             // In place, with the same length: the times are another.
             tick();
@@ -1209,7 +1228,7 @@ mod tests {
             .unwrap();
 
             assert!(matches!(executable, Executable::Wasm(_)));
-            assert_eq!(found, Some(file));
+            assert_eq!(found.map(|sample| sample.identity), Some(file));
             assert_eq!(known.read().unwrap().lookup(&file), None, "forgotten");
         }
 
@@ -1241,6 +1260,46 @@ mod tests {
                 known.read().unwrap().by_file.len(),
                 1,
                 "unchanged for 2.1 s"
+            );
+        }
+
+        #[tokio::test]
+        async fn the_time_of_a_sample_is_from_before_the_file_is_read() {
+            let temp = TempDir::new().unwrap();
+            std::fs::write(temp.path().join("tool.wasm"), EMPTY_MODULE).unwrap();
+            let env = env_on(temp.path());
+            let known = RwLock::new(KnownExecutables::default());
+            let before = unix_now_ns();
+
+            let (_, sample) = load_executable_from_wasi_fs(
+                &env,
+                Path::new("/tool.wasm"),
+                env.runtime(),
+                Some(&known),
+            )
+            .await
+            .unwrap();
+            let sample = sample.expect("a host file has a sample");
+            let after = unix_now_ns();
+            assert!((before..=after).contains(&sample.taken_ns));
+            assert_eq!(sample.identity, identity_of(&env, "/tool.wasm"));
+
+            // The file was written a moment before the sample. Say the read and the hash took
+            // two seconds. The time of the sample decides, not the time of the call.
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            let hash = ModuleHash::new(EMPTY_MODULE);
+            let mut late = KnownExecutables::default();
+            late.remember(sample.identity, hash, unix_now_ns());
+            assert!(
+                late.lookup(&sample.identity).is_some(),
+                "the time of the call is later than the settling time"
+            );
+            let mut known = KnownExecutables::default();
+            known.remember(sample.identity, hash, sample.taken_ns);
+            assert_eq!(
+                known.lookup(&sample.identity),
+                None,
+                "the file had changed less than two seconds before the sample"
             );
         }
 
