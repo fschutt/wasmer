@@ -26,56 +26,103 @@ use wasmer_compiler::{CompilerConfig, Debugger};
 use wasmer::Engine;
 
 /// The file that remembers the features of a module:
-/// `<cache dir>/features/v1/<sha256 of the module>.txt`.
+/// `<cache dir>/features/v1-<wasmer version>/<sha256 of the module>.txt`.
+/// The version of Wasmer is in the folder name, so a later release never reads an answer that
+/// an earlier release gave.
 fn features_file(cache_dir: &Path, wasm_bytes: &[u8]) -> PathBuf {
     cache_dir
         .join("features")
-        .join("v1")
+        .join(concat!("v1-", env!("CARGO_PKG_VERSION")))
         .join(format!("{}.txt", wasmer_types::ModuleHash::new(wasm_bytes)))
 }
 
-fn features_to_text(f: &Features) -> String {
+fn features_to_text(features: &Features) -> String {
+    let Features {
+        threads,
+        reference_types,
+        simd,
+        bulk_memory,
+        multi_value,
+        tail_call,
+        module_linking,
+        multi_memory,
+        _memory64,
+        exceptions,
+        relaxed_simd,
+        extended_const,
+        wide_arithmetic,
+    } = features;
     [
-        f.threads,
-        f.reference_types,
-        f.simd,
-        f.bulk_memory,
-        f.multi_value,
-        f.tail_call,
-        f.module_linking,
-        f.multi_memory,
-        f._memory64,
-        f.exceptions,
-        f.relaxed_simd,
-        f.extended_const,
-        f.wide_arithmetic,
+        threads,
+        reference_types,
+        simd,
+        bulk_memory,
+        multi_value,
+        tail_call,
+        module_linking,
+        multi_memory,
+        _memory64,
+        exceptions,
+        relaxed_simd,
+        extended_const,
+        wide_arithmetic,
     ]
-    .iter()
-    .map(|b| if *b { '1' } else { '0' })
+    .into_iter()
+    .map(|enabled| if *enabled { '1' } else { '0' })
     .collect()
 }
 
 fn features_from_text(text: &str) -> Option<Features> {
-    let t = text.trim();
-    if t.len() != 13 || !t.chars().all(|c| c == '0' || c == '1') {
+    let text = text.trim();
+    if text.len() != 13 || !text.chars().all(|c| c == '0' || c == '1') {
         return None;
     }
-    let b: Vec<bool> = t.chars().map(|c| c == '1').collect();
-    let mut f = Features::default();
-    f.threads = b[0];
-    f.reference_types = b[1];
-    f.simd = b[2];
-    f.bulk_memory = b[3];
-    f.multi_value = b[4];
-    f.tail_call = b[5];
-    f.module_linking = b[6];
-    f.multi_memory = b[7];
-    f._memory64 = b[8];
-    f.exceptions = b[9];
-    f.relaxed_simd = b[10];
-    f.extended_const = b[11];
-    f.wide_arithmetic = b[12];
-    Some(f)
+    let mut flags = text.chars().map(|c| c == '1');
+    let mut next = || flags.next().unwrap_or(false);
+    Some(Features {
+        threads: next(),
+        reference_types: next(),
+        simd: next(),
+        bulk_memory: next(),
+        multi_value: next(),
+        tail_call: next(),
+        module_linking: next(),
+        multi_memory: next(),
+        _memory64: next(),
+        exceptions: next(),
+        relaxed_simd: next(),
+        extended_const: next(),
+        wide_arithmetic: next(),
+    })
+}
+
+/// Reads a features file. Only a regular file is read, and at most 64 bytes of it. The check is
+/// made on the open file, so a link that is changed in between does not matter.
+fn read_features_file(file: &Path) -> Option<Features> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text).ok()?;
+    features_from_text(&text)
+}
+
+/// Writes a features file under a random name that only this process can read, and then renames
+/// it. A second process never reads half a file, and a link at a guessed name is never followed.
+fn write_features_file(file: &Path, features: &Features) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = file
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the features file has no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(features_to_text(features).as_bytes())?;
+    temporary.persist(file).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// `Features::detect_from_wasm` validates the whole module, twice. For a large module this takes
@@ -90,21 +137,12 @@ fn detect_features_remembered(
         return Features::detect_from_wasm(wasm_bytes);
     };
     let file = features_file(cache_dir, wasm_bytes);
-    if let Some(features) = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|text| features_from_text(&text))
-    {
+    if let Some(features) = read_features_file(&file) {
         return Ok(features);
     }
     let features = Features::detect_from_wasm(wasm_bytes)?;
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // Written under another name first, so that a second process never reads half a file.
-    let tmp = file.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, features_to_text(&features)).is_ok() {
-        let _ = std::fs::rename(&tmp, &file);
-    }
+    // A failed write is ignored: the next start detects the features again.
+    let _ = write_features_file(&file, &features);
     Ok(features)
 }
 
@@ -884,5 +922,80 @@ impl std::fmt::Display for BackendType {
                 Self::Headless => "headless",
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod features_remembered_tests {
+    use super::*;
+
+    const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0";
+    const ALL_ENABLED: &str = "1111111111111";
+
+    #[test]
+    fn the_text_of_features_reads_back() {
+        for features in [Features::all(), Features::new(), Features::default()] {
+            assert_eq!(
+                features_from_text(&features_to_text(&features)),
+                Some(features)
+            );
+        }
+    }
+
+    #[test]
+    fn text_of_the_wrong_length_or_with_another_character_is_refused() {
+        assert_eq!(features_from_text(""), None);
+        assert_eq!(features_from_text("111111111111"), None);
+        assert_eq!(features_from_text("11111111111111"), None);
+        assert_eq!(features_from_text("111111111111x"), None);
+        assert_eq!(features_from_text("11111111111 1"), None);
+    }
+
+    #[test]
+    fn a_module_is_detected_once_and_then_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = features_file(dir.path(), EMPTY_MODULE);
+        assert!(!file.exists());
+
+        let detected = detect_features_remembered(EMPTY_MODULE, Some(dir.path())).unwrap();
+        assert_eq!(detected, Features::detect_from_wasm(EMPTY_MODULE).unwrap());
+        assert!(file.is_file());
+
+        // The second call reads the file, so a changed file changes the answer.
+        std::fs::write(&file, ALL_ENABLED).unwrap();
+        let remembered = detect_features_remembered(EMPTY_MODULE, Some(dir.path())).unwrap();
+        assert_eq!(remembered, features_from_text(ALL_ENABLED).unwrap());
+    }
+
+    #[test]
+    fn nothing_is_remembered_without_a_cache_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        detect_features_remembered(EMPTY_MODULE, None).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_at_the_path_of_the_file_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = features_file(dir.path(), EMPTY_MODULE);
+        std::fs::create_dir_all(&file).unwrap();
+
+        let detected = detect_features_remembered(EMPTY_MODULE, Some(dir.path())).unwrap();
+
+        assert_eq!(detected, Features::detect_from_wasm(EMPTY_MODULE).unwrap());
+        assert!(file.is_dir());
+    }
+
+    #[test]
+    fn a_file_that_is_too_long_is_ignored_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = features_file(dir.path(), EMPTY_MODULE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "1".repeat(4096)).unwrap();
+
+        let detected = detect_features_remembered(EMPTY_MODULE, Some(dir.path())).unwrap();
+
+        assert_eq!(detected, Features::detect_from_wasm(EMPTY_MODULE).unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap().len(), 13);
     }
 }
