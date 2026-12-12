@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::Context;
 use shared_buffer::OwnedBuffer;
-use virtual_fs::{AsyncReadExt, FileSystem};
-use wasmer::FunctionEnvMut;
+use virtual_fs::{AsyncReadExt, FileSystem, HostFileIdentity};
+use wasmer::{FunctionEnvMut, Module};
 use wasmer_package::utils::from_bytes;
+use wasmer_types::ModuleHash;
 
 mod binary_package;
 mod exec;
@@ -39,6 +40,7 @@ pub struct BinFactory {
     pub(crate) commands: Commands,
     runtime: Arc<dyn Runtime + Send + Sync + 'static>,
     pub(crate) local: Arc<RwLock<HashMap<String, Option<CommandBinaryPackage>>>>,
+    known_executables: Arc<RwLock<KnownExecutables>>,
 }
 
 impl BinFactory {
@@ -47,6 +49,7 @@ impl BinFactory {
             commands: Commands::new_with_builtins(runtime.clone()),
             runtime,
             local: Arc::new(RwLock::new(HashMap::new())),
+            known_executables: Arc::new(RwLock::new(KnownExecutables::default())),
         }
     }
 
@@ -102,7 +105,7 @@ impl BinFactory {
         self.get_executable(name, fs)
             .await
             .and_then(|executable| match executable {
-                Executable::Wasm(_) | Executable::Script(_) => None,
+                Executable::Wasm(_) | Executable::Module(_) | Executable::Script(_) => None,
                 Executable::BinaryPackage(pkg) => Some(pkg),
             })
     }
@@ -141,7 +144,7 @@ impl BinFactory {
             // is a filesystem lookup: see this method's docs for why a builtin
             // interpreter is out of reach.
             for _ in 0..MAX_SHEBANG_DEPTH {
-                let (resolved_name, executable) = self
+                let (resolved_name, executable, identity) = self
                     .get_executable_for_spawn(name.as_str(), &env)
                     .await?
                     .ok_or_else(|| SpawnError::BinaryNotFound {
@@ -152,8 +155,19 @@ impl BinFactory {
                 match executable {
                     Executable::Wasm(bytes) => {
                         let data = HashedModuleData::new(bytes.clone());
+                        if let Some(identity) = identity {
+                            self.known_executables.write().unwrap().remember(
+                                identity,
+                                *data.hash(),
+                                unix_now_ns(),
+                            );
+                        }
                         commit_script_args(&env, rewritten_args);
                         return spawn_exec_wasm(data, name.as_str(), env, &self.runtime).await;
+                    }
+                    Executable::Module(module) => {
+                        commit_script_args(&env, rewritten_args);
+                        return spawn_exec_module(module, env, &self.runtime);
                     }
                     Executable::BinaryPackage(pkg) => {
                         {
@@ -232,8 +246,8 @@ impl BinFactory {
         if name.starts_with('/')
             && let Some(fs) = fs
         {
-            match load_executable_from_filesystem(fs, name.as_ref(), self.runtime()).await {
-                Ok(executable) => {
+            match load_executable_from_filesystem(fs, name.as_ref(), self.runtime(), None).await {
+                Ok((executable, _)) => {
                     if let Executable::BinaryPackage(pkg) = &executable {
                         cache.insert(name, Some(pkg.clone()));
                     }
@@ -259,7 +273,7 @@ impl BinFactory {
         &self,
         name: &str,
         env: &WasiEnv,
-    ) -> Result<Option<(String, Executable)>, SpawnError> {
+    ) -> Result<Option<(String, Executable, Option<HostFileIdentity>)>, SpawnError> {
         if name.contains('/') {
             let name = if name.starts_with('/') {
                 name.to_string()
@@ -267,7 +281,7 @@ impl BinFactory {
                 env.state.fs.relative_path_to_absolute(name.to_string())
             };
             let executable = self.get_executable_from_wasi_fs(&name, env).await?;
-            return Ok(executable.map(|executable| (name, executable)));
+            return Ok(executable.map(|(executable, identity)| (name, executable, identity)));
         }
 
         for directory in executable_search_path(env) {
@@ -281,8 +295,10 @@ impl BinFactory {
             } else {
                 env.state.fs.relative_path_to_absolute(path)
             };
-            if let Some(executable) = self.get_executable_from_wasi_fs(&path, env).await? {
-                return Ok(Some((path, executable)));
+            if let Some((executable, identity)) =
+                self.get_executable_from_wasi_fs(&path, env).await?
+            {
+                return Ok(Some((path, executable, identity)));
             }
         }
 
@@ -293,20 +309,21 @@ impl BinFactory {
         &self,
         path: &str,
         env: &WasiEnv,
-    ) -> Result<Option<Executable>, SpawnError> {
+    ) -> Result<Option<(Executable, Option<HostFileIdentity>)>, SpawnError> {
         if let Some(binary) = self.local.read().unwrap().get(path).cloned().flatten() {
-            return Ok(Some(Executable::BinaryPackage(binary)));
+            return Ok(Some((Executable::BinaryPackage(binary), None)));
         }
 
-        match load_executable_from_wasi_fs(env, Path::new(path), self.runtime()).await {
-            Ok(executable) => {
+        let known = Some(&*self.known_executables);
+        match load_executable_from_wasi_fs(env, Path::new(path), self.runtime(), known).await {
+            Ok((executable, identity)) => {
                 if let Executable::BinaryPackage(package) = &executable {
                     self.local
                         .write()
                         .unwrap()
                         .insert(path.to_string(), Some(package.clone()));
                 }
-                Ok(Some(executable))
+                Ok(Some((executable, identity)))
             }
             // A script whose shebang cannot be used is not a missing file, and
             // continuing the PATH walk would report the wrong error.
@@ -343,6 +360,8 @@ fn executable_search_path(env: &WasiEnv) -> Vec<String> {
 
 pub enum Executable {
     Wasm(OwnedBuffer),
+    /// The module of a host file that was spawned before and has not changed since. The file was not read.
+    Module(Module),
     BinaryPackage(CommandBinaryPackage),
     Script(Shebang),
 }
@@ -440,11 +459,16 @@ fn script_command(
     (script.interpreter, args)
 }
 
+/// Also returns the identity of the host file that was read, if it is one.
+///
+/// If `known` holds this file under the same identity, the file is not read and the module comes
+/// from the module cache.
 async fn load_executable_from_filesystem(
     fs: &dyn FileSystem,
     path: &Path,
     rt: &(dyn Runtime + Send + Sync),
-) -> Result<Executable, anyhow::Error> {
+    known: Option<&RwLock<KnownExecutables>>,
+) -> Result<(Executable, Option<HostFileIdentity>), anyhow::Error> {
     let mut f = fs
         .new_open_options()
         .read(true)
@@ -454,19 +478,30 @@ async fn load_executable_from_filesystem(
     // Fast path if the file is fully available in memory. This prevents a
     // redundant copy and keeps executable classification in one place.
     if let Some(buf) = f.as_owned_buffer() {
-        load_executable_from_buffer(buf, rt).await
-    } else {
-        let mut data = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut data).await.context("Read failed")?;
-        load_executable_from_buffer(OwnedBuffer::from_bytes(data), rt).await
+        return Ok((load_executable_from_buffer(buf, rt).await?, None));
     }
+
+    // Taken from the file that is read below and before it is read, so a change in between leaves
+    // an identity that no later spawn matches.
+    let identity = f.host_identity();
+    if let (Some(identity), Some(known)) = (&identity, known)
+        && let Some(module) = known_module(known, identity, rt).await
+    {
+        return Ok((Executable::Module(module), Some(*identity)));
+    }
+
+    let mut data = Vec::with_capacity(f.size() as usize);
+    f.read_to_end(&mut data).await.context("Read failed")?;
+    let executable = load_executable_from_buffer(OwnedBuffer::from_bytes(data), rt).await?;
+    Ok((executable, identity))
 }
 
 async fn load_executable_from_wasi_fs(
     env: &WasiEnv,
     path: &Path,
     rt: &(dyn Runtime + Send + Sync),
-) -> Result<Executable, anyhow::Error> {
+    known: Option<&RwLock<KnownExecutables>>,
+) -> Result<(Executable, Option<HostFileIdentity>), anyhow::Error> {
     // Resolving through the inode tree follows symlinks and reaches a file that
     // only exists in memory, but it sees only what a preopen covers. Without a
     // matching one the virtual root has nothing to offer, so fall back to
@@ -485,7 +520,7 @@ async fn load_executable_from_wasi_fs(
                 path = path.to_string_lossy().as_ref(),
                 "Unable to resolve executable through the preopens",
             );
-            return load_executable_from_filesystem(env.fs_root(), path, rt).await;
+            return load_executable_from_filesystem(env.fs_root(), path, rt, known).await;
         }
     };
 
@@ -503,9 +538,9 @@ async fn load_executable_from_wasi_fs(
     };
 
     if let Some(buffer) = buffer {
-        load_executable_from_buffer(buffer, rt).await
+        Ok((load_executable_from_buffer(buffer, rt).await?, None))
     } else {
-        load_executable_from_filesystem(&env.state.fs.root_fs, &backing_path, rt).await
+        load_executable_from_filesystem(&env.state.fs.root_fs, &backing_path, rt, known).await
     }
 }
 
@@ -530,17 +565,80 @@ async fn load_executable_from_buffer(
     }
 }
 
+/// The hash of the bytes of each host executable at its last spawn, with the identity of the file
+/// they were read from.
+///
+/// A file that is spawned again with the same identity holds the same bytes. Its module is then
+/// asked of the module cache by the remembered hash, and the file is neither read nor hashed again.
+#[derive(Debug, Default)]
+struct KnownExecutables {
+    by_file: HashMap<(u64, u64), (HostFileIdentity, ModuleHash)>,
+}
+
+impl KnownExecutables {
+    /// A file that changed less than this long ago is not remembered. The clock of a file system
+    /// ticks in steps, and a second change within the same step would leave the identity as it was.
+    const SETTLE_NS: i128 = 2_000_000_000;
+
+    /// Bounds the memory of an embedder that runs for a long time.
+    const MAX_FILES: usize = 1024;
+
+    fn lookup(&self, identity: &HostFileIdentity) -> Option<ModuleHash> {
+        let (known, hash) = self.by_file.get(&(identity.device, identity.inode))?;
+        (known == identity).then_some(*hash)
+    }
+
+    fn remember(&mut self, identity: HostFileIdentity, hash: ModuleHash, now_ns: i128) {
+        if now_ns - identity.modified_ns.max(identity.changed_ns) <= Self::SETTLE_NS {
+            return;
+        }
+        let key = (identity.device, identity.inode);
+        if self.by_file.len() >= Self::MAX_FILES && !self.by_file.contains_key(&key) {
+            self.by_file.clear();
+        }
+        self.by_file.insert(key, (identity, hash));
+    }
+
+    fn forget(&mut self, identity: &HostFileIdentity) {
+        self.by_file.remove(&(identity.device, identity.inode));
+    }
+}
+
+/// The module of a file that was spawned before and has not changed since, if the module cache
+/// still holds it.
+async fn known_module(
+    known: &RwLock<KnownExecutables>,
+    identity: &HostFileIdentity,
+    rt: &(dyn Runtime + Send + Sync),
+) -> Option<Module> {
+    let hash = known.read().unwrap().lookup(identity)?;
+    match rt.module_cache().load(hash, &rt.engine()).await {
+        Ok(module) => Some(module),
+        Err(_) => {
+            known.write().unwrap().forget(identity);
+            None
+        }
+    }
+}
+
+fn unix_now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i128)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::Path, sync::Arc};
 
-    use virtual_fs::{AsyncWriteExt, FileSystem};
+    use virtual_fs::{AsyncWriteExt, FileSystem, HostFileIdentity};
     use wasmer::Engine;
+    use wasmer_types::ModuleHash;
     use wasmer_wasix_types::wasi::Errno;
 
     use super::{
-        Executable, MAX_SHEBANG_LINE, Shebang, ShebangLine, load_executable_from_wasi_fs,
-        parse_shebang, script_command,
+        Executable, KnownExecutables, MAX_SHEBANG_LINE, Shebang, ShebangLine,
+        load_executable_from_wasi_fs, parse_shebang, script_command,
     };
     use crate::{SpawnError, VIRTUAL_ROOT_FD, WasiEnvBuilder};
 
@@ -696,9 +794,10 @@ mod tests {
         fs.create_symlink(Path::new("../pkg/next"), Path::new("/bin/next"))
             .unwrap();
 
-        let executable = load_executable_from_wasi_fs(&env, Path::new("/bin/next"), env.runtime())
-            .await
-            .unwrap();
+        let (executable, _) =
+            load_executable_from_wasi_fs(&env, Path::new("/bin/next"), env.runtime(), None)
+                .await
+                .unwrap();
         assert!(matches!(executable, Executable::Script(_)));
     }
 
@@ -734,9 +833,10 @@ mod tests {
             "the preopens should not cover this path, or the test proves nothing"
         );
 
-        let executable = load_executable_from_wasi_fs(&env, Path::new("/bin/tool"), env.runtime())
-            .await
-            .unwrap();
+        let (executable, _) =
+            load_executable_from_wasi_fs(&env, Path::new("/bin/tool"), env.runtime(), None)
+                .await
+                .unwrap();
         assert!(matches!(executable, Executable::Script(_)));
     }
 
@@ -849,16 +949,322 @@ mod tests {
             .unwrap();
 
         assert!(
-            load_executable_from_wasi_fs(&env, Path::new("/bin/tool"), env.runtime())
+            load_executable_from_wasi_fs(&env, Path::new("/bin/tool"), env.runtime(), None)
                 .await
                 .is_err()
         );
 
         // The file the link points at is reachable directly, so only the
         // symlink hop is what fails.
-        let executable = load_executable_from_wasi_fs(&env, Path::new("/pkg/tool"), env.runtime())
+        let (executable, _) =
+            load_executable_from_wasi_fs(&env, Path::new("/pkg/tool"), env.runtime(), None)
+                .await
+                .unwrap();
+        assert!(matches!(executable, Executable::Script(_)));
+    }
+
+    const SECOND: i128 = 1_000_000_000;
+
+    fn identity(inode: u64, modified_ns: i128) -> HostFileIdentity {
+        HostFileIdentity {
+            device: 1,
+            inode,
+            len: 10,
+            modified_ns,
+            changed_ns: modified_ns,
+        }
+    }
+
+    #[test]
+    fn a_file_that_was_spawned_before_is_known() {
+        let file = identity(7, 0);
+        let hash = ModuleHash::new(b"module");
+        let mut known = KnownExecutables::default();
+
+        assert_eq!(known.lookup(&file), None);
+        known.remember(file, hash, 10 * SECOND);
+        assert_eq!(known.lookup(&file), Some(hash));
+        assert_eq!(known.lookup(&identity(8, 0)), None, "another file");
+    }
+
+    #[test]
+    fn a_file_with_another_identity_is_not_known() {
+        let file = identity(7, 0);
+        let mut known = KnownExecutables::default();
+        known.remember(file, ModuleHash::new(b"module"), 10 * SECOND);
+
+        for changed in [
+            HostFileIdentity { len: 11, ..file },
+            HostFileIdentity {
+                modified_ns: 1,
+                ..file
+            },
+            HostFileIdentity {
+                changed_ns: 1,
+                ..file
+            },
+            HostFileIdentity { device: 2, ..file },
+        ] {
+            assert_eq!(known.lookup(&changed), None, "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_changed_two_seconds_ago_or_less_is_not_remembered() {
+        let hash = ModuleHash::new(b"module");
+        let modified = identity(7, 0);
+        let changed = HostFileIdentity {
+            changed_ns: 9 * SECOND,
+            ..modified
+        };
+        let future = identity(7, 20 * SECOND);
+
+        for (file, now_ns, remembered) in [
+            (modified, SECOND, false),
+            (modified, 2 * SECOND, false),
+            (modified, 2 * SECOND + 1, true),
+            (modified, 3 * SECOND, true),
+            (changed, 10 * SECOND, false),
+            (changed, 12 * SECOND, true),
+            (future, 10 * SECOND, false),
+        ] {
+            let mut known = KnownExecutables::default();
+            known.remember(file, hash, now_ns);
+            assert_eq!(
+                known.lookup(&file).is_some(),
+                remembered,
+                "{file:?} at {now_ns}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_forgotten_file_is_not_known() {
+        let file = identity(7, 0);
+        let mut known = KnownExecutables::default();
+        known.remember(file, ModuleHash::new(b"module"), 10 * SECOND);
+
+        known.forget(&file);
+
+        assert_eq!(known.lookup(&file), None);
+    }
+
+    #[test]
+    fn the_files_that_are_remembered_are_bounded() {
+        let hash = ModuleHash::new(b"module");
+        let mut known = KnownExecutables::default();
+
+        for inode in 0..2 * KnownExecutables::MAX_FILES as u64 {
+            known.remember(identity(inode, 0), hash, 10 * SECOND);
+            assert!(known.by_file.len() <= KnownExecutables::MAX_FILES);
+        }
+        assert!(
+            known
+                .lookup(&identity(2 * KnownExecutables::MAX_FILES as u64 - 1, 0))
+                .is_some()
+        );
+    }
+
+    #[cfg(all(unix, feature = "host-fs"))]
+    mod host {
+        use std::{
+            path::Path,
+            sync::{Arc, RwLock},
+            time::Duration,
+        };
+
+        use tempfile::TempDir;
+        use virtual_fs::{FileSystem, HostFileIdentity};
+        use wasmer::{Engine, Module};
+        use wasmer_types::ModuleHash;
+
+        use super::SECOND;
+        use crate::{
+            WasiEnv, WasiEnvBuilder,
+            bin_factory::{Executable, KnownExecutables, load_executable_from_wasi_fs},
+        };
+
+        /// A WebAssembly module without contents, and the same length with another byte.
+        const EMPTY_MODULE: &[u8] = b"\0asm\x01\0\0\0\0\x03\x01a\x01";
+        const OTHER_MODULE: &[u8] = b"\0asm\x01\0\0\0\0\x03\x01a\x02";
+
+        fn env_on(dir: &Path) -> WasiEnv {
+            let host = virtual_fs::host_fs::FileSystem::new(tokio::runtime::Handle::current(), dir)
+                .unwrap();
+            let mut builder = WasiEnvBuilder::new("test")
+                .engine(Engine::default())
+                .fs(Arc::new(host) as Arc<dyn FileSystem + Send + Sync>);
+            builder.preopen_vfs_dirs(["/".to_string()]).unwrap();
+            builder.build().unwrap()
+        }
+
+        fn identity_of(env: &WasiEnv, path: &str) -> HostFileIdentity {
+            env.fs_root()
+                .new_open_options()
+                .read(true)
+                .open(Path::new(path))
+                .unwrap()
+                .host_identity()
+                .expect("a host file has an identity")
+        }
+
+        fn tick() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        #[tokio::test]
+        async fn a_file_that_was_spawned_before_comes_from_the_module_cache() {
+            let temp = TempDir::new().unwrap();
+            std::fs::write(temp.path().join("tool.wasm"), EMPTY_MODULE).unwrap();
+            let env = env_on(temp.path());
+            let engine = env.runtime().engine();
+            let module = Module::new(&engine, EMPTY_MODULE).unwrap();
+            let hash = ModuleHash::new(EMPTY_MODULE);
+            env.runtime()
+                .module_cache()
+                .save(hash, &engine, &module)
+                .await
+                .unwrap();
+            let file = identity_of(&env, "/tool.wasm");
+            let known = RwLock::new(KnownExecutables::default());
+            let path = Path::new("/tool.wasm");
+
+            let (executable, _) =
+                load_executable_from_wasi_fs(&env, path, env.runtime(), Some(&known))
+                    .await
+                    .unwrap();
+            assert!(matches!(executable, Executable::Wasm(_)), "not seen yet");
+
+            known
+                .write()
+                .unwrap()
+                .remember(file, hash, file.changed_ns + 10 * SECOND);
+            let (executable, found) =
+                load_executable_from_wasi_fs(&env, path, env.runtime(), Some(&known))
+                    .await
+                    .unwrap();
+            assert!(matches!(executable, Executable::Module(_)), "seen before");
+            assert_eq!(found, Some(file));
+
+            // In place, with the same length: the times are another.
+            tick();
+            std::fs::write(temp.path().join("tool.wasm"), OTHER_MODULE).unwrap();
+            let (executable, _) =
+                load_executable_from_wasi_fs(&env, path, env.runtime(), Some(&known))
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(executable, Executable::Wasm(_)),
+                "written in place"
+            );
+
+            // Renamed over.
+            known
+                .write()
+                .unwrap()
+                .remember(identity_of(&env, "/tool.wasm"), hash, i128::MAX);
+            std::fs::write(temp.path().join("new.wasm"), EMPTY_MODULE).unwrap();
+            std::fs::rename(temp.path().join("new.wasm"), temp.path().join("tool.wasm")).unwrap();
+            let (executable, _) =
+                load_executable_from_wasi_fs(&env, path, env.runtime(), Some(&known))
+                    .await
+                    .unwrap();
+            assert!(matches!(executable, Executable::Wasm(_)), "renamed over");
+
+            // Removed and created again.
+            known
+                .write()
+                .unwrap()
+                .remember(identity_of(&env, "/tool.wasm"), hash, i128::MAX);
+            tick();
+            std::fs::remove_file(temp.path().join("tool.wasm")).unwrap();
+            std::fs::write(temp.path().join("tool.wasm"), EMPTY_MODULE).unwrap();
+            let (executable, _) =
+                load_executable_from_wasi_fs(&env, path, env.runtime(), Some(&known))
+                    .await
+                    .unwrap();
+            assert!(matches!(executable, Executable::Wasm(_)), "created again");
+        }
+
+        #[tokio::test]
+        async fn a_known_file_that_the_module_cache_lost_is_read_again() {
+            let temp = TempDir::new().unwrap();
+            std::fs::write(temp.path().join("tool.wasm"), EMPTY_MODULE).unwrap();
+            let env = env_on(temp.path());
+            let file = identity_of(&env, "/tool.wasm");
+            let known = RwLock::new(KnownExecutables::default());
+            known.write().unwrap().remember(
+                file,
+                ModuleHash::new(EMPTY_MODULE),
+                file.changed_ns + 10 * SECOND,
+            );
+
+            let (executable, found) = load_executable_from_wasi_fs(
+                &env,
+                Path::new("/tool.wasm"),
+                env.runtime(),
+                Some(&known),
+            )
             .await
             .unwrap();
-        assert!(matches!(executable, Executable::Script(_)));
+
+            assert!(matches!(executable, Executable::Wasm(_)));
+            assert_eq!(found, Some(file));
+            assert_eq!(known.read().unwrap().lookup(&file), None, "forgotten");
+        }
+
+        #[tokio::test]
+        async fn a_spawn_remembers_a_file_that_has_not_changed_for_two_seconds() {
+            let temp = TempDir::new().unwrap();
+            std::fs::write(temp.path().join("tool.wasm"), EMPTY_MODULE).unwrap();
+            let env = env_on(temp.path());
+            let known = &env.bin_factory.known_executables;
+
+            // The module has no start function, so the spawn itself may fail.
+            let _ = env
+                .bin_factory
+                .clone()
+                .spawn("/tool.wasm".into(), None, env.clone())
+                .await;
+            assert!(
+                known.read().unwrap().by_file.is_empty(),
+                "written a moment ago"
+            );
+
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            let _ = env
+                .bin_factory
+                .clone()
+                .spawn("/tool.wasm".into(), None, env.clone())
+                .await;
+            assert_eq!(
+                known.read().unwrap().by_file.len(),
+                1,
+                "unchanged for 2.1 s"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_path_that_is_not_a_regular_file_is_not_remembered() {
+            let temp = TempDir::new().unwrap();
+            std::fs::create_dir(temp.path().join("dir")).unwrap();
+            let env = env_on(temp.path());
+
+            let spawned = env
+                .bin_factory
+                .clone()
+                .spawn("/dir".into(), None, env.clone())
+                .await;
+
+            assert!(spawned.is_err());
+            assert!(
+                env.bin_factory
+                    .known_executables
+                    .read()
+                    .unwrap()
+                    .by_file
+                    .is_empty()
+            );
+        }
     }
 }

@@ -341,6 +341,22 @@ impl<'a> OpenOptions<'a> {
     }
 }
 
+/// What names the contents of a file on the host at one moment.
+///
+/// Two equal identities mean the same bytes, unless the file was written twice within one tick of
+/// the clock of the file system. The change time cannot be set by a program, so a file that is
+/// written in place has another identity even when its modification time is put back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostFileIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub len: u64,
+    /// Time of the last modification, in nanoseconds since the Unix epoch.
+    pub modified_ns: i128,
+    /// Time of the last change of the inode, in nanoseconds since the Unix epoch.
+    pub changed_ns: i128,
+}
+
 /// This trait relies on your file closing when it goes out of scope via `Drop`
 pub trait VirtualFile:
     fmt::Debug + AsyncRead + AsyncWrite + AsyncSeek + Unpin + Upcastable + Send
@@ -362,6 +378,12 @@ pub trait VirtualFile:
 
     /// the size of the file in bytes
     fn size(&self) -> u64;
+
+    /// The identity of the file on the host, or `None` for a file that is not a host file.
+    /// Only the host file system on Unix answers.
+    fn host_identity(&self) -> Option<HostFileIdentity> {
+        None
+    }
 
     /// Change the size of the file, if the `new_size` is greater than the current size
     /// the extra bytes will be allocated and zeroed

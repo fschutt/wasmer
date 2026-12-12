@@ -435,6 +435,21 @@ impl VirtualFile for File {
         self.metadata().len()
     }
 
+    #[cfg(unix)]
+    fn host_identity(&self) -> Option<crate::HostFileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = self.inner_std.metadata().ok()?;
+        let nanos = |secs: i64, nsec: i64| i128::from(secs) * 1_000_000_000 + i128::from(nsec);
+        Some(crate::HostFileIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified_ns: nanos(meta.mtime(), meta.mtime_nsec()),
+            changed_ns: nanos(meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         fs::File::set_len(&self.inner_std, new_size).map_err(Into::into)
     }
@@ -1394,5 +1409,123 @@ mod tests {
         if let Some(s) = readdir.next() {
             panic!("next: {s:?}");
         }
+    }
+
+    /// The identity of `/name` as the file system `fs` opens it.
+    #[cfg(unix)]
+    fn identity_of(fs: &FileSystem, name: &str) -> crate::HostFileIdentity {
+        fs.new_open_options()
+            .read(true)
+            .open(Path::new(name))
+            .unwrap()
+            .host_identity()
+            .expect("a host file has an identity")
+    }
+
+    /// Long enough for the clock of any file system to tick.
+    #[cfg(unix)]
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_host_identity_of_an_unchanged_file() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        let first = identity_of(&fs, "/a.txt");
+        tick();
+        assert_eq!(first, identity_of(&fs, "/a.txt"));
+        assert_eq!(first.len, 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_host_identity_of_a_file_written_in_place_with_the_time_put_back() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let before = identity_of(&fs, "/a.txt");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        tick();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &file, b"bbbb").unwrap();
+        file.set_modified(modified).unwrap();
+        let after = identity_of(&fs, "/a.txt");
+
+        assert_eq!(before.inode, after.inode);
+        assert_eq!(before.len, after.len);
+        assert_eq!(before.modified_ns, after.modified_ns, "the time is back");
+        assert!(after.changed_ns > before.changed_ns);
+        assert_ne!(before, after);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_host_identity_of_a_file_written_in_place_with_a_new_time() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let before = identity_of(&fs, "/a.txt");
+
+        tick();
+        std::fs::write(&path, b"bbbb").unwrap();
+        let after = identity_of(&fs, "/a.txt");
+
+        assert_eq!(before.inode, after.inode);
+        assert!(after.modified_ns > before.modified_ns);
+        assert_ne!(before, after);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_host_identity_of_a_file_renamed_over() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"aaaa").unwrap();
+        std::fs::write(temp.path().join("b.txt"), b"bbbb").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let before = identity_of(&fs, "/a.txt");
+
+        std::fs::rename(temp.path().join("b.txt"), temp.path().join("a.txt")).unwrap();
+        let after = identity_of(&fs, "/a.txt");
+
+        assert_ne!(before.inode, after.inode);
+        assert_ne!(before, after);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_host_identity_of_a_file_removed_and_created_again() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("a.txt");
+        std::fs::write(&path, b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let before = identity_of(&fs, "/a.txt");
+
+        tick();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"aaaa").unwrap();
+        let after = identity_of(&fs, "/a.txt");
+
+        // The inode number may be reused. The times are not.
+        assert_ne!(before, after);
+    }
+
+    #[tokio::test]
+    async fn test_host_identity_of_a_file_that_is_not_a_host_file() {
+        let fs = crate::mem_fs::FileSystem::default();
+        let file = fs
+            .new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new("/a.txt"))
+            .unwrap();
+
+        assert_eq!(file.host_identity(), None);
     }
 }
