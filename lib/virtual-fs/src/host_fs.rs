@@ -5,6 +5,7 @@ use crate::{
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
 use std::convert::TryInto;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Seek};
 use std::path::{Component, Path, PathBuf};
@@ -138,25 +139,32 @@ impl crate::FileSystem for FileSystem {
         let mut data = read_dir
             .map(|entry| {
                 let entry = entry?;
+                let full_path = entry.path();
 
-                let path = entry
-                    .path()
+                let path = full_path
                     .strip_prefix(&self.root)
                     .map_err(|_| FsError::InvalidData)?
                     .to_owned();
                 let path = Path::new("/").join(path);
 
-                let metadata = fs::symlink_metadata(entry.path())?;
+                let metadata = fs::symlink_metadata(&full_path)?;
 
-                Ok(DirEntry {
-                    path,
-                    metadata: Ok(metadata.try_into()?),
-                })
+                Ok((
+                    entry.file_name(),
+                    DirEntry {
+                        path,
+                        metadata: Ok(metadata.try_into()?),
+                    },
+                ))
             })
-            .collect::<std::result::Result<Vec<DirEntry>, io::Error>>()
+            .collect::<std::result::Result<Vec<(OsString, DirEntry)>, io::Error>>()
             .map_err::<FsError, _>(Into::into)?;
-        data.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
-        Ok(ReadDir::new(data))
+        // The name comes from the entry of the host. Parsing the path of both sides in every
+        // comparison is slow for a large directory.
+        data.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(ReadDir::new(
+            data.into_iter().map(|(_, entry)| entry).collect(),
+        ))
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
