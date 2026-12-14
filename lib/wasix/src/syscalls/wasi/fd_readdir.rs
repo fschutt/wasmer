@@ -38,8 +38,6 @@ pub fn fd_readdir<M: MemorySize>(
     if !working_dir.inner.rights.contains(Rights::FD_READDIR) {
         return Ok(Errno::Access);
     }
-    let mut buf_idx = 0usize;
-
     let cached = if cookie != 0 {
         let ino = working_dir.inode.ino();
         let cache = state.fs.readdir_cache.lock().unwrap();
@@ -145,41 +143,114 @@ pub fn fd_readdir<M: MemorySize>(
         }
     };
 
-    for (cur_cookie, (entry_path_str, wasi_file_type, ino)) in
+    let packed = pack_dirents(&entries, cookie, buf_len.into());
+    wasi_try_mem_ok!(
+        buf_arr
+            .subslice(0..packed.len() as u64)
+            .write_slice(&packed)
+    );
+    let buf_idx: M::Offset = wasi_try_ok!(packed.len().try_into().map_err(|_| Errno::Overflow));
+    wasi_try_mem_ok!(bufused_ref.write(buf_idx));
+    Ok(Errno::Success)
+}
+
+/// Packs the entries from `cookie` on into at most `buf_len` bytes, as `fd_readdir` returns them:
+/// a header and the name of each entry. The entry that does not fit is cut at the end of the
+/// buffer and nothing follows it.
+fn pack_dirents(entries: &[(String, Filetype, u64)], cookie: u64, buf_len: u64) -> Vec<u8> {
+    let header_len = std::mem::size_of::<Dirent>();
+    let mut out: Vec<u8> = Vec::with_capacity(buf_len.min(16 * 1024) as usize);
+    for (next_cookie, (name, file_type, ino)) in
         (cookie + 1..).zip(entries.iter().skip(cookie as usize))
     {
-        let namlen = entry_path_str.len();
-        trace!("returning dirent for {}", entry_path_str);
         let dirent = Dirent {
-            d_next: cur_cookie,
+            d_next: next_cookie,
             d_ino: *ino,
-            d_namlen: namlen as u32,
-            d_type: *wasi_file_type,
+            d_namlen: name.len() as u32,
+            d_type: *file_type,
         };
-        let dirent_bytes = dirent_to_le_bytes(&dirent);
-        let buf_len: u64 = buf_len.into();
-        let upper_limit = std::cmp::min(
-            (buf_len - buf_idx as u64) as usize,
-            std::mem::size_of::<Dirent>(),
-        );
-        for (i, b) in dirent_bytes.iter().enumerate().take(upper_limit) {
-            wasi_try_mem_ok!(buf_arr.index((i + buf_idx) as u64).write(*b));
-        }
-        buf_idx += upper_limit;
-        if upper_limit != std::mem::size_of::<Dirent>() {
+        let header = dirent_to_le_bytes(&dirent);
+        let room = (buf_len - out.len() as u64) as usize;
+        let take = room.min(header_len);
+        out.extend_from_slice(&header[..take]);
+        if take != header_len {
             break;
         }
-        let upper_limit = std::cmp::min((buf_len - buf_idx as u64) as usize, namlen);
-        for (i, b) in entry_path_str.bytes().take(upper_limit).enumerate() {
-            wasi_try_mem_ok!(buf_arr.index((i + buf_idx) as u64).write(b));
-        }
-        buf_idx += upper_limit;
-        if upper_limit != namlen {
+        let room = (buf_len - out.len() as u64) as usize;
+        let take = room.min(name.len());
+        out.extend_from_slice(&name.as_bytes()[..take]);
+        if take != name.len() {
             break;
         }
     }
+    out
+}
 
-    let buf_idx: M::Offset = wasi_try_ok!(buf_idx.try_into().map_err(|_| Errno::Overflow));
-    wasi_try_mem_ok!(bufused_ref.write(buf_idx));
-    Ok(Errno::Success)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries() -> Vec<(String, Filetype, u64)> {
+        vec![
+            ("a".to_string(), Filetype::Directory, 7),
+            ("bcd".to_string(), Filetype::RegularFile, 9),
+        ]
+    }
+
+    fn header(next: u64, ino: u64, namlen: u32, file_type: Filetype) -> Vec<u8> {
+        dirent_to_le_bytes(&Dirent {
+            d_next: next,
+            d_ino: ino,
+            d_namlen: namlen,
+            d_type: file_type,
+        })
+    }
+
+    #[test]
+    fn packs_every_entry_when_the_buffer_is_big_enough() {
+        let h = std::mem::size_of::<Dirent>();
+        let out = pack_dirents(&entries(), 0, 4096);
+        let mut want = header(1, 7, 1, Filetype::Directory);
+        want.extend_from_slice(b"a");
+        want.extend(header(2, 9, 3, Filetype::RegularFile));
+        want.extend_from_slice(b"bcd");
+        assert_eq!(out.len(), 2 * h + 4);
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn starts_at_the_cookie() {
+        let h = std::mem::size_of::<Dirent>();
+        let out = pack_dirents(&entries(), 1, 4096);
+        let mut want = header(2, 9, 3, Filetype::RegularFile);
+        want.extend_from_slice(b"bcd");
+        assert_eq!(out.len(), h + 3);
+        assert_eq!(out, want);
+        assert!(pack_dirents(&entries(), 2, 4096).is_empty());
+        assert!(pack_dirents(&entries(), 99, 4096).is_empty());
+    }
+
+    #[test]
+    fn cuts_the_header_at_the_end_of_the_buffer() {
+        let full = header(1, 7, 1, Filetype::Directory);
+        let out = pack_dirents(&entries(), 0, 10);
+        assert_eq!(out, full[..10]);
+    }
+
+    #[test]
+    fn cuts_the_name_at_the_end_of_the_buffer() {
+        let h = std::mem::size_of::<Dirent>();
+        let out = pack_dirents(&entries(), 1, h as u64 + 2);
+        let mut want = header(2, 9, 3, Filetype::RegularFile);
+        want.extend_from_slice(b"bc");
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn stops_after_an_exact_fit_and_after_a_buffer_of_zero() {
+        let h = std::mem::size_of::<Dirent>();
+        let out = pack_dirents(&entries(), 0, h as u64 + 1);
+        assert_eq!(out.len(), h + 1);
+        assert!(pack_dirents(&entries(), 0, 0).is_empty());
+    }
 }
