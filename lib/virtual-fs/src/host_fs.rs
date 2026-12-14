@@ -395,6 +395,27 @@ impl File {
 }
 
 #[async_trait::async_trait]
+/// Whether the file system of `file` writes the dirty pages of a file back to its disk, and takes a
+/// write through a shared mapping as a change of the file once a page was written back. A file system
+/// in memory (tmpfs, ramfs) never writes its pages back, and the others are not known to do it.
+#[cfg(target_os = "linux")]
+fn writes_pages_back(file: &fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    const EXT4: u32 = 0xEF53;
+    const XFS: u32 = 0x5846_5342;
+    const BTRFS: u32 = 0x9123_683E;
+    const F2FS: u32 = 0xF2F5_2010;
+
+    // SAFETY: `statfs` is plain data, and the call only writes into it.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return false;
+    }
+    matches!(stat.f_type as u32, EXT4 | XFS | BTRFS | F2FS)
+}
+
 impl VirtualFile for File {
     fn last_accessed(&self) -> u64 {
         self.metadata()
@@ -448,6 +469,11 @@ impl VirtualFile for File {
             modified_ns: nanos(meta.mtime(), meta.mtime_nsec()),
             changed_ns: nanos(meta.ctime(), meta.ctime_nsec()),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle_host_file(&self) -> bool {
+        writes_pages_back(&self.inner_std) && self.inner_std.sync_all().is_ok()
     }
 
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
@@ -1527,5 +1553,142 @@ mod tests {
             .unwrap();
 
         assert_eq!(file.host_identity(), None);
+    }
+
+    /// A shared writable mapping of the file at a path, created here with two zeroed pages.
+    #[cfg(target_os = "linux")]
+    struct Mapped {
+        _file: std::fs::File,
+        base: *mut u8,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Mapped {
+        const LEN: usize = 8192;
+
+        fn new(path: &Path) -> Self {
+            use std::os::unix::io::AsRawFd;
+
+            std::fs::write(path, vec![0u8; Self::LEN]).unwrap();
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .unwrap();
+            // SAFETY: a fresh shared mapping of a file that this test owns.
+            let base = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    Self::LEN,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(base, libc::MAP_FAILED);
+            Mapped {
+                _file: file,
+                base: base as *mut u8,
+            }
+        }
+
+        fn write(&self, value: u8) {
+            // SAFETY: the mapping is `LEN` bytes long and lives as long as `self`.
+            unsafe { self.base.write_volatile(value) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Mapped {
+        fn drop(&mut self) {
+            // SAFETY: the mapping of `new`, not used after this.
+            unsafe { libc::munmap(self.base as *mut libc::c_void, Self::LEN) };
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_a_write_through_a_mapping_moves_the_identity_once_the_file_is_settled() {
+        // The temporary folder of a machine can be a memory file system, which writes nothing back.
+        // The source folder is on a disk.
+        let temp = TempDir::new_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let map = Mapped::new(&temp.path().join("a.bin"));
+        let open = || {
+            fs.new_open_options()
+                .read(true)
+                .open(Path::new("/a.bin"))
+                .unwrap()
+        };
+
+        // The first write faults and sets the time. The page is dirty from then on.
+        tick();
+        map.write(1);
+
+        // Without the barrier, a second write to the dirty page can change the bytes and leave
+        // the identity as it was. The kernel decides, so this is printed and not asserted.
+        tick();
+        let file = open();
+        let unsettled = file.host_identity().unwrap();
+        map.write(2);
+        eprintln!(
+            "settle_host_file: without the barrier the identity changed after a write to a dirty page: {}",
+            unsettled != file.host_identity().unwrap()
+        );
+
+        tick();
+        if !file.settle_host_file() {
+            eprintln!("settle_host_file: the source folder is on a file system without write back");
+            return;
+        }
+        let before = file.host_identity().unwrap();
+        tick();
+        map.write(3);
+        let after = file.host_identity().unwrap();
+
+        assert_eq!(before.inode, after.inode);
+        assert_eq!(before.len, after.len);
+        assert_ne!(before, after, "a write after the barrier has to fault");
+        assert_eq!(std::fs::read(temp.path().join("a.bin")).unwrap()[0], 3);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_a_file_in_memory_is_not_settled() {
+        const TMPFS: u32 = 0x0102_1994;
+        let shm = Path::new("/dev/shm");
+        let Ok(temp) = TempDir::new_in(shm) else {
+            return;
+        };
+        // SAFETY: `statfs` is plain data, and the call only writes into it.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        let cpath = std::ffi::CString::new(temp.path().to_str().unwrap()).unwrap();
+        // SAFETY: a valid, terminated path and a valid pointer.
+        if unsafe { libc::statfs(cpath.as_ptr(), &mut stat) } != 0 || stat.f_type as u32 != TMPFS {
+            return;
+        }
+        std::fs::write(temp.path().join("a.bin"), b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let file = fs
+            .new_open_options()
+            .read(true)
+            .open(Path::new("/a.bin"))
+            .unwrap();
+
+        assert!(!file.settle_host_file());
+    }
+
+    #[tokio::test]
+    async fn test_a_file_that_is_not_a_host_file_is_not_settled() {
+        let fs = crate::mem_fs::FileSystem::default();
+        let file = fs
+            .new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new("/a.txt"))
+            .unwrap();
+
+        assert!(!file.settle_host_file());
     }
 }

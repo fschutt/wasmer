@@ -494,6 +494,13 @@ async fn load_executable_from_filesystem(
         return Ok((Executable::Module(module), Some(*sample)));
     }
 
+    // Only a file that `remember` is going to keep needs the barrier, and it comes before the read.
+    // A program that holds a writable shared mapping of the file can change the bytes without a
+    // change of the identity, as long as the page that it writes to is dirty. After the barrier a
+    // write has to fault again, and a fault moves the modification time. A file on a file system
+    // that cannot promise this is read again at each spawn.
+    let sample = sample.filter(|sample| sample.is_settled() && f.settle_host_file());
+
     let mut data = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut data).await.context("Read failed")?;
     let executable = load_executable_from_buffer(OwnedBuffer::from_bytes(data), rt).await?;
@@ -578,6 +585,13 @@ struct FileSample {
     taken_ns: i128,
 }
 
+impl FileSample {
+    /// Whether the file had not changed for the settling time when the identity was taken.
+    fn is_settled(&self) -> bool {
+        KnownExecutables::is_settled(&self.identity, self.taken_ns)
+    }
+}
+
 /// The hash of the bytes of each host executable at its last spawn, with the identity of the file
 /// they were read from.
 ///
@@ -598,6 +612,10 @@ impl KnownExecutables {
     /// Bounds the memory of an embedder that runs for a long time.
     const MAX_FILES: usize = 1024;
 
+    fn is_settled(identity: &HostFileIdentity, taken_ns: i128) -> bool {
+        taken_ns - identity.modified_ns.max(identity.changed_ns) > Self::SETTLE_NS
+    }
+
     fn lookup(&self, identity: &HostFileIdentity) -> Option<ModuleHash> {
         let (known, hash) = self.by_file.get(&(identity.device, identity.inode))?;
         (known == identity).then_some(*hash)
@@ -606,7 +624,7 @@ impl KnownExecutables {
     /// `taken_ns` is the time before the identity was taken, not the time of this call: the file is
     /// read and hashed in between, and that can take longer than the settling time.
     fn remember(&mut self, identity: HostFileIdentity, hash: ModuleHash, taken_ns: i128) {
-        if taken_ns - identity.modified_ns.max(identity.changed_ns) <= Self::SETTLE_NS {
+        if !Self::is_settled(&identity, taken_ns) {
             return;
         }
         let key = (identity.device, identity.inode);

@@ -385,6 +385,17 @@ pub trait VirtualFile:
         None
     }
 
+    /// Writes the dirty pages of a host file to its disk, and returns whether the file system keeps
+    /// this promise: after the call, a write through a shared mapping of the file moves the modification
+    /// time again, so a file with the same [`HostFileIdentity`] holds the same bytes.
+    ///
+    /// Without it, a program that writes through a mapping that it holds changes the bytes of the file
+    /// and not its identity until the kernel writes the page back, which takes about half a minute. Only
+    /// the host file system on Linux answers, and only for the file systems that write pages back.
+    fn settle_host_file(&self) -> bool {
+        false
+    }
+
     /// Change the size of the file, if the `new_size` is greater than the current size
     /// the extra bytes will be allocated and zeroed
     fn set_len(&mut self, new_size: u64) -> Result<()>;
