@@ -59,7 +59,9 @@ impl Compile {
             bail!("`wasmer compile` only compiles WebAssembly files");
         }
 
-        let engine = self.rt.get_engine_for_module(&module_contents, &target)?;
+        let engine = self
+            .rt
+            .get_engine_for_module(&module_contents, &target, None)?;
 
         let output_filename = self
             .output
