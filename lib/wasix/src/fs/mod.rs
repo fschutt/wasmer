@@ -559,6 +559,9 @@ impl FileSystem for WasiFsRoot {
     }
 }
 
+/// The entries of one directory as `fd_readdir` serves them: name, file type and inode.
+pub(crate) type DirListing = Arc<Vec<(String, Filetype, u64)>>;
+
 /// Warning, modifying these fields directly may cause invariants to break and
 /// should be considered unsafe.  These fields may be made private in a future release
 ///
@@ -578,8 +581,7 @@ pub struct WasiFs {
     /// calls, each continuing at the cookie of the one before, so one listing serves all of them.
     /// A read at cookie 0 makes a new listing and a close of the fd drops it. Each entry holds the
     /// inode of the directory, so that a reused fd number never serves another directory.
-    pub(crate) readdir_cache:
-        Mutex<HashMap<WasiFd, (Inode, std::sync::Arc<Vec<(String, Filetype, u64)>>)>>,
+    pub(crate) readdir_cache: Mutex<HashMap<WasiFd, (Inode, DirListing)>>,
     ephemeral_symlinks: Arc<RwLock<HashMap<PathBuf, EphemeralSymlinkEntry>>>,
     /// Rights each preopen was configured with. Every path operation is capped
     /// by the ceiling of the preopen that owns what it resolves to, however
