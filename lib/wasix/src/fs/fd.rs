@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, atomic::AtomicU64},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, atomic::AtomicU64},
 };
 
 use virtual_fs::{Pipe, PipeRx, PipeTx, VirtualFile};
@@ -11,7 +11,7 @@ use wasmer_wasix_types::wasi::{Fdflags, Fdflagsext, Filestat, Rights};
 use crate::net::socket::InodeSocket;
 use crate::os::epoll::EpollState;
 
-use super::{InodeGuard, InodeWeakGuard, NotificationInner};
+use super::{DirListing, InodeGuard, InodeWeakGuard, NotificationInner};
 
 /// Shared handle to an open [`VirtualFile`].
 pub(crate) type VirtualFileLock = Arc<RwLock<Box<dyn VirtualFile + Send + Sync + 'static>>>;
@@ -36,7 +36,11 @@ pub struct FdInner {
     pub rights_inheriting: Rights,
     pub flags: Fdflags,         // This is file table related flags, not fd flags
     pub offset: Arc<AtomicU64>, // This also belongs in the file table
-    pub fd_flags: Fdflagsext,   // This is the actual FD flags that belongs here
+    /// The listing that `fd_readdir` made at cookie 0, for the calls that continue at a cookie. It belongs
+    /// to the open file description like the offset: a duplicate and a forked process share it, and it
+    /// goes away with the last descriptor that holds it.
+    pub readdir: Arc<Mutex<Option<DirListing>>>,
+    pub fd_flags: Fdflagsext, // This is the actual FD flags that belongs here
 }
 
 impl Fd {

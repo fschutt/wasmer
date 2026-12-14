@@ -564,7 +564,7 @@ impl FileSystem for WasiFsRoot {
 }
 
 /// The entries of one directory as `fd_readdir` serves them: name, file type and inode.
-pub(crate) type DirListing = Arc<Vec<(String, Filetype, u64)>>;
+pub type DirListing = Arc<Vec<(String, Filetype, u64)>>;
 
 /// Warning, modifying these fields directly may cause invariants to break and
 /// should be considered unsafe.  These fields may be made private in a future release
@@ -581,11 +581,6 @@ pub struct WasiFs {
     pub root_fs: WasiFsRoot,
     pub root_inode: InodeGuard,
     pub has_unioned: Mutex<HashSet<PackageId>>,
-    /// Directory listings that `fd_readdir` is reading, by fd. A large directory is read in many
-    /// calls, each continuing at the cookie of the one before, so one listing serves all of them.
-    /// A read at cookie 0 makes a new listing and a close of the fd drops it. Each entry holds the
-    /// inode of the directory, so that a reused fd number never serves another directory.
-    pub(crate) readdir_cache: Mutex<HashMap<WasiFd, (Inode, DirListing)>>,
     ephemeral_symlinks: Arc<RwLock<HashMap<PathBuf, EphemeralSymlinkEntry>>>,
     /// Rights each preopen was configured with. Every path operation is capped
     /// by the ceiling of the preopen that owns what it resolves to, however
@@ -725,7 +720,6 @@ impl WasiFs {
             root_fs: self.root_fs.clone(),
             root_inode: self.root_inode.clone(),
             has_unioned: Mutex::new(self.has_unioned.lock().unwrap().clone()),
-            readdir_cache: Mutex::new(HashMap::new()),
             ephemeral_symlinks: self.ephemeral_symlinks.clone(),
             preopen_ceilings: RwLock::new(self.preopen_ceilings.read().unwrap().clone()),
             init_preopens: self.init_preopens.clone(),
@@ -887,7 +881,6 @@ impl WasiFs {
             root_fs: fs_backing,
             root_inode,
             has_unioned: Mutex::new(HashSet::new()),
-            readdir_cache: Mutex::new(HashMap::new()),
             ephemeral_symlinks: Arc::new(RwLock::new(HashMap::new())),
             preopen_ceilings: RwLock::new(Vec::new()),
             init_preopens: Default::default(),
@@ -2126,6 +2119,7 @@ impl WasiFs {
                 rights_inheriting,
                 flags: fs_flags,
                 offset: Arc::new(AtomicU64::new(0)),
+                readdir: Arc::default(),
                 fd_flags,
             },
             open_flags,
@@ -2195,6 +2189,7 @@ impl WasiFs {
                     rights_inheriting: fd.inner.rights_inheriting,
                     flags: fd.inner.flags,
                     offset: fd.inner.offset.clone(),
+                    readdir: fd.inner.readdir.clone(),
                     fd_flags: match cloexec {
                         None => fd.inner.fd_flags,
                         Some(cloexec) => {
@@ -2232,6 +2227,7 @@ impl WasiFs {
                 rights_inheriting: ALL_RIGHTS,
                 flags: Fdflags::empty(),
                 offset: Arc::new(AtomicU64::new(0)),
+                readdir: Arc::default(),
                 fd_flags: Fdflagsext::empty(),
             },
             open_flags: 0,
@@ -2308,6 +2304,7 @@ impl WasiFs {
             let new_fd_entry = Fd {
                 inner: FdInner {
                     offset: fd_entry.inner.offset.clone(),
+                    readdir: fd_entry.inner.readdir.clone(),
                     // dup2 aliases an existing descriptor; it does not open a
                     // child beneath it. Preserve the descriptor's active
                     // rights just like clone_fd does. In particular, stdio's
@@ -2739,6 +2736,7 @@ impl WasiFs {
                     rights_inheriting: Rights::empty(),
                     flags: fd_flags,
                     offset: Arc::new(AtomicU64::new(0)),
+                    readdir: Arc::default(),
                     fd_flags: Fdflagsext::empty(),
                 },
                 // since we're not calling open on this, we don't need open flags
@@ -2814,7 +2812,6 @@ impl WasiFs {
     ///
     /// Lock order: `fd_map` write, then inode read (never the reverse).
     pub(crate) fn close_fd_and_capture_flush(&self, fd: WasiFd) -> CloseFdOutcome {
-        self.readdir_cache.lock().unwrap().remove(&fd);
         let mut fd_map = self.fd_map.write().unwrap();
         Self::close_fd_locked(&mut fd_map, fd)
     }
@@ -3990,20 +3987,13 @@ mod tests {
 
     /// The listing that `fd_readdir` finds for `fd` when a call continues at a cookie.
     fn listing_of(fs: &WasiFs, fd: WasiFd) -> Option<DirListing> {
-        let ino = fs.get_fd(fd).ok()?.inode.ino();
-        let cache = fs.readdir_cache.lock().unwrap();
-        cache
-            .get(&fd)
-            .filter(|(cached_ino, _)| *cached_ino == ino)
-            .map(|(_, listing)| listing.clone())
+        let held = fs.get_fd(fd).ok()?;
+        held.inner.readdir.lock().unwrap().clone()
     }
 
     /// What `fd_readdir` does with the listing it made for `held`, the descriptor that it read.
-    fn keep_listing(fs: &WasiFs, fd: WasiFd, held: &Fd, listing: DirListing) {
-        fs.readdir_cache
-            .lock()
-            .unwrap()
-            .insert(fd, (held.inode.ino(), listing));
+    fn keep_listing(_fs: &WasiFs, _fd: WasiFd, held: &Fd, listing: DirListing) {
+        *held.inner.readdir.lock().unwrap() = Some(listing);
     }
 
     fn some_listing(names: &[&str]) -> DirListing {

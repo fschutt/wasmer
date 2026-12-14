@@ -39,13 +39,10 @@ pub fn fd_readdir<M: MemorySize>(
     if !working_dir.inner.rights.contains(Rights::FD_READDIR) {
         return Ok(Errno::Access);
     }
+    // The listing belongs to the open file description that `working_dir` holds, so a descriptor
+    // that closes while this call runs takes it along, and a new descriptor never sees it.
     let cached = if cookie != 0 {
-        let ino = working_dir.inode.ino();
-        let cache = state.fs.readdir_cache.lock().unwrap();
-        cache
-            .get(&fd)
-            .filter(|(cached_ino, _)| *cached_ino == ino)
-            .map(|(_, listing)| listing.clone())
+        working_dir.inner.readdir.lock().unwrap().clone()
     } else {
         None
     };
@@ -97,12 +94,7 @@ pub fn fd_readdir<M: MemorySize>(
                     entry_vec.push(("..".to_string(), Filetype::Directory, 0));
                     entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
                     let listing = std::sync::Arc::new(entry_vec);
-                    state
-                        .fs
-                        .readdir_cache
-                        .lock()
-                        .unwrap()
-                        .insert(fd, (working_dir.inode.ino(), listing.clone()));
+                    *working_dir.inner.readdir.lock().unwrap() = Some(listing.clone());
                     listing
                 }
             }
