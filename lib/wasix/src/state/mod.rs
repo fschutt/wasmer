@@ -168,13 +168,13 @@ impl WasiState {
 
 // Implementations of direct to FS calls so that we can easily change their implementation
 impl WasiState {
-    pub(crate) fn fs_read_dir<P: AsRef<Path>>(
+    pub(crate) fn fs_list_dir<P: AsRef<Path>>(
         &self,
         path: P,
-    ) -> Result<virtual_fs::ReadDir, Errno> {
+    ) -> Result<Vec<virtual_fs::ListedEntry>, Errno> {
         self.fs
             .root_fs
-            .read_dir(path.as_ref())
+            .list_dir(path.as_ref())
             .map_err(fs_error_into_wasi_err)
     }
 
