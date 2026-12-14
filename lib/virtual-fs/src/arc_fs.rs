@@ -30,6 +30,10 @@ impl FileSystem for ArcFileSystem {
         self.fs.read_dir(path)
     }
 
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        self.fs.list_dir(path)
+    }
+
     fn create_dir(&self, path: &Path) -> Result<()> {
         self.fs.create_dir(path)
     }
