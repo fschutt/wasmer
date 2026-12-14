@@ -31,7 +31,7 @@ impl Validate {
 
         let engine = self
             .rt
-            .get_engine_for_module(&module_contents, &Target::default())?;
+            .get_engine_for_module(&module_contents, &Target::default(), None)?;
         Module::validate(&engine, &module_contents)?;
         eprintln!("Validation passed for `{}`.", self.path.display());
         Ok(())
