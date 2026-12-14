@@ -495,11 +495,12 @@ async fn load_executable_from_filesystem(
     }
 
     // Only a file that `remember` is going to keep needs the barrier, and it comes before the read.
+    // A sample of a file that changed a moment ago is returned as it is. `remember` drops it.
     // A program that holds a writable shared mapping of the file can change the bytes without a
     // change of the identity, as long as the page that it writes to is dirty. After the barrier a
     // write has to fault again, and a fault moves the modification time. A file on a file system
-    // that cannot promise this is read again at each spawn.
-    let sample = sample.filter(|sample| sample.is_settled() && f.settle_host_file());
+    // that cannot promise this loses its sample, and it is read again at each spawn.
+    let sample = sample.filter(|sample| !sample.is_settled() || f.settle_host_file());
 
     let mut data = Vec::with_capacity(f.size() as usize);
     f.read_to_end(&mut data).await.context("Read failed")?;
