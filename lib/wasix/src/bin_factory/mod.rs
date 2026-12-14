@@ -1275,9 +1275,17 @@ mod tests {
                 .clone()
                 .spawn("/tool.wasm".into(), None, env.clone())
                 .await;
+            // A file system that does not write pages back on request keeps no sample.
+            let settles = env
+                .fs_root()
+                .new_open_options()
+                .read(true)
+                .open(Path::new("/tool.wasm"))
+                .unwrap()
+                .settle_host_file();
             assert_eq!(
                 known.read().unwrap().by_file.len(),
-                1,
+                usize::from(settles),
                 "unchanged for 2.1 s"
             );
         }
