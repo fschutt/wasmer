@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs::{Inode, PosixPath};
 use crate::syscalls::*;
 
 /// ### `fd_readdir()`
@@ -55,11 +56,9 @@ pub fn fd_readdir<M: MemorySize>(
                                 .name
                                 .into_string()
                                 .unwrap_or_else(|name| name.to_string_lossy().into_owned());
-                            (
-                                name,
-                                virtual_file_type_to_wasi_file_type(entry.file_type),
-                                0, // TODO: inode
-                            )
+                            let file_type = virtual_file_type_to_wasi_file_type(entry.file_type);
+                            let ino = entry_ino(path, &name, file_type);
+                            (name, file_type, ino)
                         })
                         .collect();
                 if !entries.is_empty() {
@@ -129,6 +128,19 @@ pub fn fd_readdir<M: MemorySize>(
     Ok(Errno::Success)
 }
 
+/// The inode number of an entry of the folder `dir`, the same number that `stat` reports for it.
+///
+/// The number of a file or a folder is a hash of its path, so it is known without asking the host.
+/// A libc takes an inode of 0 as unknown and calls `fstatat` for the entry, so every entry gets
+/// the number that its `fstatat` would give. Other kinds (links, devices, pipes) stay 0.
+fn entry_ino(dir: &Path, name: &str, file_type: Filetype) -> u64 {
+    if !matches!(file_type, Filetype::RegularFile | Filetype::Directory) {
+        return 0;
+    }
+    let path = PosixPath::from_path(dir).join(&PosixPath::new(name));
+    Inode::from_path(path.as_str()).as_u64()
+}
+
 /// Packs the entries from `cookie` on into at most `buf_len` bytes, as `fd_readdir` returns them:
 /// a header and the name of each entry. The entry that does not fit is cut at the end of the
 /// buffer and nothing follows it.
@@ -170,6 +182,40 @@ mod tests {
             ("a".to_string(), Filetype::Directory, 7),
             ("bcd".to_string(), Filetype::RegularFile, 9),
         ]
+    }
+
+    #[test]
+    fn the_inode_of_an_entry_is_the_one_that_stat_reports() {
+        let want = |path: &str| Inode::from_path(path).as_u64();
+        assert_eq!(
+            entry_ino(Path::new("/a/dir"), "x.txt", Filetype::RegularFile),
+            want("/a/dir/x.txt")
+        );
+        assert_eq!(
+            entry_ino(Path::new("/a/dir"), "sub", Filetype::Directory),
+            want("/a/dir/sub")
+        );
+        assert_eq!(
+            entry_ino(Path::new("/"), "top", Filetype::RegularFile),
+            want("/top")
+        );
+        assert_ne!(
+            entry_ino(Path::new("/a/dir"), "x.txt", Filetype::RegularFile),
+            0
+        );
+    }
+
+    #[test]
+    fn links_and_special_files_keep_the_inode_zero() {
+        for file_type in [
+            Filetype::SymbolicLink,
+            Filetype::CharacterDevice,
+            Filetype::BlockDevice,
+            Filetype::SocketStream,
+            Filetype::Unknown,
+        ] {
+            assert_eq!(entry_ino(Path::new("/a"), "x", file_type), 0);
+        }
     }
 
     fn header(next: u64, ino: u64, namlen: u32, file_type: Filetype) -> Vec<u8> {
