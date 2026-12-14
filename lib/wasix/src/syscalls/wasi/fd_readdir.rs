@@ -40,12 +40,7 @@ pub fn fd_readdir<M: MemorySize>(
         return Ok(Errno::Access);
     }
     let cached = if cookie != 0 {
-        let ino = working_dir.inode.ino();
-        let cache = state.fs.readdir_cache.lock().unwrap();
-        cache
-            .get(&fd)
-            .filter(|(cached_ino, _)| *cached_ino == ino)
-            .map(|(_, listing)| listing.clone())
+        state.fs.listing_of(fd)
     } else {
         None
     };
@@ -97,12 +92,7 @@ pub fn fd_readdir<M: MemorySize>(
                     entry_vec.push(("..".to_string(), Filetype::Directory, 0));
                     entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
                     let listing = std::sync::Arc::new(entry_vec);
-                    state
-                        .fs
-                        .readdir_cache
-                        .lock()
-                        .unwrap()
-                        .insert(fd, (working_dir.inode.ino(), listing.clone()));
+                    state.fs.keep_listing(fd, &working_dir, listing.clone());
                     listing
                 }
             }

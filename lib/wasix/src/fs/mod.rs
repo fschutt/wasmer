@@ -2809,6 +2809,26 @@ impl WasiFs {
         })
     }
 
+    /// The listing that an earlier `fd_readdir` call on `fd` kept, if `fd` still holds the directory
+    /// that it was made for.
+    pub(crate) fn listing_of(&self, fd: WasiFd) -> Option<DirListing> {
+        let ino = self.get_fd(fd).ok()?.inode.ino();
+        let cache = self.readdir_cache.lock().unwrap();
+        cache
+            .get(&fd)
+            .filter(|(cached_ino, _)| *cached_ino == ino)
+            .map(|(_, listing)| listing.clone())
+    }
+
+    /// Keeps the listing that `fd_readdir` made for `held`, the descriptor that it read, for the
+    /// calls that follow.
+    pub(crate) fn keep_listing(&self, fd: WasiFd, held: &Fd, listing: DirListing) {
+        self.readdir_cache
+            .lock()
+            .unwrap()
+            .insert(fd, (held.inode.ino(), listing));
+    }
+
     /// Closes an open FD under `fd_map.write()`, capturing a file handle for
     /// post-close flush while the map lock is held.
     ///
@@ -3930,5 +3950,166 @@ mod tests {
             wasi_fs.remove_symlink_file(Path::new("/missing")),
             Errno::Noent
         );
+    }
+
+    fn listing_fs() -> (WasiInodes, WasiFs) {
+        let inodes = WasiInodes::new();
+        let fs_backing =
+            WasiFsRoot::from_filesystem(Arc::new(RootFileSystemBuilder::default().build_tmp()));
+        let fs = WasiFs::new_with_preopen(&inodes, &[], &["/".to_string()], fs_backing).unwrap();
+        (inodes, fs)
+    }
+
+    fn listing_dir(inodes: &WasiInodes, fs: &WasiFs) -> InodeGuard {
+        fs.create_inode_with_default_stat(
+            inodes,
+            Kind::Dir {
+                parent: fs.root_inode.downgrade(),
+                path: PathBuf::from("/"),
+                entries: HashMap::new(),
+            },
+            false,
+            "listed".into(),
+        )
+    }
+
+    /// Opens `inode` as a new descriptor, at the number `at` if there is one.
+    fn open_listing_dir(
+        fs: &WasiFs,
+        inode: &InodeGuard,
+        at: Option<WasiFd>,
+        fd_flags: Fdflagsext,
+    ) -> WasiFd {
+        let rights = Rights::FD_READDIR | Rights::FD_READ;
+        match at {
+            Some(fd) => {
+                fs.with_fd(
+                    rights,
+                    Rights::empty(),
+                    Fdflags::empty(),
+                    fd_flags,
+                    Fd::READ,
+                    inode.clone(),
+                    fd,
+                )
+                .unwrap();
+                fd
+            }
+            None => fs
+                .create_fd(
+                    rights,
+                    Rights::empty(),
+                    Fdflags::empty(),
+                    fd_flags,
+                    Fd::READ,
+                    inode.clone(),
+                )
+                .unwrap(),
+        }
+    }
+
+    fn some_listing(names: &[&str]) -> DirListing {
+        Arc::new(
+            names
+                .iter()
+                .map(|name| (name.to_string(), Filetype::RegularFile, 0))
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_listing_made_after_the_close_is_not_served_to_the_next_descriptor() {
+        let (inodes, fs) = listing_fs();
+        let dir = listing_dir(&inodes, &fs);
+        let fd = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let held = fs.get_fd(fd).unwrap();
+        fs.keep_listing(fd, &held, some_listing(&["a", "b"]));
+        assert!(fs.listing_of(fd).is_some());
+
+        fs.close_fd(fd).unwrap();
+        assert_eq!(fs.get_fd(fd).unwrap_err(), Errno::Badf);
+        // A call of `fd_readdir` that was still running when the descriptor closed keeps its listing now.
+        fs.keep_listing(fd, &held, some_listing(&["a", "b"]));
+
+        // The same number opens the same directory again. This is a new open file description that has read nothing.
+        open_listing_dir(&fs, &dir, Some(fd), Fdflagsext::empty());
+        assert!(fs.listing_of(fd).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_forked_process_continues_the_read_of_its_parent() {
+        let (inodes, fs) = listing_fs();
+        let dir = listing_dir(&inodes, &fs);
+        let fd = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let held = fs.get_fd(fd).unwrap();
+        let listing = some_listing(&["a", "b", "c"]);
+        fs.keep_listing(fd, &held, listing.clone());
+
+        let child = fs.fork();
+        let seen = child
+            .listing_of(fd)
+            .expect("the child holds the listing of its parent");
+        assert!(Arc::ptr_eq(&seen, &listing));
+    }
+
+    #[tokio::test]
+    async fn closing_the_cloexec_descriptors_drops_their_listings() {
+        let (inodes, fs) = listing_fs();
+        let dir = listing_dir(&inodes, &fs);
+        let fd = open_listing_dir(&fs, &dir, None, Fdflagsext::CLOEXEC);
+        let held = fs.get_fd(fd).unwrap();
+        fs.keep_listing(fd, &held, some_listing(&["a"]));
+
+        fs.close_cloexec_fds().await;
+        assert_eq!(fs.get_fd(fd).unwrap_err(), Errno::Badf);
+
+        open_listing_dir(&fs, &dir, Some(fd), Fdflagsext::empty());
+        assert!(fs.listing_of(fd).is_none());
+    }
+
+    #[tokio::test]
+    async fn closing_all_descriptors_drops_their_listings() {
+        let (inodes, fs) = listing_fs();
+        let dir = listing_dir(&inodes, &fs);
+        let fd = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let held = fs.get_fd(fd).unwrap();
+        fs.keep_listing(fd, &held, some_listing(&["a"]));
+
+        fs.close_all().await;
+        assert_eq!(fs.get_fd(fd).unwrap_err(), Errno::Badf);
+
+        open_listing_dir(&fs, &dir, Some(fd), Fdflagsext::empty());
+        assert!(fs.listing_of(fd).is_none());
+    }
+
+    #[tokio::test]
+    async fn dup2_over_a_descriptor_drops_its_listing() {
+        let (inodes, fs) = listing_fs();
+        let dir = listing_dir(&inodes, &fs);
+        let source = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let target = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let held = fs.get_fd(target).unwrap();
+        fs.keep_listing(target, &held, some_listing(&["a", "b"]));
+
+        // `target` is now another number for the open file description of `source`, which has read nothing.
+        fs.dup2_at(source, target).unwrap();
+        assert!(fs.listing_of(target).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_continues_the_read_of_its_original() {
+        let (inodes, fs) = listing_fs();
+        let dir = listing_dir(&inodes, &fs);
+        let source = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let target = open_listing_dir(&fs, &dir, None, Fdflagsext::empty());
+        let held = fs.get_fd(source).unwrap();
+        let listing = some_listing(&["a", "b"]);
+        fs.keep_listing(source, &held, listing.clone());
+
+        fs.dup2_at(source, target).unwrap();
+        let seen = fs
+            .listing_of(target)
+            .expect("a duplicate shares the open file description");
+        assert!(Arc::ptr_eq(&seen, &listing));
     }
 }
