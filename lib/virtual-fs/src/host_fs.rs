@@ -1,6 +1,6 @@
 use crate::{
-    DirEntry, FileType, FsError, Metadata, OpenOptions, OpenOptionsConfig, ReadDir, Result,
-    VirtualFile,
+    DirEntry, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig, ReadDir,
+    Result, VirtualFile,
 };
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
@@ -159,6 +159,23 @@ impl crate::FileSystem for FileSystem {
         Ok(ReadDir::new(data))
     }
 
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        let path = self.prepare_path(path)?;
+
+        // The type of an entry comes with the entry on most systems, so this asks nothing but
+        // the folder itself.
+        fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(ListedEntry {
+                    name: entry.file_name(),
+                    file_type: file_type_of(entry.file_type()?),
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, io::Error>>()
+            .map_err(Into::into)
+    }
+
     fn create_dir(&self, path: &Path) -> Result<()> {
         let path = self.prepare_path(path)?;
 
@@ -252,38 +269,41 @@ impl crate::FileSystem for FileSystem {
     }
 }
 
+fn file_type_of(filetype: std::fs::FileType) -> FileType {
+    let (char_device, block_device, socket, fifo) = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            (
+                filetype.is_char_device(),
+                filetype.is_block_device(),
+                filetype.is_socket(),
+                filetype.is_fifo(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            (false, false, false, false)
+        }
+    };
+
+    FileType {
+        dir: filetype.is_dir(),
+        file: filetype.is_file(),
+        symlink: filetype.is_symlink(),
+        char_device,
+        block_device,
+        socket,
+        fifo,
+    }
+}
+
 impl TryInto<Metadata> for std::fs::Metadata {
     type Error = io::Error;
 
     fn try_into(self) -> std::result::Result<Metadata, Self::Error> {
-        let filetype = self.file_type();
-        let (char_device, block_device, socket, fifo) = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                (
-                    filetype.is_char_device(),
-                    filetype.is_block_device(),
-                    filetype.is_socket(),
-                    filetype.is_fifo(),
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                (false, false, false, false)
-            }
-        };
-
         Ok(Metadata {
-            ft: FileType {
-                dir: filetype.is_dir(),
-                file: filetype.is_file(),
-                symlink: filetype.is_symlink(),
-                char_device,
-                block_device,
-                socket,
-                fifo,
-            },
+            ft: file_type_of(self.file_type()),
             accessed: self
                 .accessed()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).map_err(io::Error::other))
@@ -927,6 +947,58 @@ mod tests {
     use crate::FileSystem as FileSystemTrait;
     use crate::FsError;
     use std::path::Path;
+
+    /// `list_dir` gives the names and types that `read_dir` gives, and a link is a link.
+    #[tokio::test]
+    async fn list_dir_gives_the_names_and_types_of_read_dir() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(temp.path().join("b.txt"), b"bb").unwrap();
+        std::fs::create_dir(temp.path().join("bar")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", temp.path().join("link")).unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        let mut listed = fs.list_dir(Path::new("/")).unwrap();
+        listed.sort_by(|a, b| a.name.cmp(&b.name));
+        let read: Vec<crate::ListedEntry> = fs
+            .read_dir(Path::new("/"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                crate::ListedEntry {
+                    name: entry.file_name(),
+                    file_type: entry.file_type().unwrap(),
+                }
+            })
+            .collect();
+        assert_eq!(listed, read);
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.name == "a.txt" && e.file_type.is_file())
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.name == "bar" && e.file_type.is_dir())
+        );
+        #[cfg(unix)]
+        assert!(
+            listed
+                .iter()
+                .any(|e| e.name == "link" && e.file_type.is_symlink() && !e.file_type.is_file())
+        );
+
+        assert_eq!(
+            fs.list_dir(Path::new("/missing")).unwrap_err(),
+            FsError::EntryNotFound
+        );
+        assert_eq!(
+            fs.list_dir(Path::new("/a.txt")).unwrap_err(),
+            fs.read_dir(Path::new("/a.txt")).unwrap_err()
+        );
+    }
 
     #[tokio::test]
     async fn test_new_filesystem() {

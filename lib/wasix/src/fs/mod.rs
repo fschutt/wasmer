@@ -519,6 +519,10 @@ impl FileSystem for WasiFsRoot {
         self.root.read_dir(path)
     }
 
+    fn list_dir(&self, path: &Path) -> virtual_fs::Result<Vec<virtual_fs::ListedEntry>> {
+        self.root.list_dir(path)
+    }
+
     fn create_dir(&self, path: &Path) -> virtual_fs::Result<()> {
         self.root.create_dir(path)
     }
