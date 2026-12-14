@@ -173,10 +173,12 @@ pub(crate) fn path_link_internal(
                     path: target_path.clone(),
                     fd: None,
                 };
-                match state
-                    .fs
-                    .create_inode(inodes, kind, false, new_entry_name.clone())
-                {
+                match state.fs.create_linked_inode(
+                    inodes,
+                    kind,
+                    new_entry_name.clone(),
+                    &source_inode,
+                ) {
                     Ok(inode) => inode,
                     Err(err) => {
                         let _ = state.fs.root_fs.remove_file(&target_path);
