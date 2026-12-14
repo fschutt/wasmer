@@ -2025,6 +2025,25 @@ impl WasiFs {
         Ok(self.create_inode_with_stat(inodes, kind, is_preopened, name.into(), stat))
     }
 
+    /// Creates the inode of a name that was hard-linked to `source`. It has a backing path of its
+    /// own and the file identity of `source`, so that `stat` of the two names gives one inode.
+    pub(crate) fn create_linked_inode(
+        &self,
+        inodes: &WasiInodes,
+        kind: Kind,
+        name: String,
+        source: &InodeGuard,
+    ) -> Result<InodeGuard, Errno> {
+        let mut stat = self.get_stat_for_kind(&kind)?;
+        stat.st_ino = source.ino().as_u64();
+        Ok(inodes.add_inode_val(InodeVal {
+            stat: RwLock::new(stat),
+            is_preopened: false,
+            name: RwLock::new(name.into()),
+            kind: RwLock::new(kind),
+        }))
+    }
+
     /// Creates an inode and inserts it given a Kind, does not assume the file exists.
     pub(crate) fn create_inode_with_default_stat(
         &self,

@@ -221,6 +221,15 @@ impl crate::FileSystem for FileSystem {
         })
     }
 
+    // Creates the link on disk. Without this method, WASIX only keeps the link
+    // in memory, and it is lost when the program exits.
+    fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
+        let source = self.prepare_path(source)?;
+        let target = self.prepare_path(target)?;
+
+        fs::hard_link(source, target).map_err(Into::into)
+    }
+
     fn remove_file(&self, path: &Path) -> Result<()> {
         let path = self.prepare_path(path)?;
 
@@ -1394,5 +1403,51 @@ mod tests {
         if let Some(s) = readdir.next() {
             panic!("next: {s:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_hard_link_creates_a_second_name_on_disk() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        fs.hard_link(Path::new("/a.txt"), Path::new("/b.txt"))
+            .unwrap();
+
+        let first = std::fs::metadata(temp.path().join("a.txt")).unwrap();
+        let second = std::fs::metadata(temp.path().join("b.txt")).unwrap();
+        assert_eq!(first.ino(), second.ino());
+        assert_eq!(first.nlink(), 2);
+        assert_eq!(std::fs::read(temp.path().join("b.txt")).unwrap(), b"aaaa");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_remove_file_removes_one_name_of_a_hard_link() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        fs.hard_link(Path::new("/a.txt"), Path::new("/b.txt"))
+            .unwrap();
+
+        fs.remove_file(Path::new("/b.txt")).unwrap();
+
+        assert!(!temp.path().join("b.txt").exists());
+        assert_eq!(std::fs::read(temp.path().join("a.txt")).unwrap(), b"aaaa");
+    }
+
+    #[tokio::test]
+    async fn test_hard_link_to_a_missing_file_fails() {
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        assert_eq!(
+            fs.hard_link(Path::new("/missing.txt"), Path::new("/b.txt")),
+            Err(FsError::EntryNotFound)
+        );
+        assert!(!temp.path().join("b.txt").exists());
     }
 }
