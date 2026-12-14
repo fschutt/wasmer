@@ -1,4 +1,5 @@
 use super::*;
+use crate::fs::{Inode, PosixPath};
 use crate::syscalls::*;
 
 /// ### `fd_readdir()`
@@ -38,54 +39,64 @@ pub fn fd_readdir<M: MemorySize>(
     if !working_dir.inner.rights.contains(Rights::FD_READDIR) {
         return Ok(Errno::Access);
     }
-    let mut buf_idx = 0usize;
-
-    let entries: Vec<(String, Filetype, u64)> = {
+    // The listing belongs to the open file description that `working_dir` holds, so a descriptor
+    // that closes while this call runs takes it along, and a new descriptor never sees it.
+    let cached = if cookie != 0 {
+        working_dir.inner.readdir.lock().unwrap().clone()
+    } else {
+        None
+    };
+    let entries: std::sync::Arc<Vec<(String, Filetype, u64)>> = {
         let guard = working_dir.inode.read();
         match guard.deref() {
             Kind::Dir { path, entries, .. } => {
                 trace!("reading dir {:?}", path);
-                // TODO: refactor this code
-                // we need to support multiple calls,
-                // simple and obviously correct implementation for now:
-                // maintain consistent order via lexacographic sorting
-                let fs_info = wasi_try_ok!(
-                    wasi_try_ok!(state.fs_read_dir(path))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map_err(fs_error_into_wasi_err)
-                );
-                let mut entry_vec = wasi_try_ok!(
-                    fs_info
-                        .into_iter()
-                        .map(|entry| {
-                            let filename = entry.file_name().to_string_lossy().to_string();
-                            trace!("getting file: {:?}", filename);
-                            let filetype = virtual_file_type_to_wasi_file_type(
-                                entry.file_type().map_err(fs_error_into_wasi_err)?,
-                            );
-                            Ok((
-                                filename, filetype, 0, // TODO: inode
-                            ))
-                        })
-                        .collect::<Result<Vec<(String, Filetype, u64)>, _>>()
-                );
-                let entry_names: std::collections::HashSet<_> =
-                    entry_vec.iter().map(|(name, _, _)| name.clone()).collect();
-                entry_vec.extend(
-                    entries
-                        .iter()
-                        .filter(|(name, _)| !entry_names.contains(*name))
-                        .map(|(name, inode)| {
-                            let stat = inode.stat.read().unwrap();
-                            (name.clone(), stat.st_filetype, stat.st_ino)
-                        }),
-                );
-                // adding . and .. special folders
-                // TODO: inode
-                entry_vec.push((".".to_string(), Filetype::Directory, 0));
-                entry_vec.push(("..".to_string(), Filetype::Directory, 0));
-                entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
-                entry_vec
+                // A read that continues at a cookie uses the listing of the call before.
+                if let Some(listing) = cached {
+                    listing
+                } else {
+                    // TODO: refactor this code
+                    // we need to support multiple calls,
+                    // simple and obviously correct implementation for now:
+                    // maintain consistent order via lexacographic sorting
+                    let mut entry_vec: Vec<(String, Filetype, u64)> =
+                        wasi_try_ok!(state.fs_list_dir(path))
+                            .into_iter()
+                            .map(|entry| {
+                                let name = entry
+                                    .name
+                                    .into_string()
+                                    .unwrap_or_else(|name| name.to_string_lossy().into_owned());
+                                let file_type =
+                                    virtual_file_type_to_wasi_file_type(entry.file_type);
+                                let ino = entry_ino(path, &name, file_type);
+                                (name, file_type, ino)
+                            })
+                            .collect();
+                    if !entries.is_empty() {
+                        let missing: Vec<(String, Filetype, u64)> = {
+                            let known: std::collections::HashSet<&str> =
+                                entry_vec.iter().map(|(name, _, _)| name.as_str()).collect();
+                            entries
+                                .iter()
+                                .filter(|(name, _)| !known.contains(name.as_str()))
+                                .map(|(name, inode)| {
+                                    let stat = inode.stat.read().unwrap();
+                                    (name.clone(), stat.st_filetype, stat.st_ino)
+                                })
+                                .collect()
+                        };
+                        entry_vec.extend(missing);
+                    }
+                    // adding . and .. special folders
+                    // TODO: inode
+                    entry_vec.push((".".to_string(), Filetype::Directory, 0));
+                    entry_vec.push(("..".to_string(), Filetype::Directory, 0));
+                    entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
+                    let listing = std::sync::Arc::new(entry_vec);
+                    *working_dir.inner.readdir.lock().unwrap() = Some(listing.clone());
+                    listing
+                }
             }
             Kind::Root { entries } => {
                 trace!("reading root");
@@ -97,17 +108,19 @@ pub fn fd_readdir<M: MemorySize>(
                     entry_vec.sort_by(|a, b| a.0.cmp(&b.0));
                     entry_vec
                 };
-                sorted_entries
-                    .into_iter()
-                    .map(|(name, inode)| {
-                        let stat = inode.stat.read().unwrap();
-                        (
-                            format!("/{}", inode.name.read().unwrap().as_ref()),
-                            stat.st_filetype,
-                            stat.st_ino,
-                        )
-                    })
-                    .collect()
+                std::sync::Arc::new(
+                    sorted_entries
+                        .into_iter()
+                        .map(|(name, inode)| {
+                            let stat = inode.stat.read().unwrap();
+                            (
+                                format!("/{}", inode.name.read().unwrap().as_ref()),
+                                stat.st_filetype,
+                                stat.st_ino,
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                )
             }
             Kind::File { .. }
             | Kind::Symlink { .. }
@@ -121,41 +134,58 @@ pub fn fd_readdir<M: MemorySize>(
         }
     };
 
-    for (cur_cookie, (entry_path_str, wasi_file_type, ino)) in
+    let packed = pack_dirents(&entries, cookie, buf_len.into());
+    wasi_try_mem_ok!(
+        buf_arr
+            .subslice(0..packed.len() as u64)
+            .write_slice(&packed)
+    );
+    let buf_idx: M::Offset = wasi_try_ok!(packed.len().try_into().map_err(|_| Errno::Overflow));
+    wasi_try_mem_ok!(bufused_ref.write(buf_idx));
+    Ok(Errno::Success)
+}
+
+/// The inode number of an entry of the folder `dir`, the same number that `stat` reports for it.
+///
+/// The number of a file or a folder is a hash of its path, so it is known without asking the host.
+/// A libc takes an inode of 0 as unknown and calls `fstatat` for the entry, so every entry gets
+/// the number that its `fstatat` would give. Other kinds (links, devices, pipes) stay 0.
+fn entry_ino(dir: &Path, name: &str, file_type: Filetype) -> u64 {
+    if !matches!(file_type, Filetype::RegularFile | Filetype::Directory) {
+        return 0;
+    }
+    let path = PosixPath::from_path(dir).join(&PosixPath::new(name));
+    Inode::from_path(path.as_str()).as_u64()
+}
+
+/// Packs the entries from `cookie` on into at most `buf_len` bytes, as `fd_readdir` returns them:
+/// a header and the name of each entry. The entry that does not fit is cut at the end of the
+/// buffer and nothing follows it.
+fn pack_dirents(entries: &[(String, Filetype, u64)], cookie: u64, buf_len: u64) -> Vec<u8> {
+    let header_len = std::mem::size_of::<Dirent>();
+    let mut out: Vec<u8> = Vec::with_capacity(buf_len.min(16 * 1024) as usize);
+    for (next_cookie, (name, file_type, ino)) in
         (cookie + 1..).zip(entries.iter().skip(cookie as usize))
     {
-        let namlen = entry_path_str.len();
-        trace!("returning dirent for {}", entry_path_str);
         let dirent = Dirent {
-            d_next: cur_cookie,
+            d_next: next_cookie,
             d_ino: *ino,
-            d_namlen: namlen as u32,
-            d_type: *wasi_file_type,
+            d_namlen: name.len() as u32,
+            d_type: *file_type,
         };
-        let dirent_bytes = dirent_to_le_bytes(&dirent);
-        let buf_len: u64 = buf_len.into();
-        let upper_limit = std::cmp::min(
-            (buf_len - buf_idx as u64) as usize,
-            std::mem::size_of::<Dirent>(),
-        );
-        for (i, b) in dirent_bytes.iter().enumerate().take(upper_limit) {
-            wasi_try_mem_ok!(buf_arr.index((i + buf_idx) as u64).write(*b));
-        }
-        buf_idx += upper_limit;
-        if upper_limit != std::mem::size_of::<Dirent>() {
+        let header = dirent_to_le_bytes(&dirent);
+        let room = (buf_len - out.len() as u64) as usize;
+        let take = room.min(header_len);
+        out.extend_from_slice(&header[..take]);
+        if take != header_len {
             break;
         }
-        let upper_limit = std::cmp::min((buf_len - buf_idx as u64) as usize, namlen);
-        for (i, b) in entry_path_str.bytes().take(upper_limit).enumerate() {
-            wasi_try_mem_ok!(buf_arr.index((i + buf_idx) as u64).write(b));
-        }
-        buf_idx += upper_limit;
-        if upper_limit != namlen {
+        let room = (buf_len - out.len() as u64) as usize;
+        let take = room.min(name.len());
+        out.extend_from_slice(&name.as_bytes()[..take]);
+        if take != name.len() {
             break;
         }
     }
-
-    let buf_idx: M::Offset = wasi_try_ok!(buf_idx.try_into().map_err(|_| Errno::Overflow));
-    wasi_try_mem_ok!(bufused_ref.write(buf_idx));
-    Ok(Errno::Success)
+    out
 }

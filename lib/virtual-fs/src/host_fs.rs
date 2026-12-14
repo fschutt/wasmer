@@ -1,12 +1,12 @@
 use crate::{
-    DirEntry, FileType, FsError, Metadata, OpenOptions, OpenOptionsConfig, ReadDir, Result,
-    VirtualFile,
+    DirEntry, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig, ReadDir,
+    Result, VirtualFile,
 };
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
 use std::convert::TryInto;
 use std::fs;
-use std::io::{self, Seek};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -159,6 +159,23 @@ impl crate::FileSystem for FileSystem {
         Ok(ReadDir::new(data))
     }
 
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        let path = self.prepare_path(path)?;
+
+        // The type of an entry comes with the entry on most systems, so this asks nothing but
+        // the folder itself.
+        fs::read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(ListedEntry {
+                    name: entry.file_name(),
+                    file_type: file_type_of(entry.file_type()?),
+                })
+            })
+            .collect::<std::result::Result<Vec<_>, io::Error>>()
+            .map_err(Into::into)
+    }
+
     fn create_dir(&self, path: &Path) -> Result<()> {
         let path = self.prepare_path(path)?;
 
@@ -221,6 +238,15 @@ impl crate::FileSystem for FileSystem {
         })
     }
 
+    // Creates the link on disk. Without this method, WASIX only keeps the link
+    // in memory, and it is lost when the program exits.
+    fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
+        let source = self.prepare_path(source)?;
+        let target = self.prepare_path(target)?;
+
+        fs::hard_link(source, target).map_err(Into::into)
+    }
+
     fn remove_file(&self, path: &Path) -> Result<()> {
         let path = self.prepare_path(path)?;
 
@@ -252,38 +278,41 @@ impl crate::FileSystem for FileSystem {
     }
 }
 
+fn file_type_of(filetype: std::fs::FileType) -> FileType {
+    let (char_device, block_device, socket, fifo) = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileTypeExt;
+            (
+                filetype.is_char_device(),
+                filetype.is_block_device(),
+                filetype.is_socket(),
+                filetype.is_fifo(),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            (false, false, false, false)
+        }
+    };
+
+    FileType {
+        dir: filetype.is_dir(),
+        file: filetype.is_file(),
+        symlink: filetype.is_symlink(),
+        char_device,
+        block_device,
+        socket,
+        fifo,
+    }
+}
+
 impl TryInto<Metadata> for std::fs::Metadata {
     type Error = io::Error;
 
     fn try_into(self) -> std::result::Result<Metadata, Self::Error> {
-        let filetype = self.file_type();
-        let (char_device, block_device, socket, fifo) = {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileTypeExt;
-                (
-                    filetype.is_char_device(),
-                    filetype.is_block_device(),
-                    filetype.is_socket(),
-                    filetype.is_fifo(),
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                (false, false, false, false)
-            }
-        };
-
         Ok(Metadata {
-            ft: FileType {
-                dir: filetype.is_dir(),
-                file: filetype.is_file(),
-                symlink: filetype.is_symlink(),
-                char_device,
-                block_device,
-                socket,
-                fifo,
-            },
+            ft: file_type_of(self.file_type()),
             accessed: self
                 .accessed()
                 .and_then(|time| time.duration_since(UNIX_EPOCH).map_err(io::Error::other))
@@ -349,6 +378,13 @@ pub struct File {
     inner: tfs::File,
     inner_std: fs::File,
     pub host_path: PathBuf,
+    /// Whether this is a regular file. It is asked at the first read, write or seek, so that a
+    /// file which is only opened and closed does not pay for it. A regular file reads, writes and
+    /// seeks on the calling thread. Every other kind of file (a FIFO, a character device, a
+    /// socket) goes through `inner`, so a read that waits does not block the thread that polls it.
+    regular: Option<bool>,
+    /// The result of the last `start_seek` of a regular file, handed out by `poll_complete`.
+    seek_result: Option<io::Result<u64>>,
 }
 
 impl File {
@@ -385,13 +421,44 @@ impl File {
             inner_std: file,
             inner: async_file,
             host_path,
+            regular: None,
+            seek_result: None,
         }
+    }
+
+    /// Whether the file is a regular file. The answer is asked of the system once.
+    fn is_regular(&mut self) -> bool {
+        let file = &self.inner_std;
+        *self
+            .regular
+            .get_or_insert_with(|| file.metadata().map(|m| m.is_file()).unwrap_or(false))
     }
 
     fn metadata(&self) -> std::fs::Metadata {
         // FIXME: no unwrap!
         self.inner_std.metadata().unwrap()
     }
+}
+
+/// Whether the file system of `file` writes the dirty pages of a file back to its disk, and takes a
+/// write through a shared mapping as a change of the file once a page was written back. A file system
+/// in memory (tmpfs, ramfs) never writes its pages back, and the others are not known to do it.
+#[cfg(target_os = "linux")]
+fn writes_pages_back(file: &fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    const EXT4: u32 = 0xEF53;
+    const XFS: u32 = 0x5846_5342;
+    const BTRFS: u32 = 0x9123_683E;
+    const F2FS: u32 = 0xF2F5_2010;
+
+    // SAFETY: `statfs` is plain data, and the call only writes into it.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) } != 0 {
+        return false;
+    }
+    matches!(stat.f_type as u32, EXT4 | XFS | BTRFS | F2FS)
 }
 
 #[async_trait::async_trait]
@@ -435,6 +502,26 @@ impl VirtualFile for File {
         self.metadata().len()
     }
 
+    #[cfg(unix)]
+    fn host_identity(&self) -> Option<crate::HostFileIdentity> {
+        use std::os::unix::fs::MetadataExt;
+
+        let meta = self.inner_std.metadata().ok()?;
+        let nanos = |secs: i64, nsec: i64| i128::from(secs) * 1_000_000_000 + i128::from(nsec);
+        Some(crate::HostFileIdentity {
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified_ns: nanos(meta.mtime(), meta.mtime_nsec()),
+            changed_ns: nanos(meta.ctime(), meta.ctime_nsec()),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn settle_host_file(&self) -> bool {
+        writes_pages_back(&self.inner_std) && self.inner_std.sync_all().is_ok()
+    }
+
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         fs::File::set_len(&self.inner_std, new_size).map_err(Into::into)
     }
@@ -467,12 +554,27 @@ impl VirtualFile for File {
     }
 }
 
+/// Runs `op` again while it is interrupted by a signal.
+fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match op() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
 impl AsyncRead for File {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.is_regular() {
+            let dst = buf.initialize_unfilled();
+            let read = retry_interrupted(|| (&self.inner_std).read(&mut *dst));
+            return Poll::Ready(read.map(|n| buf.advance(n)));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_read(cx, buf)
@@ -485,18 +587,28 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if self.is_regular() {
+            return Poll::Ready(retry_interrupted(|| (&self.inner_std).write(buf)));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.regular == Some(true) {
+            // Nothing is buffered in this process: every write has reached the file.
+            return Poll::Ready(Ok(()));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.regular == Some(true) {
+            return Poll::Ready(Ok(()));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_shutdown(cx)
@@ -507,6 +619,9 @@ impl AsyncWrite for File {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if self.is_regular() {
+            return Poll::Ready(retry_interrupted(|| (&self.inner_std).write_vectored(bufs)));
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_write_vectored(cx, bufs)
@@ -519,12 +634,23 @@ impl AsyncWrite for File {
 
 impl AsyncSeek for File {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
+        if self.is_regular() {
+            let result = (&self.inner_std).seek(position);
+            self.seek_result = Some(result);
+            return Ok(());
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.start_seek(position)
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        if let Some(result) = self.seek_result.take() {
+            return Poll::Ready(result);
+        }
+        if self.regular == Some(true) {
+            return Poll::Ready((&self.inner_std).stream_position());
+        }
         let _guard = Handle::try_current().map_err(|_| self.handle.enter());
         let inner = Pin::new(&mut self.inner);
         inner.poll_complete(cx)

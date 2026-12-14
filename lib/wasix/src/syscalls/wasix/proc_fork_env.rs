@@ -52,7 +52,7 @@ pub fn proc_fork_env<M: MemorySize>(
         }
     };
     if let Some(memory) = env.process.lock().memory.clone() {
-        child_env.process.register_memory(memory);
+        child_env.process.inherit_memory(memory);
     }
 
     // Write the child's PID to the provided pointer

@@ -9,7 +9,10 @@
 use std::num::NonZero;
 use std::string::ToString;
 use std::sync::Arc;
-use std::{path::PathBuf, str::FromStr};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "sys")]
@@ -21,6 +24,127 @@ use wasmer_types::{Features, target::Target};
 use wasmer_compiler::{CompilerConfig, Debugger};
 
 use wasmer::Engine;
+
+/// The file that remembers the features of a module:
+/// `<cache dir>/features/v1-<wasmer version>/<sha256 of the module>.txt`.
+/// The version of Wasmer is in the folder name, so a later release never reads an answer that
+/// an earlier release gave.
+fn features_file(cache_dir: &Path, wasm_bytes: &[u8]) -> PathBuf {
+    cache_dir
+        .join("features")
+        .join(concat!("v1-", env!("CARGO_PKG_VERSION")))
+        .join(format!("{}.txt", wasmer_types::ModuleHash::new(wasm_bytes)))
+}
+
+fn features_to_text(features: &Features) -> String {
+    let Features {
+        threads,
+        reference_types,
+        simd,
+        bulk_memory,
+        multi_value,
+        tail_call,
+        module_linking,
+        multi_memory,
+        _memory64,
+        exceptions,
+        relaxed_simd,
+        extended_const,
+        wide_arithmetic,
+    } = features;
+    [
+        threads,
+        reference_types,
+        simd,
+        bulk_memory,
+        multi_value,
+        tail_call,
+        module_linking,
+        multi_memory,
+        _memory64,
+        exceptions,
+        relaxed_simd,
+        extended_const,
+        wide_arithmetic,
+    ]
+    .into_iter()
+    .map(|enabled| if *enabled { '1' } else { '0' })
+    .collect()
+}
+
+fn features_from_text(text: &str) -> Option<Features> {
+    let text = text.trim();
+    if text.len() != 13 || !text.chars().all(|c| c == '0' || c == '1') {
+        return None;
+    }
+    let mut flags = text.chars().map(|c| c == '1');
+    let mut next = || flags.next().unwrap_or(false);
+    Some(Features {
+        threads: next(),
+        reference_types: next(),
+        simd: next(),
+        bulk_memory: next(),
+        multi_value: next(),
+        tail_call: next(),
+        module_linking: next(),
+        multi_memory: next(),
+        _memory64: next(),
+        exceptions: next(),
+        relaxed_simd: next(),
+        extended_const: next(),
+        wide_arithmetic: next(),
+    })
+}
+
+/// Reads a features file. Only a regular file is read, and at most 64 bytes of it. The check is
+/// made on the open file, so a link that is changed in between does not matter.
+fn read_features_file(file: &Path) -> Option<Features> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text).ok()?;
+    features_from_text(&text)
+}
+
+/// Writes a features file under a random name that only this process can read, and then renames
+/// it. A second process never reads half a file, and a link at a guessed name is never followed.
+fn write_features_file(file: &Path, features: &Features) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let dir = file
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the features file has no folder"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(features_to_text(features).as_bytes())?;
+    temporary.persist(file).map_err(|err| err.error)?;
+    Ok(())
+}
+
+/// `Features::detect_from_wasm` validates the whole module, twice. For a large module this takes
+/// seconds on every start. A module that was seen before keeps its features in a file named by
+/// its hash in the given cache dir. A missing or malformed file means that the features are
+/// detected again. Without a cache dir nothing is remembered.
+fn detect_features_remembered(
+    wasm_bytes: &[u8],
+    cache_dir: Option<&Path>,
+) -> Result<Features, wasmparser::BinaryReaderError> {
+    let Some(cache_dir) = cache_dir else {
+        return Features::detect_from_wasm(wasm_bytes);
+    };
+    let file = features_file(cache_dir, wasm_bytes);
+    if let Some(features) = read_features_file(&file) {
+        return Ok(features);
+    }
+    let features = Features::detect_from_wasm(wasm_bytes)?;
+    // A failed write is ignored: the next start detects the features again.
+    let _ = write_features_file(&file, &features);
+    Ok(features)
+}
 
 #[derive(Debug, clap::Parser, Clone, Default)]
 /// The WebAssembly features that can be passed through the
@@ -299,9 +423,14 @@ impl RuntimeOptions {
         backend.get_engine(target, self)
     }
 
-    pub fn get_engine_for_module(&self, module_contents: &[u8], target: &Target) -> Result<Engine> {
+    pub fn get_engine_for_module(
+        &self,
+        module_contents: &[u8],
+        target: &Target,
+        cache_dir: Option<&Path>,
+    ) -> Result<Engine> {
         let required_features = self
-            .detect_features_from_wasm(module_contents)
+            .detect_features_from_wasm(module_contents, cache_dir)
             .unwrap_or_default();
 
         self.get_engine_for_features(&required_features, target)
@@ -377,16 +506,18 @@ impl RuntimeOptions {
         self.get_features(&features)
     }
 
-    /// Detect features from a WebAssembly module binary.
+    /// Detect features from a WebAssembly module binary. With a cache dir, the features of a
+    /// module that was seen before are read from a file in that dir.
     pub fn detect_features_from_wasm(
         &self,
         wasm_bytes: &[u8],
+        cache_dir: Option<&Path>,
     ) -> Result<Features, wasmparser::BinaryReaderError> {
         if self.features.all {
             return Ok(Features::all());
         }
 
-        let mut features = Features::detect_from_wasm(wasm_bytes)?;
+        let mut features = detect_features_remembered(wasm_bytes, cache_dir)?;
 
         // Merge with user-configured features
         if !self.features.disable_threads {

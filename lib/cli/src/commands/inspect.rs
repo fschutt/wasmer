@@ -41,7 +41,7 @@ impl Inspect {
 
         let engine = self
             .rt
-            .get_engine_for_module(&module_contents, &Target::default())?;
+            .get_engine_for_module(&module_contents, &Target::default(), None)?;
 
         let module_len = module_contents.len();
         let module = Module::new(&engine, module_contents)?;
