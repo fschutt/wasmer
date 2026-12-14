@@ -29,4 +29,9 @@ impl DummyUnwindRegistry {
         // Do nothing
         Ok(())
     }
+
+    /// Same as `publish_eh_frame`; nothing is joined on this platform.
+    pub fn publish_eh_frame_mut(&mut self, eh_frame: Option<&mut [u8]>) -> Result<(), String> {
+        self.publish_eh_frame(eh_frame.as_deref())
+    }
 }
