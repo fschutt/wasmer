@@ -394,7 +394,6 @@ impl File {
     }
 }
 
-#[async_trait::async_trait]
 /// Whether the file system of `file` writes the dirty pages of a file back to its disk, and takes a
 /// write through a shared mapping as a change of the file once a page was written back. A file system
 /// in memory (tmpfs, ramfs) never writes its pages back, and the others are not known to do it.
@@ -416,6 +415,7 @@ fn writes_pages_back(file: &fs::File) -> bool {
     matches!(stat.f_type as u32, EXT4 | XFS | BTRFS | F2FS)
 }
 
+#[async_trait::async_trait]
 impl VirtualFile for File {
     fn last_accessed(&self) -> u64 {
         self.metadata()
