@@ -327,6 +327,7 @@ mod tests {
             is_stdio: false,
             inner: FdInner {
                 offset: Arc::new(AtomicU64::new(0)),
+                readdir: Arc::default(),
                 rights: Rights::empty(),
                 rights_inheriting: Rights::empty(),
                 flags: Fdflags::from_bits_preserve(n),
