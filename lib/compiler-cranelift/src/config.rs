@@ -245,6 +245,17 @@ impl Cranelift {
         builder.finish(self.flags(target))
     }
 
+    /// Whether compiled code calls functions with direct jumps.
+    ///
+    /// AArch64 direct jumps only reach 128 MB, which large modules exceed.
+    /// Position-independent code and native artifacts still use them, because
+    /// their linkers do not support the relocations that indirect calls need.
+    pub(crate) fn use_direct_calls(&self, target: &Target) -> bool {
+        self.enable_pic
+            || self.experimental_artifact
+            || !matches!(target.triple().architecture, Architecture::Aarch64(_))
+    }
+
     /// Generates the flags for the compiler
     pub fn flags(&self, target: &Target) -> settings::Flags {
         let mut flags = settings::builder();
@@ -263,10 +274,12 @@ impl Cranelift {
             flags.enable("is_pic").expect("should be a valid flag");
         }
 
-        // These trampolines are always reachable through short jumps.
-        flags
-            .enable("use_colocated_libcalls")
-            .expect("should be a valid flag");
+        // Libcall trampolines are called the same way as functions.
+        if self.use_direct_calls(target) {
+            flags
+                .enable("use_colocated_libcalls")
+                .expect("should be a valid flag");
+        }
 
         if matches!(target.triple().operating_system, OperatingSystem::Windows) {
             // For macOS and Linux we rely on the precise `ReturnAbi` calling conventions.
