@@ -1481,11 +1481,20 @@ mod tests {
 
         assert_eq!(file.seek(SeekFrom::End(0)).await.unwrap(), 11);
         assert_eq!(file.seek(SeekFrom::Current(0)).await.unwrap(), 11);
-        let parts = [
+        // A vectored write may take fewer bytes than the slices hold (on Windows it writes
+        // the first non-empty slice only), so write until nothing is left.
+        let mut parts = [
             std::io::IoSlice::new(b", "),
             std::io::IoSlice::new(b"again"),
         ];
-        let written = file.write_vectored(&parts).await.unwrap();
+        let mut remaining: &mut [std::io::IoSlice<'_>] = &mut parts;
+        let mut written = 0;
+        while !remaining.is_empty() {
+            let n = file.write_vectored(remaining).await.unwrap();
+            assert!(n > 0, "a vectored write of data makes progress");
+            written += n;
+            std::io::IoSlice::advance_slices(&mut remaining, n);
+        }
         file.flush().await.unwrap();
         assert_eq!(written, 7);
 
