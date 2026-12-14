@@ -1999,7 +1999,12 @@ mod tests {
             Arc::new(mem_fs::FileSystem::default()),
         )
         .unwrap();
-        for file in ["/top.txt", "/usr/x", "/foo/bar/inside.txt"] {
+        for file in [
+            "/top.txt",
+            "/usr/x",
+            "/usr/local/ssl/cert.pem",
+            "/foo/bar/inside.txt",
+        ] {
             fs.new_open_options()
                 .write(true)
                 .create(true)
