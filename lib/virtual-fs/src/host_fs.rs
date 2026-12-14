@@ -1404,4 +1404,50 @@ mod tests {
             panic!("next: {s:?}");
         }
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_hard_link_creates_a_second_name_on_disk() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        fs.hard_link(Path::new("/a.txt"), Path::new("/b.txt"))
+            .unwrap();
+
+        let first = std::fs::metadata(temp.path().join("a.txt")).unwrap();
+        let second = std::fs::metadata(temp.path().join("b.txt")).unwrap();
+        assert_eq!(first.ino(), second.ino());
+        assert_eq!(first.nlink(), 2);
+        assert_eq!(std::fs::read(temp.path().join("b.txt")).unwrap(), b"aaaa");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_remove_file_removes_one_name_of_a_hard_link() {
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("a.txt"), b"aaaa").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        fs.hard_link(Path::new("/a.txt"), Path::new("/b.txt"))
+            .unwrap();
+
+        fs.remove_file(Path::new("/b.txt")).unwrap();
+
+        assert!(!temp.path().join("b.txt").exists());
+        assert_eq!(std::fs::read(temp.path().join("a.txt")).unwrap(), b"aaaa");
+    }
+
+    #[tokio::test]
+    async fn test_hard_link_to_a_missing_file_fails() {
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        assert_eq!(
+            fs.hard_link(Path::new("/missing.txt"), Path::new("/b.txt")),
+            Err(FsError::EntryNotFound)
+        );
+        assert!(!temp.path().join("b.txt").exists());
+    }
 }
