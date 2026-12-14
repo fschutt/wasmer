@@ -95,6 +95,23 @@ pub use ops::{copy_reference, copy_reference_ext, create_dir_all, walk};
 pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn readlink(&self, path: &Path) -> Result<PathBuf>;
     fn read_dir(&self, path: &Path) -> Result<ReadDir>;
+    /// Lists the names and the types of the entries of a folder, and nothing else.
+    ///
+    /// The entries come in no particular order. A file system that knows the type of an entry
+    /// without asking for its metadata (a host folder does) overrides this, so that listing a
+    /// folder does not cost a call per entry. The default reads the folder with
+    /// [`FileSystem::read_dir`].
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        self.read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(ListedEntry {
+                    name: entry.file_name(),
+                    file_type: entry.file_type()?,
+                })
+            })
+            .collect()
+    }
     fn create_dir(&self, path: &Path) -> Result<()>;
     fn create_symlink(&self, _source: &Path, _target: &Path) -> Result<()> {
         Err(FsError::Unsupported)
@@ -133,6 +150,10 @@ where
 {
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
         (**self).read_dir(path)
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        (**self).list_dir(path)
     }
 
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
@@ -644,6 +665,13 @@ impl ReadDir {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
+}
+
+/// The name and the type of an entry of a folder, as [`FileSystem::list_dir`] returns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedEntry {
+    pub name: OsString,
+    pub file_type: FileType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -413,6 +413,41 @@ impl MountFileSystem {
         Ok(ReadDir::new(entries))
     }
 
+    /// The names and types of [`Self::read_dir_from_exact_node`], without the metadata of the entries.
+    fn list_dir_from_exact_node(&self, node: &ExactNode) -> Result<Vec<ListedEntry>> {
+        let mut entries = Vec::new();
+
+        let backing = if let Some(fs) = &node.fs {
+            Some(fs.list_dir(&node.source_path))
+        } else {
+            self.resolve_mount(&node.path)
+                .map(|resolved| resolved.fs.list_dir(&resolved.delegated_path))
+        };
+
+        if let Some(base_entries) = backing {
+            match base_entries {
+                Ok(base_entries) => {
+                    entries.extend(
+                        base_entries
+                            .into_iter()
+                            .filter(|entry| !node.child_names.contains(&entry.name)),
+                    );
+                }
+                Err(FsError::EntryNotFound) if node.has_children() => {}
+                Err(error)
+                    if node.has_children() && Self::should_fallback_to_synthetic_dir(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        entries.extend(node.child_names.iter().cloned().map(|name| ListedEntry {
+            name,
+            file_type: FileType::new_dir(),
+        }));
+
+        Ok(entries)
+    }
+
     fn mount_node_mut<'a>(
         node: &'a mut MountNode,
         components: &[OsString],
@@ -524,6 +559,19 @@ impl FileSystem for MountFileSystem {
                 Some(resolved) => resolved.fs.readlink(&resolved.delegated_path),
                 None => Err(FsError::EntryNotFound),
             }
+        }
+    }
+
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        let path = self.prepare_path(path)?;
+
+        if let Some(node) = self.exact_node(&path) {
+            return self.list_dir_from_exact_node(&node);
+        }
+
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.list_dir(&resolved.delegated_path),
+            None => Err(FsError::EntryNotFound),
         }
     }
 
@@ -825,7 +873,9 @@ mod tests {
 
     use tokio::io::AsyncWriteExt;
 
-    use crate::{FileSystem as FileSystemTrait, FsError, MountFileSystem, TmpFileSystem, mem_fs};
+    use crate::{
+        FileSystem as FileSystemTrait, FsError, ListedEntry, MountFileSystem, TmpFileSystem, mem_fs,
+    };
 
     use super::{FileOpener, OpenOptionsConfig};
 
@@ -1929,6 +1979,65 @@ mod tests {
         assert!(
             !read_dir_names(&fs, "/test_remove_dir").contains(&"foo".to_string()),
             "the foo directory still exists"
+        );
+    }
+
+    /// `list_dir` gives the names and types that `read_dir` gives, also for the folders that
+    /// only exist because of a mount below them and for the folders of a mounted file system.
+    #[tokio::test]
+    async fn test_list_dir_matches_read_dir() {
+        let fs = MountFileSystem::new();
+        fs.mount(Path::new("/"), Arc::new(mem_fs::FileSystem::default()))
+            .unwrap();
+        fs.mount(
+            Path::new("/usr/local/ssl"),
+            Arc::new(mem_fs::FileSystem::default()),
+        )
+        .unwrap();
+        fs.mount(
+            Path::new("/foo/bar"),
+            Arc::new(mem_fs::FileSystem::default()),
+        )
+        .unwrap();
+        for file in ["/top.txt", "/usr/x", "/foo/bar/inside.txt"] {
+            fs.new_open_options()
+                .write(true)
+                .create(true)
+                .open(Path::new(file))
+                .unwrap();
+        }
+        assert_eq!(fs.create_dir(Path::new("/usr/local/bin")), Ok(()));
+
+        for path in [
+            "/",
+            "/usr",
+            "/usr/local",
+            "/usr/local/ssl",
+            "/foo",
+            "/foo/bar",
+        ] {
+            let mut listed = fs.list_dir(Path::new(path)).unwrap();
+            listed.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut read: Vec<ListedEntry> = fs
+                .read_dir(Path::new(path))
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    ListedEntry {
+                        name: entry.file_name(),
+                        file_type: entry.file_type().unwrap(),
+                    }
+                })
+                .collect();
+            read.sort_by(|a, b| a.name.cmp(&b.name));
+            assert!(!listed.is_empty(), "{path} has entries");
+            assert_eq!(listed, read, "list_dir and read_dir differ for {path}");
+        }
+
+        let missing = Path::new("/usr/missing");
+        assert_eq!(
+            fs.list_dir(missing).unwrap_err(),
+            fs.read_dir(missing).unwrap_err()
         );
     }
 
