@@ -668,8 +668,8 @@ impl Artifact {
                     .expect("RKYV path expected")
                     .eh_frame
                     .map(|v| unsafe {
-                        std::slice::from_raw_parts(
-                            *custom_sections[v],
+                        std::slice::from_raw_parts_mut(
+                            *custom_sections[v] as *mut u8,
                             p.get_custom_sections_ref().expect("RKYV path expected")[v]
                                 .bytes
                                 .len(),
@@ -680,8 +680,8 @@ impl Artifact {
                     .expect("RKYV path expected")
                     .eh_frame
                     .map(|v| unsafe {
-                        std::slice::from_raw_parts(
-                            *custom_sections[v],
+                        std::slice::from_raw_parts_mut(
+                            *custom_sections[v] as *mut u8,
                             a.get_custom_sections_ref().expect("RKYV path expected")[v]
                                 .bytes
                                 .len(),
@@ -733,13 +733,13 @@ impl Artifact {
             } else {
                 // Default RKYV artifacts (notably Singlepass) also need DWARF unwind
                 // registration on macOS/aarch64 when compact unwind is absent.
-                engine_inner.publish_eh_frame(eh_frame)?;
+                engine_inner.publish_eh_frame_mut(eh_frame)?;
             }
             #[cfg(not(any(
                 target_arch = "wasm32",
                 all(target_os = "macos", target_arch = "aarch64")
             )))]
-            engine_inner.publish_eh_frame(eh_frame)?;
+            engine_inner.publish_eh_frame_mut(eh_frame)?;
 
             drop(get_got_address);
 
