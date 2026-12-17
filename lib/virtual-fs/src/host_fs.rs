@@ -443,7 +443,7 @@ impl VirtualFile for File {
     fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         self.inner_std
-            .set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
             .map_err(Into::into)
     }
 

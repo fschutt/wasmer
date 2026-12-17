@@ -9,7 +9,8 @@ use crate::syscalls::*;
 /// - `Fd fd`
 ///     File descriptor of a file opened for writing
 /// - `u32 mode`
-///     The new permission bits, for example 0o755
+///     The new permission bits, for example 0o755; only rwx for owner, group
+///     and other (0o777) are applied
 #[instrument(level = "trace", skip_all, fields(%fd, mode), ret)]
 pub fn fd_chmod(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,

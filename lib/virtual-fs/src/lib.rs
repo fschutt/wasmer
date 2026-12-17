@@ -367,8 +367,10 @@ pub trait VirtualFile:
     /// the extra bytes will be allocated and zeroed
     fn set_len(&mut self, new_size: u64) -> Result<()>;
 
-    /// Change the permission bits of the file (`fchmod`). The default says no:
-    /// only a file of the host filesystem has permission bits to change.
+    /// Change the permission bits of the file (`fchmod`). Only the nine bits
+    /// rwx for owner, group and other are applied; setuid, setgid and sticky
+    /// are left out. The default says no: only a file of the host filesystem
+    /// has permission bits to change.
     fn set_mode(&mut self, _mode: u32) -> Result<()> {
         Err(FsError::Unsupported)
     }
