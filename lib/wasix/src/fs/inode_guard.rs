@@ -540,6 +540,15 @@ impl VirtualFile for WasiStateFileGuard {
         }
     }
 
+    fn set_mode(&mut self, mode: u32) -> Result<(), FsError> {
+        let mut guard = self.lock_write();
+        if let Some(file) = guard.as_mut() {
+            file.set_mode(mode)
+        } else {
+            Err(FsError::IOError)
+        }
+    }
+
     fn unlink(&mut self) -> Result<(), FsError> {
         let mut guard = self.lock_write();
         if let Some(file) = guard.as_mut() {

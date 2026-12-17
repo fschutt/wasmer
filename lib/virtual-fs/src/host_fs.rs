@@ -439,6 +439,14 @@ impl VirtualFile for File {
         fs::File::set_len(&self.inner_std, new_size).map_err(Into::into)
     }
 
+    #[cfg(unix)]
+    fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        self.inner_std
+            .set_permissions(fs::Permissions::from_mode(mode & 0o7777))
+            .map_err(Into::into)
+    }
+
     fn unlink(&mut self) -> Result<()> {
         fs::remove_file(&self.host_path).map_err(Into::into)
     }
