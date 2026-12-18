@@ -81,6 +81,10 @@ where
         self.inner.set_len(new_size)
     }
 
+    fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
+        self.inner.set_mode(mode)
+    }
+
     fn unlink(&mut self) -> crate::Result<()> {
         // A SecondaryFile is only created when the primary has no binding for
         // this path at open time. Any file currently at this path in primary is
