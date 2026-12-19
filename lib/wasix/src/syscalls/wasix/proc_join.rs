@@ -10,7 +10,7 @@ use crate::{WasiProcess, syscalls::*};
 #[derive(Serialize, Deserialize)]
 enum JoinStatusResult {
     Nothing,
-    ExitNormal(WasiProcessId, ExitCode),
+    Exited(WasiProcessId, ExitCode),
     Err(Errno),
 }
 
@@ -52,14 +52,14 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                     tag: JoinStatusType::Nothing,
                     u: JoinStatusUnion { nothing: 0 },
                 },
-                JoinStatusResult::ExitNormal(pid, exit_code) => {
+                JoinStatusResult::Exited(pid, exit_code) => {
                     let option_pid = OptionPid {
                         tag: OptionTag::Some,
                         pid: pid.raw() as Pid,
                     };
                     pid_ptr.write(&view, option_pid).ok();
 
-                    JoinStatus::exit_normal(exit_code)
+                    JoinStatus::exited(exit_code)
                 }
                 JoinStatusResult::Err(err) => {
                     ret = err;
@@ -121,7 +121,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                     Ok(Some((pid, exit_code))) => {
                         tracing::trace!(%pid, %exit_code, "triggered child join");
                         trace!(ret_id = pid.raw(), exit_code = exit_code.raw());
-                        JoinStatusResult::ExitNormal(pid, exit_code)
+                        JoinStatusResult::Exited(pid, exit_code)
                     }
                     Ok(None) => {
                         tracing::trace!("triggered child join (no child)");
@@ -177,7 +177,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
         if flags.contains(JoinFlags::NON_BLOCKING) {
             if let Some(status) = process.try_join() {
                 let exit_code = status.unwrap_or_else(|_| Errno::Child.into());
-                ret_result(ctx, JoinStatusResult::ExitNormal(pid, exit_code))
+                ret_result(ctx, JoinStatusResult::Exited(pid, exit_code))
             } else {
                 ret_result(ctx, JoinStatusResult::Nothing)
             }
@@ -187,7 +187,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
             let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
                 let exit_code = process.join().await.unwrap_or_else(|_| Errno::Child.into());
                 tracing::trace!(%exit_code, "triggered child join");
-                JoinStatusResult::ExitNormal(pid, exit_code)
+                JoinStatusResult::Exited(pid, exit_code)
             })?;
             match res {
                 AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),

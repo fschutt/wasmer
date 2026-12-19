@@ -17,6 +17,38 @@ where
 
 pub type DynSignalHandlerAbi = dyn SignalHandlerAbi + Send + Sync + 'static;
 
+/// Whether the POSIX default action of `sig` ends the process (the "T" and "A" rows of
+/// signal(7)). SIGCHLD, SIGURG, SIGWINCH and SIGCONT are ignored by default; the stop
+/// signals stop instead of ending the process; Sigwakeup is host-side only.
+pub fn default_action_terminates(sig: Signal) -> bool {
+    matches!(
+        sig,
+        Signal::Sighup
+            | Signal::Sigint
+            | Signal::Sigquit
+            | Signal::Sigill
+            | Signal::Sigtrap
+            | Signal::Sigabrt
+            | Signal::Sigbus
+            | Signal::Sigfpe
+            | Signal::Sigkill
+            | Signal::Sigusr1
+            | Signal::Sigsegv
+            | Signal::Sigusr2
+            | Signal::Sigpipe
+            | Signal::Sigalrm
+            | Signal::Sigterm
+            | Signal::Sigstkflt
+            | Signal::Sigxcpu
+            | Signal::Sigxfsz
+            | Signal::Sigvtalrm
+            | Signal::Sigprof
+            | Signal::Sigpoll
+            | Signal::Sigpwr
+            | Signal::Sigsys
+    )
+}
+
 #[derive(Debug)]
 pub struct WasiSignalInterval {
     /// Signal that will be raised
