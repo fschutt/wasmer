@@ -10,7 +10,7 @@
 #define ROUNDS 64
 #define NOINLINE __attribute__((noinline))
 
-static sigjmp_buf top;
+static jmp_buf top;
 
 // A frame of `size` bytes filled with a pattern that checkpoints and returns
 #define CHECKPOINT_FN(name, size)                                              \
@@ -39,7 +39,7 @@ static NOINLINE void jump_from(int n, int value) {
   volatile unsigned char pad[64];
   memset((void *)pad, n, sizeof pad);
   if (n == 0)
-    siglongjmp(top, value);
+    longjmp(top, value);
   jump_from(n - 1, value);
   pad[0]++;
 }
@@ -70,7 +70,7 @@ static NOINLINE void round_body(int round) {
 int main(void) {
   volatile int round = 0;
   volatile int sum = 0;
-  int value = sigsetjmp(top, 1);
+  int value = setjmp(top);
   if (value != 0) {
     if (value != round + 1) {
       printf("wrong value %d in round %d\n", value, round);
