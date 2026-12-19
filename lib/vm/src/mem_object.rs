@@ -56,6 +56,9 @@ pub struct MemObject {
     /// or an object a guest holds a descriptor of): a mapping of it can
     /// fault past the new end.
     may_shrink: AtomicBool,
+    /// The descriptor is open for reading only (a file): shared mappings
+    /// of it can only be read.
+    read_only: bool,
     /// One object of the embedder's choice, created on first use and
     /// dropped with the object (WASIX keeps the futex waiters of the
     /// object's words here).
@@ -81,6 +84,7 @@ impl MemObject {
             fd,
             len: AtomicUsize::new(0),
             may_shrink: AtomicBool::new(false),
+            read_only: false,
             attachment: Mutex::new(None),
         };
         object.set_len(len)?;
@@ -101,10 +105,18 @@ impl MemObject {
             ));
         }
         let len = usize::try_from(st.st_size).map_err(|e| e.to_string())?;
+        let mode = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if mode < 0 {
+            return Err(format!(
+                "cannot read the mode of a file: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         Ok(Self {
             fd,
             len: AtomicUsize::new(len),
             may_shrink: AtomicBool::new(true),
+            read_only: mode & libc::O_ACCMODE == libc::O_RDONLY,
             attachment: Mutex::new(None),
         })
     }
@@ -119,6 +131,11 @@ impl MemObject {
     /// that a mapping of it can fault ([`crate::guarded_copy`]).
     pub fn may_shrink(&self) -> bool {
         self.may_shrink.load(Ordering::Acquire)
+    }
+
+    /// Whether the object's descriptor is open for reading only.
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Record that a guest now holds a descriptor of the object and can

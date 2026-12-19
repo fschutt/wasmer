@@ -424,6 +424,9 @@ impl Mmap {
             crate::mem_object::Sharing::Shared => libc::MAP_SHARED,
             crate::mem_object::Sharing::Private => libc::MAP_PRIVATE,
         };
+        // A shared mapping of a file opened read-only can only be read:
+        // writes to it fault (a trap in wasm code, an error in the engine).
+        let read_only = object.read_only() && sharing == crate::mem_object::Sharing::Shared;
         self.map_fixed(
             start,
             len,
@@ -431,6 +434,7 @@ impl Mmap {
             object.raw_fd(),
             offset,
             accessible,
+            read_only,
         )
     }
 
@@ -450,6 +454,7 @@ impl Mmap {
             -1,
             0,
             accessible,
+            false,
         )
     }
 
@@ -479,12 +484,13 @@ impl Mmap {
         fd: libc::c_int,
         offset: libc::off_t,
         accessible: bool,
+        read_only: bool,
     ) -> Result<(), String> {
         let want = (self.ptr + start) as *mut libc::c_void;
-        let prot = if accessible {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_NONE
+        let prot = match (accessible, read_only) {
+            (true, false) => libc::PROT_READ | libc::PROT_WRITE,
+            (true, true) => libc::PROT_READ,
+            (false, _) => libc::PROT_NONE,
         };
         let got = unsafe { libc::mmap(want, len, prot, flags, fd, offset) };
         if got == libc::MAP_FAILED {
