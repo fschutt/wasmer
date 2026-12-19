@@ -40,8 +40,10 @@ int main(void) {
     return EXIT_FAILURE;
   }
 
-  // Sleeping: one nanosleep of up to 2 s, which the first alarm ends early
-  // with EINTR.
+  // Sleeping: one nanosleep of 2 s. Linux would end it at the first alarm
+  // with EINTR. WASIX runs the handler and keeps sleeping, so nanosleep
+  // returns 0 after 2 s (measured: 2001 ms). Both pass: the test asks only
+  // that the handler ran while the process slept.
   struct timespec two_s = {2, 0};
   long long start = now_ns();
   int slept = nanosleep(&two_s, NULL);
