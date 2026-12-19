@@ -67,7 +67,7 @@ pub fn set_process_group(
             return Err(Errno::Perm);
         }
         if target.lock().has_execd {
-            return Err(Errno::Acces);
+            return Err(Errno::Access);
         }
     }
     if target_sid == target_pid {
@@ -202,7 +202,7 @@ mod tests {
         b.lock().has_execd = true;
         assert_eq!(
             set_process_group(&plane, leader, b.pid().raw(), 0),
-            Err(Errno::Acces)
+            Err(Errno::Access)
         );
         // A group leader cannot start a session; a child in another session
         // cannot be moved by its parent.
