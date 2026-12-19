@@ -1,3 +1,4 @@
+use crate::unwind::{VMUnwindState, VMUnwindStateBox};
 use crate::{
     VMExceptionObj, VMExternObj, VMFunction, VMFunctionEnvironment, VMGlobal, VMInstance, VMMemory,
     VMTable, VMTag,
@@ -56,6 +57,8 @@ pub struct StoreObjects {
     exceptions: Vec<VMExceptionObj>,
     tags: Vec<VMTag>,
     function_environments: Vec<VMFunctionEnvironment>,
+    /// State for unwinding and rewinding the wasm stack.
+    unwind: VMUnwindStateBox,
 }
 
 impl StoreObjects {
@@ -84,7 +87,34 @@ impl StoreObjects {
             function_environments,
             exceptions,
             tags,
+            unwind: VMUnwindStateBox::default(),
         }
+    }
+
+    /// The state for unwinding and rewinding the wasm stack.
+    pub fn unwind_state(&self) -> &VMUnwindState {
+        self.unwind.get()
+    }
+
+    /// The state for unwinding and rewinding the wasm stack, mutably.
+    pub fn unwind_state_mut(&mut self) -> &mut VMUnwindState {
+        self.unwind.get_mut()
+    }
+
+    /// The address of the unwind state. It does not change while the store
+    /// lives.
+    pub(crate) fn unwind_state_ptr(&self) -> *mut VMUnwindState {
+        self.unwind.as_ptr()
+    }
+
+    /// The exception objects of the store, in the order of their indices.
+    pub(crate) fn exception_objects(&self) -> &[VMExceptionObj] {
+        &self.exceptions
+    }
+
+    /// The tags of the store, in the order of their indices.
+    pub(crate) fn tag_objects(&self) -> &[VMTag] {
+        &self.tags
     }
 
     /// Returns the ID of this context.

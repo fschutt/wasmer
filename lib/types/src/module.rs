@@ -169,6 +169,13 @@ pub struct ModuleInfo {
     /// Whether local function entry points take a hidden memory #0 base parameter (used by LLVM).
     pub m0_pass_param_enabled: bool,
 
+    /// The imported functions that may start an unwind of the wasm stack.
+    ///
+    /// The compiler fills this in when it instruments the module for unwind
+    /// and rewind. An empty list means the code is not instrumented, and the
+    /// host must not start an unwind in it.
+    pub unwind_imports: Vec<FunctionIndex>,
+
     /// WebAssembly functions (imported and local).
     pub functions: PrimaryMap<FunctionIndex, SignatureIndex>,
 
@@ -223,6 +230,7 @@ pub struct ArchivableModuleInfo {
     signatures: PrimaryMap<SignatureIndex, FunctionType>,
     signature_hashes: PrimaryMap<SignatureIndex, SignatureHash>,
     m0_pass_param_enabled: bool,
+    unwind_imports: Vec<FunctionIndex>,
     functions: PrimaryMap<FunctionIndex, SignatureIndex>,
     tables: PrimaryMap<TableIndex, TableType>,
     memories: PrimaryMap<MemoryIndex, MemoryType>,
@@ -241,6 +249,7 @@ impl From<ModuleInfo> for ArchivableModuleInfo {
     fn from(it: ModuleInfo) -> Self {
         Self {
             m0_pass_param_enabled: it.m0_pass_param_enabled,
+            unwind_imports: it.unwind_imports,
             name: it.name,
             hash: it.hash,
             imports: it.imports,
@@ -273,6 +282,7 @@ impl From<ArchivableModuleInfo> for ModuleInfo {
     fn from(it: ArchivableModuleInfo) -> Self {
         Self {
             m0_pass_param_enabled: it.m0_pass_param_enabled,
+            unwind_imports: it.unwind_imports,
             id: Default::default(),
             name: it.name,
             hash: it.hash,
@@ -343,6 +353,7 @@ impl PartialEq for ModuleInfo {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name
             && self.m0_pass_param_enabled == other.m0_pass_param_enabled
+            && self.unwind_imports == other.unwind_imports
             && self.imports == other.imports
             && self.exports == other.exports
             && self.start_function == other.start_function

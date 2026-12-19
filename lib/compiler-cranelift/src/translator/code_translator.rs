@@ -716,6 +716,11 @@ pub fn translate_operator(
          * argument referring to an index in the external functions table of the module.
          ************************************************************************************/
         Operator::Call { function_index } => {
+            let unwind = environ.unwind_before_call(
+                builder,
+                state,
+                FunctionIndex::from_u32(*function_index),
+            );
             let (fref, num_args) = state.get_direct_func(builder.func, *function_index, environ)?;
 
             // Bitcast any vector arguments to their default type, I8X16, before calling.
@@ -738,6 +743,7 @@ pub fn translate_operator(
             )?;
             state.popn(num_args);
             state.pushn(results.as_slice());
+            environ.unwind_after_call(builder, unwind)?;
         }
         Operator::CallIndirect {
             type_index,
@@ -747,6 +753,7 @@ pub fn translate_operator(
             // `type_index` is the index of the function's signature and
             // `table_index` is the index of the table to search the function
             // in.
+            let unwind = environ.unwind_before_call_indirect(builder, state);
             let (sigref, num_args) = state.get_indirect_sig(builder.func, *type_index, environ)?;
             let callee = state.pop1();
 
@@ -767,6 +774,7 @@ pub fn translate_operator(
             )?;
             state.popn(num_args);
             state.pushn(results.as_slice());
+            environ.unwind_after_call(builder, unwind)?;
         }
         /******************************* Memory management ***********************************
          * Memory management is handled by environment. It is usually translated into calls to
