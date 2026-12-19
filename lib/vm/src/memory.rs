@@ -487,32 +487,54 @@ impl WasmMmap {
     fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         let (start, len) = self.check_page_range(start, len)?;
         for (cut_start, cut_len) in self.cut_segments(start, start + len) {
-            match &mut self.private {
-                Private::Object(base) => {
-                    base.zero(cut_start, cut_len).map_err(MemoryError::Region)?;
-                    self.alloc
-                        .map_object_fixed(
-                            cut_start,
-                            cut_len,
-                            base,
-                            cut_start,
-                            Sharing::Shared,
-                            true,
-                        )
-                        .map_err(MemoryError::Region)?;
-                }
-                Private::Layered(runs) => {
-                    self.alloc
-                        .map_anon_fixed(cut_start, cut_len, true)
-                        .map_err(MemoryError::Region)?;
-                    overlay(runs, cut_start, cut_len, None);
-                }
-                Private::Anonymous | Private::HostFile => self
-                    .alloc
-                    .map_anon_fixed(cut_start, cut_len, true)
-                    .map_err(MemoryError::Region)?,
-            }
+            self.zero_private(cut_start, cut_len)?;
         }
+        Ok(())
+    }
+
+    /// Give `start..start + len` (whole host pages, no segment there) fresh
+    /// zero pages of the memory's own backing.
+    #[cfg(unix)]
+    fn zero_private(&mut self, start: usize, len: usize) -> Result<(), MemoryError> {
+        match &mut self.private {
+            Private::Object(base) => {
+                base.zero(start, len).map_err(MemoryError::Region)?;
+                self.alloc
+                    .map_object_fixed(start, len, base, start, Sharing::Shared, true)
+                    .map_err(MemoryError::Region)
+            }
+            Private::Layered(runs) => {
+                self.alloc
+                    .map_anon_fixed(start, len, true)
+                    .map_err(MemoryError::Region)?;
+                overlay(runs, start, len, None);
+                Ok(())
+            }
+            Private::Anonymous | Private::HostFile => self
+                .alloc
+                .map_anon_fixed(start, len, true)
+                .map_err(MemoryError::Region),
+        }
+    }
+
+    /// Zero the private bytes of `start..start + len` (whole host pages
+    /// inside the memory) and give their pages back to the host; segments
+    /// in the range keep their mappings and bytes (`munmap` of a private
+    /// mapping, `madvise(MADV_DONTNEED)`).
+    #[cfg(unix)]
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        for (gap_start, gap_len) in gaps_of(&self.segments, start, start + len) {
+            self.zero_private(gap_start, gap_len)?;
+        }
+        Ok(())
+    }
+
+    /// Without segments (no Unix host) the private bytes are all there is.
+    #[cfg(not(unix))]
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        self.alloc.as_mut_slice()[start..start + len].fill(0);
         Ok(())
     }
 
@@ -1264,6 +1286,10 @@ impl LinearMemory for VMOwnedMemory {
         self.mmap.unmap_object(start, len)
     }
 
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.discard(start, len)
+    }
+
     fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
         self.mmap.object_at(offset)
     }
@@ -1513,6 +1539,10 @@ impl LinearMemory for VMSharedMemory {
         self.mmap.write().unwrap().unmap_object(start, len)
     }
 
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.write().unwrap().discard(start, len)
+    }
+
     fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
         self.mmap.read().unwrap().object_at(offset)
     }
@@ -1644,6 +1674,10 @@ impl LinearMemory for VMMemory {
 
     fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         self.0.unmap_object(start, len)
+    }
+
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.0.discard(start, len)
     }
 
     fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
@@ -1915,6 +1949,16 @@ where
     fn unmap_object(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
         Err(MemoryError::UnsupportedOperation {
             message: "unmap_object() is not supported".to_string(),
+        })
+    }
+
+    /// Zero the bytes of `start..start + len` that no object is mapped
+    /// over and give their pages back to the host (the engine side of
+    /// `munmap` of private memory and `madvise(MADV_DONTNEED)`). `start`
+    /// and `len` are host page multiples inside the memory.
+    fn discard(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "discard() is not supported".to_string(),
         })
     }
 

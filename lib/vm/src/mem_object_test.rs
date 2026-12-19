@@ -397,6 +397,32 @@ fn segment_count_is_capped() {
         .unwrap();
 }
 
+#[test]
+fn discard_zeroes_private_bytes_and_keeps_segments() {
+    for backing in BACKINGS {
+        let mut m = memory(4, 8, MemoryStyle::Static, backing);
+        let object = filled_object(WP, 7);
+        m.map_object(WP as u64, WP as u64, object.clone(), 0, Sharing::Shared)
+            .unwrap();
+        bytes(&m)[5] = 1;
+        bytes(&m)[2 * WP] = 2;
+        m.discard(0, 4 * WP as u64).unwrap();
+        let b = bytes(&m);
+        assert_eq!((b[5], b[2 * WP]), (0, 0), "{backing:?}");
+        assert_eq!(b[WP], 7, "{backing:?}: the segment keeps its bytes");
+        b[3 * WP] = 9;
+        assert_eq!(bytes(&m)[3 * WP], 9, "{backing:?}: still writable");
+        assert!(m.discard(1, WP as u64).is_err(), "unaligned");
+        assert!(m.discard(0, 5 * WP as u64).is_err(), "beyond the memory");
+    }
+    // A layered memory: the child keeps its snapshot.
+    let mut m = memory(2, 4, MemoryStyle::Static, MemoryBacking::Anonymous);
+    bytes(&m)[0] = 3;
+    let c = m.cow_copy(DirtyScan::Auto).unwrap();
+    m.discard(0, WP as u64).unwrap();
+    assert_eq!((bytes(&m)[0], bytes(&c)[0]), (0, 3));
+}
+
 /// Whether a fork finds the written pages with pagemap on this host.
 const SCANS_DIRTY: bool = cfg!(any(target_os = "linux", target_os = "android"));
 const SCANS: [DirtyScan; 2] = [DirtyScan::Auto, DirtyScan::Flatten];
