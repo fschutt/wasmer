@@ -29,6 +29,8 @@ const GUEST: &str = r#"
   (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
   (import "wasix_32v1" "fd_pipe" (func $fd_pipe (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_renumber" (func $fd_renumber_stdio (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_create_directory" (func $path_create_directory (param i32 i32 i32) (result i32)))
@@ -46,6 +48,8 @@ const GUEST: &str = r#"
   (export "fd_read" (func $fd_read))
   (export "fd_seek" (func $fd_seek))
   (export "fd_pipe" (func $fd_pipe))
+  (export "fd_fdstat_get" (func $fd_fdstat_get))
+  (export "fd_renumber_stdio" (func $fd_renumber_stdio))
   (export "fd_readdir" (func $fd_readdir))
   (export "path_open" (func $path_open))
   (export "path_create_directory" (func $path_create_directory))
@@ -773,4 +777,49 @@ fn fd_seek_on_a_pipe_is_spipe() {
         Errno::Success
     );
     assert_eq!(guest.read_u32(BUF), 4);
+}
+
+/// A pipe moved onto fd 0 (a shell's `cmd <<EOF`) is no character device:
+/// `fd_fdstat_get(0)` answers for the pipe, so `isatty(0)` is false and
+/// bash's `read` asks `lseek` whether it reads a pipe. While fd 0 still holds
+/// the stdio of the process it stays a character device.
+#[test]
+fn fd_fdstat_get_on_stdin_replaced_by_a_pipe() {
+    const CHARACTER_DEVICE: u8 = 2;
+    let mut guest = Guest::new();
+    let filetype = |guest: &mut Guest, fd: i32| {
+        assert_eq!(
+            guest.call("fd_fdstat_get", &[Value::I32(fd), Value::I32(BUF as i32)]),
+            Errno::Success
+        );
+        let mut b = [0u8; 1];
+        guest.memory.view(&guest.store).read(BUF as u64, &mut b).unwrap();
+        b[0]
+    };
+    assert_eq!(filetype(&mut guest, 0), CHARACTER_DEVICE);
+    assert_eq!(
+        guest.call(
+            "fd_pipe",
+            &[Value::I32(OUT as i32), Value::I32(OUT as i32 + 4)]
+        ),
+        Errno::Success
+    );
+    let read_end = guest.read_u32(OUT) as i32;
+    assert_eq!(
+        guest.call("fd_renumber_stdio", &[Value::I32(read_end), Value::I32(0)]),
+        Errno::Success
+    );
+    assert_ne!(filetype(&mut guest, 0), CHARACTER_DEVICE);
+    assert_eq!(
+        guest.call(
+            "fd_seek",
+            &[
+                Value::I32(0),
+                Value::I64(0),
+                Value::I32(1),
+                Value::I32(BUF as i32)
+            ]
+        ),
+        Errno::Spipe
+    );
 }
