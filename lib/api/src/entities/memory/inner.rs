@@ -264,6 +264,38 @@ impl BackendMemory {
         }
     }
 
+    /// Map `len` bytes of `object` over `start..start + len`.
+    #[inline]
+    pub fn map_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+        object: &super::MemoryObject,
+        object_offset: u64,
+        sharing: super::ObjectSharing,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.map_object(
+                store,
+                start,
+                len,
+                object.inner.clone(),
+                object_offset,
+                match sharing {
+                    super::ObjectSharing::Shared => wasmer_vm::Sharing::Shared,
+                    super::ObjectSharing::Private => wasmer_vm::Sharing::Private,
+                },
+            ),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, start, len, object, object_offset, sharing);
+                Err(unsupported("map_object"))
+            }
+        }
+    }
+
     /// Take the objects mapped over `start..start + len` out again.
     #[inline]
     pub fn unmap_object(

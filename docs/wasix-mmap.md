@@ -127,6 +127,78 @@ advice returns `EINVAL`. A range that ends beyond the memory returns
 ## exec
 
 `exec` starts the new program with a new memory, which has no mappings.
+Its System V attachments detach, as they do when the process exits.
+
+## System V shared memory
+
+`shm_get`, `shm_at`, `shm_dt` and `shm_ctl` are in `wasix_32v1` and
+`wasix_64v1`. libc's `shmget`, `shmat`, `shmdt` and `shmctl` call them.
+
+| Name      | Parameters                                                 |
+|-----------|------------------------------------------------------------|
+| `shm_get` | `key: i32, size: size, flags: u32, ret_id: *i32`           |
+| `shm_at`  | `id: i32, addr: ptr, flags: u32, ret_addr: *ptr`           |
+| `shm_dt`  | `addr: ptr`                                                |
+| `shm_ctl` | `id: i32, cmd: u32, buf: *shmid_ds`                        |
+
+The constants are the Linux values: `IPC_PRIVATE` 0, `IPC_CREAT`
+`0o1000`, `IPC_EXCL` `0o2000`, `IPC_RMID` 0, `IPC_SET` 1, `IPC_STAT` 2,
+`SHM_LOCK` 11, `SHM_UNLOCK` 12, `SHM_RDONLY` `0o10000`, `SHM_RND`
+`0o20000`, `SHM_REMAP` `0o40000`. `shm_ctl` ignores `IPC_64` (`0x100`)
+in `cmd`.
+
+The `shmid_ds` of the ABI is 72 bytes, the same in both modules. libc
+copies it into its own `struct shmid_ds`.
+
+| Offset | Field    | Type  |
+|--------|----------|-------|
+| 0      | `key`    | `i32` |
+| 4      | `mode`   | `u32` |
+| 8      | `uid`    | `u32` |
+| 12     | `gid`    | `u32` |
+| 16     | `cuid`   | `u32` |
+| 20     | `cgid`   | `u32` |
+| 24     | `cpid`   | `u32` |
+| 28     | `lpid`   | `u32` |
+| 32     | `segsz`  | `u64` |
+| 40     | `atime`  | `i64` |
+| 48     | `dtime`  | `i64` |
+| 56     | `ctime`  | `i64` |
+| 64     | `nattch` | `u64` |
+
+* The segments belong to the runtime: every process that the runtime
+  runs sees the same keys, like the processes of one machine.
+* A segment is a host memory object, rounded up to 64 KiB pages.
+  `shm_at` maps it shared, like `MAP_SHARED`. With `addr` 0 the engine
+  places it as `mmap` does. Otherwise `addr` must be a 64 KiB page
+  (`SHM_RND` rounds it down) that holds no mapping, unless `SHM_REMAP`
+  is given.
+* A fork child inherits the parent's attachments, and `nattch` counts
+  them. An attachment ends with `shm_dt`, with a `munmap` or `MAP_FIXED`
+  over its whole range, with `exec` and with the exit of the process.
+* `IPC_RMID` removes the key at once. The segment goes with its last
+  attachment, and until then `IPC_STAT` shows `SHM_DEST` (`0o1000`) in
+  `mode`.
+* `shm_dt` takes the address `shm_at` returned. Everything mapped over
+  the range of that attachment comes out, and the range reads as zero.
+* `IPC_SET` takes `uid`, `gid` and the low 9 bits of `mode`. WASIX has
+  no users, so permissions are recorded but not checked. `SHM_RDONLY` is
+  recorded but not enforced, like `prot`. `SHM_LOCK` and `SHM_UNLOCK`
+  do nothing.
+
+Limits: 4096 segments at once (`ENOSPC` past it), 1 TiB per segment
+(`EINVAL`) and 4 TiB for all segments together (`ENOMEM`). A host that
+cannot create another memory object also gives `ENOMEM`.
+
+Errors:
+
+| Errno    | When                                                                     |
+|----------|--------------------------------------------------------------------------|
+| `ENOENT` | `shm_get` without `IPC_CREAT` for a key no segment has                   |
+| `EEXIST` | `IPC_CREAT` with `IPC_EXCL` for a key a segment has                      |
+| `EINVAL` | size 0 or above a limit or the existing segment, an unknown id or `cmd`, an unaligned or mapped `addr`, `shm_dt` where no attachment starts |
+| `ENOSPC` | no segment ids left                                                      |
+| `ENOMEM` | the total size limit, or no room in the memory                           |
 
 ## Hosts
 
