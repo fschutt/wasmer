@@ -20,13 +20,14 @@ use wasmer::{FunctionEnvMut, MemoryOps};
 use wasmer_types::ModuleHash;
 use wasmer_wasix_types::{
     types::Signal,
-    wasi::{Errno, ExitCode},
+    wasi::{Errno, ExitCode, Snapshot0Clockid},
     wasix::ThreadStartType,
 };
 
 use crate::{
     VirtualTaskManager, WasiThread, WasiThreadHandle, WasiThreadId,
-    os::task::signal::{MIN_SIGNAL_INTERVAL, WasiSignalInterval},
+    os::task::signal::{MIN_SIGNAL_INTERVAL, WasiSignalInterval, next_signal_tick},
+    syscalls::platform_clock_time_get,
 };
 
 use super::{
@@ -798,11 +799,19 @@ impl WasiProcess {
 
         let process = Arc::downgrade(&self.inner);
         let sleeper = tasks.clone();
+        let start = monotonic_nanos();
+        let interval_ns = interval.as_nanos();
         let spawned = tasks.task_shared(Box::new(move || {
             Box::pin(async move {
+                let mut tick: u128 = 1;
                 loop {
+                    // sleep until the tick is due, not for a whole interval,
+                    // so the wake latency does not add up
+                    let due = start + tick * interval_ns;
+                    let wait = due.saturating_sub(monotonic_nanos());
+                    let wait = Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX));
                     tokio::select! {
-                        _ = sleeper.sleep_now(interval) => {}
+                        _ = sleeper.sleep_now(wait) => {}
                         // set again, stopped, or the process ended
                         _ = &mut stopped => return,
                     }
@@ -812,6 +821,7 @@ impl WasiProcess {
                     if !raise_signal_interval(&inner, signal, generation) {
                         return;
                     }
+                    tick = next_signal_tick(start, interval_ns, tick, monotonic_nanos());
                 }
             })
         }));
@@ -962,6 +972,12 @@ fn signal_process_internal(process: &LockableWasiProcessInner, signal: Signal) {
     for thread in guard.threads.values() {
         thread.signal(signal);
     }
+}
+
+/// The monotonic clock in nanoseconds, which interval timers count on
+fn monotonic_nanos() -> u128 {
+    platform_clock_time_get(Snapshot0Clockid::Monotonic, 1)
+        .map_or(0, |now| u128::try_from(now).unwrap_or(0))
 }
 
 /// Raises the signal of an interval timer that expired, if the timer is still

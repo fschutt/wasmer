@@ -39,6 +39,19 @@ pub struct WasiSignalInterval {
 /// that a guest cannot make the host raise signals in a busy loop.
 pub const MIN_SIGNAL_INTERVAL: Duration = Duration::from_micros(100);
 
+/// Tick `n` of a timer that started at `start` is due at `start + n *
+/// interval`, so the wake latency does not add up. Returns the tick after
+/// `fired`, or, if the timer fell behind by more than one period at `now`,
+/// the first tick still ahead: missed ticks are skipped, not fired in a
+/// burst. Times are in nanoseconds; `interval` is not 0.
+pub(crate) fn next_signal_tick(start: u128, interval: u128, fired: u128, now: u128) -> u128 {
+    let next = fired + 1;
+    if start + next * interval > now {
+        return next;
+    }
+    (now - start) / interval + 1
+}
+
 pub fn default_signal_handler() -> Arc<DynSignalHandlerAbi> {
     #[derive(Debug)]
     struct DefaultHandler {}

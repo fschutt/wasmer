@@ -270,6 +270,30 @@ mod tests {
         assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
     }
 
+    /// A timer that wakes late keeps its rate: the next tick is due one
+    /// interval after the last due time, and ticks it fell behind on by more
+    /// than one period are skipped, not fired in a burst.
+    #[test]
+    fn a_late_timer_keeps_its_rate_and_skips_missed_ticks() {
+        use crate::os::task::signal::next_signal_tick;
+
+        let (start, interval) = (1_000, 10);
+        // on time, or late by less than one period: the next tick
+        assert_eq!(next_signal_tick(start, interval, 1, 1_010), 2);
+        assert_eq!(next_signal_tick(start, interval, 1, 1_019), 2);
+        assert_eq!(next_signal_tick(start, interval, 7, 1_075), 8);
+        // tick 2 (due at 1_020) is already past: skip to tick 3
+        assert_eq!(next_signal_tick(start, interval, 1, 1_020), 3);
+        // 3.5 periods behind: ticks 2 to 4 are skipped, tick 5 is next
+        assert_eq!(next_signal_tick(start, interval, 1, 1_045), 5);
+        // the tick that comes back is always still ahead of `now`
+        for now in 1_010..1_200 {
+            let next = next_signal_tick(start, interval, 1, now);
+            assert!(start + next * interval > now);
+            assert!(next == 2 || start + (next - 1) * interval <= now);
+        }
+    }
+
     /// Setting a timer again, stopping it, and the end of its process each
     /// end the old host task at once, so a signal has at most one live task.
     #[cfg(feature = "sys-thread")]
