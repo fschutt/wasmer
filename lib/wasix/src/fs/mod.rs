@@ -525,7 +525,8 @@ impl WasiFsRoot {
                 _ => {}
             }
         }
-        if !proc_mounts::under_proc(&abs) || self.root.metadata(Path::new(proc_mounts::PROC_DIR)).is_ok()
+        if !proc_mounts::under_proc(&abs)
+            || self.root.metadata(Path::new(proc_mounts::PROC_DIR)).is_ok()
         {
             return None;
         }
@@ -571,7 +572,10 @@ impl FileSystem for WasiFsRoot {
         }
         let entries = self.root.read_dir(path)?;
         let is_root = path.components().all(|c| {
-            matches!(c, std::path::Component::RootDir | std::path::Component::CurDir)
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::CurDir
+            )
         });
         if is_root && self.proc_path(Path::new(proc_mounts::PROC_DIR)).is_some() {
             let mut all: Vec<_> = entries.filter_map(|e| e.ok()).collect();
@@ -603,7 +607,9 @@ impl FileSystem for WasiFsRoot {
     }
 
     fn rename<'a>(&'a self, from: &Path, to: &Path) -> BoxFuture<'a, virtual_fs::Result<()>> {
-        let refused = self.refuse_in_proc(from).and_then(|_| self.refuse_in_proc(to));
+        let refused = self
+            .refuse_in_proc(from)
+            .and_then(|_| self.refuse_in_proc(to));
         let from = from.to_owned();
         let to = to.to_owned();
         let this = self.clone();
@@ -662,7 +668,10 @@ impl virtual_fs::FileOpener for WasiFsRoot {
                 proc_mounts::ProcNode::Dir => Err(FsError::NotAFile),
             };
         }
-        self.root.new_open_options().options(conf.clone()).open(path)
+        self.root
+            .new_open_options()
+            .options(conf.clone())
+            .open(path)
     }
 }
 
@@ -2908,10 +2917,9 @@ impl WasiFs {
         use virtual_fs::fs_stats::fs_type;
         let pseudo = |t: u64| virtual_fs::FsStats::memory(t, 0, 0, t);
         let stats = match kind {
-            Kind::File { path, .. } | Kind::Dir { path, .. } => self
-                .root_fs
-                .statfs(path)
-                .map_err(fs_error_into_wasi_err)?,
+            Kind::File { path, .. } | Kind::Dir { path, .. } => {
+                self.root_fs.statfs(path).map_err(fs_error_into_wasi_err)?
+            }
             Kind::Root { .. } => self
                 .root_fs
                 .statfs(Path::new("/"))
@@ -2924,9 +2932,7 @@ impl WasiFs {
                     .into_path_buf();
                 // The symlink itself lives in its parent directory's file system.
                 let dir = symlink_path.parent().unwrap_or(Path::new("/"));
-                self.root_fs
-                    .statfs(dir)
-                    .map_err(fs_error_into_wasi_err)?
+                self.root_fs.statfs(dir).map_err(fs_error_into_wasi_err)?
             }
             Kind::PipeTx { .. } | Kind::PipeRx { .. } | Kind::DuplexPipe { .. } => {
                 pseudo(fs_type::PIPEFS)

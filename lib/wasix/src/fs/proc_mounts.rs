@@ -133,10 +133,16 @@ mod tests {
 
     fn root_with_tmp() -> MountFileSystem {
         let root = MountFileSystem::new();
-        root.mount(Path::new("/"), Arc::new(TmpFileSystem::new()) as Arc<dyn FileSystem + Send + Sync>)
-            .unwrap();
-        root.mount(Path::new("/my dir"), Arc::new(TmpFileSystem::new()) as Arc<dyn FileSystem + Send + Sync>)
-            .unwrap();
+        root.mount(
+            Path::new("/"),
+            Arc::new(TmpFileSystem::new()) as Arc<dyn FileSystem + Send + Sync>,
+        )
+        .unwrap();
+        root.mount(
+            Path::new("/my dir"),
+            Arc::new(TmpFileSystem::new()) as Arc<dyn FileSystem + Send + Sync>,
+        )
+        .unwrap();
         root
     }
 
@@ -155,7 +161,10 @@ mod tests {
         assert_eq!(proc_node(Path::new("/proc")), Some(ProcNode::Dir));
         assert_eq!(proc_node(Path::new("/proc/self")), Some(ProcNode::Dir));
         assert_eq!(proc_node(Path::new("/proc/mounts")), Some(ProcNode::Mounts));
-        assert_eq!(proc_node(Path::new("/proc/self/mounts")), Some(ProcNode::Mounts));
+        assert_eq!(
+            proc_node(Path::new("/proc/self/mounts")),
+            Some(ProcNode::Mounts)
+        );
         assert_eq!(proc_node(Path::new("/proc/cpuinfo")), None);
         assert_eq!(proc_node(Path::new("/procx")), None);
         assert!(under_proc(Path::new("/proc/cpuinfo")));
