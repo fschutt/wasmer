@@ -1442,11 +1442,11 @@ pub fn anyhow_err_to_runtime_err(err: anyhow::Error) -> WasiRuntimeError {
 
 pub(crate) unsafe fn handle_rewind<M: MemorySize, T>(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
-) -> Option<T>
+) -> Result<Option<T>, WasiError>
 where
     T: serde::de::DeserializeOwned,
 {
-    unsafe { handle_rewind_ext::<M, T>(ctx, HandleRewindType::ResultDriven) }.flatten()
+    Ok(unsafe { handle_rewind_ext::<M, T>(ctx, HandleRewindType::ResultDriven) }?.flatten())
 }
 
 pub(crate) enum HandleRewindType {
@@ -1460,24 +1460,24 @@ pub(crate) enum HandleRewindType {
 pub(crate) unsafe fn handle_rewind_ext_with_default<M: MemorySize, T>(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
     type_: HandleRewindType,
-) -> Option<T>
+) -> Result<Option<T>, WasiError>
 where
     T: serde::de::DeserializeOwned + Default,
 {
-    let ret = unsafe { handle_rewind_ext::<M, T>(ctx, type_) };
-    ret.unwrap_or_default()
+    let ret = unsafe { handle_rewind_ext::<M, T>(ctx, type_) }?;
+    Ok(ret.unwrap_or_default())
 }
 
 pub(crate) unsafe fn handle_rewind_ext<M: MemorySize, T>(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
     type_: HandleRewindType,
-) -> Option<Option<T>>
+) -> Result<Option<Option<T>>, WasiError>
 where
     T: serde::de::DeserializeOwned,
 {
     let env = ctx.data();
     if !env.thread.has_rewind_of_type(type_) {
-        return None;
+        return Ok(None);
     };
 
     // If the stack has been restored
@@ -1490,7 +1490,7 @@ where
         // Notify asyncify that we are no longer rewinding
         let Some(asyncify) = static_module_asyncify(ctx.data()) else {
             warn!("failed to handle rewind because the module does not export asyncify");
-            return Some(None);
+            return Ok(Some(None));
         };
         if let Err(err) = asyncify.stop_rewind(ctx) {
             warn!("failed to stop rewinding the stack - {err}");
@@ -1502,7 +1502,7 @@ where
             set_memory_stack::<M>(env, &mut store, memory_stack);
         }
 
-        match result.rewind_result {
+        Ok(match result.rewind_result {
             RewindResultType::RewindRestart => {
                 tracing::trace!(%pid, %tid, "rewind for syscall restart");
                 None
@@ -1513,14 +1513,29 @@ where
             }
             RewindResultType::RewindWithResult(rewind_result) => {
                 tracing::trace!(%pid, %tid, "rewind with result (data={})", rewind_result.len());
-                let (ret, _) = bincode::serde::decode_from_slice(&rewind_result, config::legacy())
-                    .expect("failed to deserialize the rewind result");
+                let (ret, _) =
+                    match bincode::serde::decode_from_slice(&rewind_result, config::legacy()) {
+                        Ok(ret) => ret,
+                        Err(err) => {
+                            // The saved result belongs to another call: the stack was
+                            // rewound into a syscall other than the one that suspended
+                            // it. The process cannot continue, but the host must not
+                            // panic for it.
+                            tracing::error!(
+                                %pid,
+                                %tid,
+                                %err,
+                                "the rewind result does not fit this syscall"
+                            );
+                            return Err(WasiError::Exit(Errno::Fault.into()));
+                        }
+                    };
                 Some(Some(ret))
             }
-        }
+        })
     } else {
         tracing::trace!(%pid, %tid, "rewind miss");
-        Some(None)
+        Ok(Some(None))
     }
 }
 
