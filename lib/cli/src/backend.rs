@@ -304,6 +304,17 @@ pub struct RuntimeOptions {
     #[clap(long = "enable-nan-canonicalization")]
     enable_nan_canonicalization: bool,
 
+    /// Compile WASIX modules without the code that unwinds the wasm stack
+    /// for `fork`.
+    ///
+    /// With that code, a module that was built without asyncify can fork,
+    /// for example a module that uses wasm exceptions. A module that does
+    /// not import `proc_fork` is compiled the same either way.
+    ///
+    /// Available for Cranelift.
+    #[clap(long)]
+    disable_fork_unwind: bool,
+
     /// Disable LLVM non-volatile memory operations.
     ///
     /// Available for LLVM.
@@ -603,6 +614,9 @@ impl RuntimeOptions {
             #[cfg(feature = "cranelift")]
             BackendType::Cranelift => {
                 let mut config = wasmer_compiler_cranelift::Cranelift::new();
+                if !self.disable_fork_unwind {
+                    config.unwind_imports(wasmer_wasix::engine_unwind_imports());
+                }
                 if self.enable_experimental_unaligned_memory_accesses {
                     config.allow_experimental_unaligned_memory_accesses(true);
                 }
@@ -764,6 +778,9 @@ impl BackendType {
             #[cfg(feature = "cranelift")]
             Self::Cranelift => {
                 let mut config = wasmer_compiler_cranelift::Cranelift::new();
+                if !runtime_opts.disable_fork_unwind {
+                    config.unwind_imports(wasmer_wasix::engine_unwind_imports());
+                }
                 if runtime_opts.experimental_artifact {
                     config.experimental_artifact(true);
                 }
