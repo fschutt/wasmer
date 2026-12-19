@@ -493,6 +493,9 @@ impl WasiProcess {
 
     pub(super) fn set_pid(&mut self, pid: WasiProcessId) {
         self.pid = pid;
+        // The inner copy is what a child (ppid, SIGCHLD) and the signal
+        // tracing read; it was left at the placeholder 0.
+        self.inner.0.lock().unwrap().pid = pid;
     }
 
     /// Gets the process ID of this process
