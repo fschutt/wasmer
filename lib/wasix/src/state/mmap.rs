@@ -8,6 +8,8 @@
 
 use std::collections::BTreeMap;
 
+use super::sysv_shm::ShmAttachment;
+
 /// Mappings are placed and sized in whole wasm pages, which are whole host
 /// pages on every host (4, 16 and 64 KiB).
 pub(crate) const MAP_PAGE: u64 = wasmer_types::WASM_PAGE_SIZE as u64;
@@ -49,6 +51,10 @@ pub(crate) struct MmapTable {
     /// Every range the engine grew the memory for (start → length,
     /// merged); the rest of the memory belongs to the guest's allocator.
     owned: BTreeMap<u64, u64>,
+    /// System V attachments by start address (`shmat`): length and the
+    /// attachment. One goes when no byte of its range is mapped any more;
+    /// a clone of the table (a fork) attaches again.
+    attached: BTreeMap<u64, (u64, ShmAttachment)>,
 }
 
 impl MmapTable {
@@ -92,11 +98,35 @@ impl MmapTable {
         self.regions.insert(region.start, region);
     }
 
+    /// Add the mapping of a System V segment, attached by `attachment`.
+    pub fn insert_attached(&mut self, region: Region, attachment: ShmAttachment) {
+        self.insert(region);
+        self.attached.insert(region.start, (region.len, attachment));
+    }
+
+    /// The attachment whose mapping starts at `start` and its length
+    /// (`shmdt` takes the start address).
+    pub fn attachment_at(&self, start: u64) -> Option<(u64, &ShmAttachment)> {
+        self.attached.get(&start).map(|(len, a)| (*len, a))
+    }
+
     /// Remove the mappings over `start..start + len` (splitting those that
     /// reach past it) and return the removed pieces. The pieces inside
-    /// ranges the engine grew become free again.
+    /// ranges the engine grew become free again. Attachments with nothing
+    /// mapped left detach.
     pub fn remove(&mut self, start: u64, len: u64) -> Vec<Region> {
-        self.cut(start, len, true)
+        let pieces = self.cut(start, len, true);
+        let end = start + len;
+        let gone: Vec<u64> = self
+            .attached
+            .range(..end)
+            .filter(|&(&s, &(l, _))| s + l > start && !self.is_mapped(s, l))
+            .map(|(&s, _)| s)
+            .collect();
+        for s in gone {
+            self.attached.remove(&s);
+        }
+        pieces
     }
 
     fn cut(&mut self, start: u64, len: u64, give_back: bool) -> Vec<Region> {

@@ -73,6 +73,10 @@ struct State {
     /// Total number of active tasks (threads) across all processes.
     task_count: Arc<AtomicUsize>,
 
+    /// System V shared memory: the processes of this control plane share
+    /// its keys, as the processes of one machine do.
+    sysv_shm: Arc<crate::state::sysv_shm::SysvShm>,
+
     /// Mutable state.
     mutable: RwLock<MutableState>,
 }
@@ -92,6 +96,7 @@ impl WasiControlPlane {
             state: Arc::new(State {
                 config,
                 task_count: Arc::new(AtomicUsize::new(0)),
+                sysv_shm: crate::state::sysv_shm::SysvShm::new(Default::default()),
                 mutable: RwLock::new(MutableState {
                     process_seed: 0,
                     processes: Default::default(),
@@ -112,6 +117,11 @@ impl WasiControlPlane {
     /// Returns the configuration for this control plane
     pub(crate) fn config(&self) -> &ControlPlaneConfig {
         &self.state.config
+    }
+
+    /// The System V shared memory of this control plane.
+    pub(crate) fn sysv_shm(&self) -> &Arc<crate::state::sysv_shm::SysvShm> {
+        &self.state.sysv_shm
     }
 
     /// Register a new task.

@@ -22,6 +22,7 @@ mod func_env;
 mod handles;
 mod linker;
 pub(crate) mod mmap;
+pub(crate) mod sysv_shm;
 mod types;
 
 use std::{
