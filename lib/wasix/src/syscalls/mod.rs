@@ -675,6 +675,9 @@ pub(crate) fn rerun_after_signals(
     }
     WasiEnv::do_pending_link_operations(ctx, false)?;
     match WasiEnv::process_signals_and_exit(ctx)? {
+        // Signals that stay queued (left for a pending rewind) would end the next wait
+        // at once: the call returns EINTR instead of spinning.
+        Ok(HandlerRun::None) if ctx.data().thread.has_signals() => Ok(false),
         Ok(run) => Ok(!AfterHandler::InterruptUnlessRestart.interrupts(run)),
         Err(_) => Ok(false),
     }
