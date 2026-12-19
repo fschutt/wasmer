@@ -767,12 +767,8 @@ impl WasiEnv {
             let signals = env.thread.pop_signals();
             if !signals.is_empty() {
                 for sig in signals {
-                    if sig == Signal::Sigint
-                        || sig == Signal::Sigquit
-                        || sig == Signal::Sigkill
-                        || sig == Signal::Sigabrt
-                        || sig == Signal::Sigpipe
-                    {
+                    // No handler: the POSIX default action applies (SIGTERM, SIGHUP, SIGUSR1, ... end the process)
+                    if crate::os::task::signal::default_action_terminates(sig) {
                         let exit_code = env.thread.set_or_get_exit_code_for_signal(sig);
                         return Err(WasiError::Exit(exit_code));
                     } else {
