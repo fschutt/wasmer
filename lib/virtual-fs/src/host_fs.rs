@@ -250,6 +250,19 @@ impl crate::FileSystem for FileSystem {
             .and_then(TryInto::try_into)
             .map_err(Into::into)
     }
+
+    fn sync_dir(&self, path: &Path) -> Result<()> {
+        let path = self.prepare_path(path)?;
+
+        if !fs::metadata(&path)?.is_dir() {
+            return Err(FsError::BaseNotDirectory);
+        }
+        // A directory opened read-only flushes its entries with fsync on
+        // Unix. Windows has no handle to flush a directory through.
+        #[cfg(unix)]
+        fs::File::open(&path)?.sync_all()?;
+        Ok(())
+    }
 }
 
 impl TryInto<Metadata> for std::fs::Metadata {
