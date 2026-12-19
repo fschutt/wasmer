@@ -41,7 +41,7 @@ use futures::{Future, future::BoxFuture};
 use tracing::{debug, trace};
 use virtual_fs::{
     ArcFileSystem, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
-    TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
+    SubtreeFileSystem, TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
 };
 use wasmer_config::package::PackageId;
 use wasmer_wasix_types::{
@@ -821,14 +821,59 @@ impl WasiFs {
         }
 
         for mount in &package_mounts.mounts {
-            self.root_fs.root().mount_with_source(
-                &mount.guest_path,
-                &mount.source_path,
-                Self::writable_package_mount(mount.fs.clone(), self.root_fs.memory_limiter()),
-            )?;
+            let package =
+                Self::writable_package_mount(mount.fs.clone(), self.root_fs.memory_limiter());
+            match self.view_of_folder(&mount.guest_path) {
+                // the folder has files already (the `/bin` of another package, or of the root layer): the package stacks below them, so the
+                // files of both stay visible
+                Some(current) => {
+                    let lower: Arc<dyn FileSystem + Send + Sync> =
+                        if mount.source_path == Path::new("/") {
+                            package
+                        } else {
+                            Arc::new(SubtreeFileSystem::new(package, mount.source_path.clone()))
+                        };
+                    let stacked = OverlayFileSystem::new(
+                        ArcFileSystem::new(current),
+                        [ArcFileSystem::new(lower)],
+                    );
+                    self.root_fs
+                        .root()
+                        .set_mount(&mount.guest_path, Arc::new(stacked))?;
+                }
+                None => {
+                    self.root_fs.root().mount_with_source(
+                        &mount.guest_path,
+                        &mount.source_path,
+                        package,
+                    )?;
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// The folder `path` as the root file system shows it now, as a file system of its own: the deepest mount that holds the folder,
+    /// seen from the folder down. `None` when no file system has a folder there.
+    fn view_of_folder(&self, path: &Path) -> Option<Arc<dyn FileSystem + Send + Sync>> {
+        let wanted: PathBuf = Path::new("/").join(path.strip_prefix("/").unwrap_or(path));
+        let best = self
+            .root_fs
+            .root()
+            .mount_entries()
+            .into_iter()
+            .filter(|entry| wanted.starts_with(&entry.path))
+            .max_by_key(|entry| entry.path.components().count())?;
+        let inside = wanted.strip_prefix(&best.path).ok()?;
+        let view: Arc<dyn FileSystem + Send + Sync> = Arc::new(SubtreeFileSystem::new(
+            best.fs,
+            best.source_path.join(inside),
+        ));
+        view.metadata(Path::new("/"))
+            .ok()
+            .filter(|meta| meta.is_dir())
+            .map(|_| view)
     }
 
     /// Created for the builder API. like `new` but with more information
@@ -3871,6 +3916,75 @@ mod tests {
                 .unwrap()
                 .is_file()
         );
+    }
+
+    /// A package whose only mount is a `/bin` folder that holds the one file `name`.
+    fn package_with_bin(id: &str, name: &str) -> BinaryPackage {
+        let bin = TmpFileSystem::new();
+        bin.new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new(&format!("/{name}")))
+            .unwrap();
+        BinaryPackage {
+            id: PackageId::new_named(id, "0.1.0".parse().unwrap()),
+            package_ids: vec![],
+            webc_version: webc::Version::V3,
+            when_cached: None,
+            entrypoint_cmd: None,
+            hash: OnceCell::new(),
+            package_mounts: Some(Arc::new(BinaryPackageMounts {
+                root_layer: None,
+                mounts: vec![BinaryPackageMount {
+                    guest_path: PathBuf::from("/bin"),
+                    fs: Arc::new(bin),
+                    source_path: PathBuf::from("/"),
+                }],
+            })),
+            commands: vec![],
+            uses: vec![],
+            additional_host_mapped_directories: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn packages_that_mount_bin_stack_and_the_files_of_the_root_and_of_both_stay_visible() {
+        let inodes = WasiInodes::new();
+        let fs_backing =
+            WasiFsRoot::from_filesystem(Arc::new(RootFileSystemBuilder::default().build_tmp()));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        // the file that the first package (bash) puts into the root layer
+        let _ = wasi_fs.root_fs.create_dir(Path::new("/bin"));
+        wasi_fs
+            .root_fs
+            .new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new("/bin/sh"))
+            .unwrap();
+
+        wasi_fs
+            .conditional_union(&package_with_bin("ns/gawk", "gawk"))
+            .await
+            .unwrap();
+        wasi_fs
+            .conditional_union(&package_with_bin("ns/m4", "m4"))
+            .await
+            .unwrap();
+
+        for name in ["sh", "gawk", "m4"] {
+            let found = wasi_fs.root_fs.metadata(&Path::new("/bin").join(name));
+            assert!(found.is_ok_and(|m| m.is_file()), "/bin/{name} is missing");
+        }
+        let names: Vec<String> = wasi_fs
+            .root_fs
+            .read_dir(Path::new("/bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in ["sh", "gawk", "m4"] {
+            assert!(names.iter().any(|n| n == name), "{names:?}");
+        }
     }
 
     #[tokio::test]

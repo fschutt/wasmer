@@ -43,6 +43,7 @@ pub mod null_file;
 pub mod passthru_fs;
 pub mod random_file;
 pub mod special_file;
+pub mod subtree_fs;
 pub mod tmp_fs;
 pub mod zero_file;
 // tty_file -> see wasmer_wasi::tty_file
@@ -74,6 +75,7 @@ pub use passthru_fs::*;
 pub use pipe::*;
 pub use special_file::*;
 pub use static_file::StaticFile;
+pub use subtree_fs::*;
 pub use tmp_fs::*;
 pub use trace_fs::TraceFileSystem;
 #[cfg(feature = "webc-fs")]
