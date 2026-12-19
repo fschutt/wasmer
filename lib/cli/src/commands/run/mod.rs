@@ -649,11 +649,25 @@ impl Run {
         module_hash: ModuleHash,
         runtime: Arc<dyn Runtime + Send + Sync>,
     ) -> Result<(), Error> {
-        let program_name = wasm_path.display().to_string();
         let runtime = self.maybe_wrap_runtime_for_module(&module, runtime)?;
+        let is_wasix = wasmer_wasix::is_wasix_module(&module);
 
-        let mut runner =
-            self.build_wasi_runner(&runtime, wasmer_wasix::is_wasix_module(&module))?;
+        let mut runner = self.build_wasi_runner(&runtime, is_wasix)?;
+
+        // A module inside a mapped directory runs under its guest path: that
+        // is its argv[0] and the target of /proc/self/exe. Elsewhere it keeps
+        // the host path as argv[0] and has no /proc/self/exe.
+        let (_, mapped_directories) = self.wasi.build_mapped_directories(is_wasix)?;
+        let guest_path = wasm_path.canonicalize().ok().and_then(|host| {
+            wasmer_wasix::runners::guest_path_of_host_file(&mapped_directories, &host)
+        });
+        let program_name = match &guest_path {
+            Some(guest_path) => {
+                runner.with_exe_path(guest_path.clone());
+                guest_path.clone()
+            }
+            None => wasm_path.display().to_string(),
+        };
         self.configure_wasi_runner_for_napi(&module, &mut runner);
         runner.run_wasm(
             RuntimeOrEngine::Runtime(runtime),
