@@ -149,6 +149,10 @@ impl VirtualFile for TraceFile {
         self.file.set_len(new_size)
     }
 
+    fn fs_stats(&self) -> crate::Result<crate::FsStats> {
+        self.file.fs_stats()
+    }
+
     fn unlink(&mut self) -> crate::Result<()> {
         self.file.unlink()
     }

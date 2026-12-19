@@ -515,6 +515,15 @@ impl WasiFsRoot {
     /// The normalised absolute path, when `path` lies in the engine's `/proc`
     /// view: it is at or below `/proc` and the guest's root has no `/proc`.
     fn proc_path(&self, path: &Path) -> Option<PathBuf> {
+        // Most paths do not name /proc at all: answer them without allocating.
+        if !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .windows(4)
+            .any(|w| w == b"proc")
+        {
+            return None;
+        }
         let mut abs = PathBuf::from("/");
         for component in path.components() {
             match component {
@@ -2975,15 +2984,39 @@ impl WasiFs {
         })
     }
 
+    /// `statfs` of the file system that holds `path`. A path that is gone
+    /// (unlinked while open) is answered by its nearest existing parent,
+    /// which lies in the same file system unless a mount was removed too.
+    fn statfs_of_nearest(&self, path: &Path) -> Result<virtual_fs::FsStats, Errno> {
+        let mut at = path;
+        loop {
+            match self.root_fs.statfs(at) {
+                Err(FsError::EntryNotFound) => match at.parent() {
+                    Some(parent) => at = parent,
+                    None => return Err(Errno::Noent),
+                },
+                other => return other.map_err(fs_error_into_wasi_err),
+            }
+        }
+    }
+
     /// `statfs` of the file system that holds an inode. Pipes, sockets and the
     /// other kernel-object fds report Linux's pseudo file systems for them.
     pub fn get_statfs_for_kind(&self, kind: &Kind) -> Result<Fsstat, Errno> {
         use virtual_fs::fs_stats::fs_type;
         let pseudo = |t: u64| virtual_fs::FsStats::memory(t, 0, 0, t);
         let stats = match kind {
-            Kind::File { path, .. } | Kind::Dir { path, .. } => {
-                self.root_fs.statfs(path).map_err(fs_error_into_wasi_err)?
-            }
+            // An open file answers itself (fstatfs), so it still answers
+            // after it was unlinked.
+            Kind::File {
+                handle: Some(handle),
+                path,
+                ..
+            } => match handle.read().unwrap().fs_stats() {
+                Ok(stats) => stats,
+                Err(_) => self.statfs_of_nearest(path)?,
+            },
+            Kind::File { path, .. } | Kind::Dir { path, .. } => self.statfs_of_nearest(path)?,
             Kind::Root { .. } => self
                 .root_fs
                 .statfs(Path::new("/"))
