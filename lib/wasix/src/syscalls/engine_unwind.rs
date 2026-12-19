@@ -16,17 +16,34 @@ use super::*;
 /// The import namespaces a module can take a WASIX syscall from.
 const WASIX_NAMESPACES: [&str; 2] = ["wasix_32v1", "wasix_64v1"];
 
-/// The syscalls that unwind the wasm stack with the engine's unwind support.
+/// The namespace from which a dynamically linked module imports the
+/// functions of the other modules of its tree.
+const DYNAMIC_LINKING_NAMESPACE: &str = "env";
+
+/// The custom section that marks a dynamically linked module.
+const DYNAMIC_LINKING_SECTION: &str = "dylink.0";
+
+/// The imports through which the engine's unwind support unwinds the wasm
+/// stack.
 ///
 /// A compiler that gets this list through its `unwind_imports` option
 /// compiles the modules that import one of these syscalls so that the
 /// syscall works without asyncify. Today that is `proc_fork` with a copy of
 /// the memory.
+///
+/// A module of a dynamically linked tree is compiled that way too. Each
+/// function it imports from `env` comes from another module of the tree, and
+/// the call may lead to `proc_fork`.
 pub fn engine_unwind_imports() -> Vec<UnwindImport> {
-    WASIX_NAMESPACES
+    let mut imports: Vec<UnwindImport> = WASIX_NAMESPACES
         .iter()
         .map(|namespace| UnwindImport::new(*namespace, "proc_fork"))
-        .collect()
+        .collect();
+    imports.push(UnwindImport::namespace_in_modules_with(
+        DYNAMIC_LINKING_NAMESPACE,
+        DYNAMIC_LINKING_SECTION,
+    ));
+    imports
 }
 
 /// Whether `module` was compiled so that the engine can unwind the wasm
