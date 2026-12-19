@@ -26,7 +26,7 @@ mod types;
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::Waker,
     time::Duration,
 };
@@ -167,7 +167,7 @@ pub(crate) struct WasiState {
     /// The real, effective and saved user and group ids of the process.
     /// Children inherit them; `proc_credentials_set` changes them. Read them
     /// with [`Self::credentials`].
-    pub credentials: Mutex<wasmer_wasix_types::wasi::Credentials>,
+    pub credentials: Arc<Mutex<wasmer_wasix_types::wasi::Credentials>>,
     /// The user and group the instance started as. A host file of the
     /// engine's own user shows these ids, as a Linux user namespace maps one
     /// outside id to one inside; a later `proc_credentials_set` does not move
@@ -327,7 +327,7 @@ impl WasiState {
             signals: Mutex::new(self.signals.lock().unwrap().clone()),
             // A forked process re-registers from its own instance.
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
-            credentials: Mutex::new(self.credentials()),
+            credentials: Arc::new(Mutex::new(self.credentials())),
             instance_ids: self.instance_ids,
             preopen: self.preopen.clone(),
         }

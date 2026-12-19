@@ -157,7 +157,7 @@ impl WasiEnvInit {
                 envs: std::sync::Mutex::new(self.state.envs.lock().unwrap().deref().clone()),
                 signals: std::sync::Mutex::new(self.state.signals.lock().unwrap().deref().clone()),
                 signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
-                credentials: std::sync::Mutex::new(self.state.credentials()),
+                credentials: Arc::new(std::sync::Mutex::new(self.state.credentials())),
                 instance_ids: self.state.instance_ids,
                 preopen: self.state.preopen.clone(),
             },
@@ -308,6 +308,15 @@ impl WasiEnv {
         thread.copy_stack_from(&self.thread);
 
         let state = Arc::new(self.state.fork());
+        {
+            // The child is in its parent's group and session, and its
+            // credentials are its state's.
+            let (pgid, sid) = self.process.group_and_session();
+            let mut inner = process.lock();
+            inner.pgid = pgid;
+            inner.sid = sid;
+            inner.credentials = Some(state.credentials.clone());
+        }
 
         let bin_factory = self.bin_factory.clone();
 
@@ -495,6 +504,7 @@ impl WasiEnv {
             on_called: None,
         };
         env.owned_handles.push(thread);
+        env.process.lock().credentials = Some(env.state.credentials.clone());
 
         // TODO: should not be here - should be callers responsibility!
         for pkg in &init.webc_dependencies {

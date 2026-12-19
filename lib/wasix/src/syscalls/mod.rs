@@ -1536,8 +1536,10 @@ pub(crate) fn _prepare_wasi(
         *wasi_env.state.args.lock().unwrap() = args;
     }
 
-    // A new program image: the saved ids become the effective ones.
+    // A new program image: the saved ids become the effective ones, and a
+    // parent may no longer move the process to another group.
     wasi_env.state.exec_credentials();
+    wasi_env.process.lock().has_execd = true;
 
     // Update the env vars
     if let Some(envs) = envs {

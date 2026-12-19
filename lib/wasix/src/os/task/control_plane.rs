@@ -157,6 +157,44 @@ impl WasiControlPlane {
         mutable.next_process_id()
     }
 
+    /// The processes of the instance that still run, in pid order.
+    pub fn live_processes(&self) -> Vec<WasiProcess> {
+        let mut procs: Vec<_> = self
+            .state
+            .mutable
+            .read()
+            .unwrap()
+            .processes
+            .values()
+            .filter(|p| p.is_alive())
+            .cloned()
+            .collect();
+        procs.sort_by_key(|p| p.pid().raw());
+        procs
+    }
+
+    /// Whether `pid` names a process that runs, or one that ended and its
+    /// parent, still running, has not waited for yet (a zombie). A process
+    /// that ended and was waited for, or whose parent ended, is gone.
+    pub fn process_exists(&self, pid: WasiProcessId) -> bool {
+        let Some(process) = self.get_process(pid) else {
+            return false;
+        };
+        process.is_alive()
+            || self
+                .live_processes()
+                .iter()
+                .any(|parent| parent.lock().children.iter().any(|c| c.pid() == pid))
+    }
+
+    /// The running members of process group `pgid`.
+    pub fn group_members(&self, pgid: WasiProcessId) -> Vec<WasiProcess> {
+        self.live_processes()
+            .into_iter()
+            .filter(|p| p.group_and_session().0 == pgid)
+            .collect()
+    }
+
     /// Gets a reference to a running process
     pub fn get_process(&self, pid: WasiProcessId) -> Option<WasiProcess> {
         self.state

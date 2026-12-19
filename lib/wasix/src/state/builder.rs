@@ -1043,10 +1043,10 @@ impl WasiEnvBuilder {
             envs: std::sync::Mutex::new(conv_env_vars(self.envs)),
             signals: std::sync::Mutex::new(self.signals.iter().map(|s| (s.sig, s.disp)).collect()),
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
-            credentials: std::sync::Mutex::new(crate::state::credentials_for(
+            credentials: Arc::new(std::sync::Mutex::new(crate::state::credentials_for(
                 instance_ids.0,
                 instance_ids.1,
-            )),
+            ))),
             instance_ids,
         };
 
