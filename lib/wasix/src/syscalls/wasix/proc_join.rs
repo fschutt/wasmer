@@ -10,6 +10,10 @@ use crate::{WasiProcess, syscalls::*};
 #[derive(Serialize, Deserialize)]
 enum JoinStatusResult {
     Nothing,
+    /// WNOHANG and no child has changed state: the pid reads as `Some(0)`, which waitpid
+    /// returns as 0 with every libc (one that maps the status `Nothing` to 0, and one
+    /// that returns the pid as it reads it).
+    Running,
     Exited(WasiProcessId, ExitCode),
     Err(Errno),
 }
@@ -52,6 +56,17 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                     tag: JoinStatusType::Nothing,
                     u: JoinStatusUnion { nothing: 0 },
                 },
+                JoinStatusResult::Running => {
+                    let option_pid = OptionPid {
+                        tag: OptionTag::Some,
+                        pid: 0,
+                    };
+                    pid_ptr.write(&view, option_pid).ok();
+                    JoinStatus {
+                        tag: JoinStatusType::Nothing,
+                        u: JoinStatusUnion { nothing: 0 },
+                    }
+                }
                 JoinStatusResult::Exited(pid, exit_code) => {
                     let option_pid = OptionPid {
                         tag: OptionTag::Some,
@@ -110,6 +125,15 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
 
     // If the ID is maximum then it means wait for any of the children
     let pid = match option_pid {
+        None if flags.contains(JoinFlags::NON_BLOCKING) => {
+            // waitpid(-1, WNOHANG): reap a child that has finished, never wait.
+            let result = match ctx.data().process.try_join_any_child() {
+                Ok(Some((pid, exit_code))) => JoinStatusResult::Exited(pid, exit_code),
+                Ok(None) => JoinStatusResult::Running,
+                Err(err) => JoinStatusResult::Err(err),
+            };
+            return ret_result(ctx, result);
+        }
         None => {
             let mut process = ctx.data_mut().process.clone();
 
@@ -190,7 +214,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                 if was_child {
                     ctx.data().process.lock().children.push(process);
                 }
-                ret_result(ctx, JoinStatusResult::Nothing)
+                ret_result(ctx, JoinStatusResult::Running)
             }
         } else {
             // Wait for the process to finish
