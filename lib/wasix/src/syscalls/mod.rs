@@ -357,11 +357,23 @@ where
             if let Poll::Ready(res) = Pin::new(&mut self.pinned_work).poll(cx) {
                 return Poll::Ready(Ok(res));
             }
-            if let Some(signals) = self.ctx.data().thread.pop_signals_or_subscribe(cx.waker()) {
-                if let Err(err) = WasiEnv::process_signals_internal(self.ctx, signals) {
-                    return Poll::Ready(Err(err));
-                }
-                return Poll::Ready(Ok(Err(Errno::Intr)));
+            if self.ctx.data().thread.has_signals_or_subscribe(cx.waker()) {
+                // The same rules as AsyncifyPoller: SIGKILL and an unhandled terminating
+                // signal end the process, a guest handler makes the call EINTR, and an
+                // ignored signal leaves it waiting.
+                return match WasiEnv::process_signals_and_exit(self.ctx) {
+                    Ok(Ok(true)) => Poll::Ready(Ok(Err(Errno::Intr))),
+                    Ok(Ok(false)) => {
+                        self.ctx.data().thread.signals_subscribe(cx.waker());
+                        // A Sigwakeup asks for pending link operations.
+                        if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Pending
+                    }
+                    Ok(Err(err)) => Poll::Ready(Ok(Err(err))),
+                    Err(err) => Poll::Ready(Err(err)),
+                };
             }
             Poll::Pending
         }
@@ -372,6 +384,14 @@ where
     let tasks = env.tasks().clone();
     let poller = SignalPoller { ctx, pinned_work };
     block_on_with_timeout(&tasks, timeout, poller)
+}
+
+/// How a wait under [`AsyncifyPoller`] ended.
+enum Waited<T> {
+    /// The work finished with this value.
+    Done(T),
+    /// A guest signal handler ran first; the call returns EINTR.
+    Interrupted,
 }
 
 /// Future that will be polled by asyncify methods
@@ -391,11 +411,11 @@ impl<T, Fut> Future for AsyncifyPoller<'_, '_, '_, T, Fut>
 where
     Fut: Future<Output = T> + Send + Sync + 'static,
 {
-    type Output = Result<T, WasiError>;
+    type Output = Result<Waited<T>, WasiError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Poll::Ready(res) = self.work.as_mut().poll(cx) {
-            return Poll::Ready(Ok(res));
+            return Poll::Ready(Ok(Waited::Done(res)));
         }
 
         if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
@@ -410,38 +430,20 @@ where
             }))));
         }
         if !env.replaced_by_exec && env.thread.has_signals_or_subscribe(cx.waker()) {
-            let has_exit = {
-                let signals = env.thread.signals().lock().unwrap();
-                signals
-                    .0
-                    .iter()
-                    .filter_map(|sig| {
-                        // Only SIGKILL ends the process whatever the guest registered. Every
-                        // other signal goes through process_signals_and_exit below: without a
-                        // handler it applies the POSIX default action (SIGTERM, SIGINT, ... end
-                        // the process), with a handler the guest handles it and the call is EINTR.
-                        if *sig == Signal::Sigkill {
-                            Some(env.thread.set_or_get_exit_code_for_signal(*sig))
-                        } else {
-                            None
-                        }
-                    })
-                    .next()
-            };
-
+            // SIGKILL and a terminating signal without a handler end the process inside
+            // process_signals_and_exit. When a guest handler ran, the wait ends with EINTR
+            // (poll, sleep, waitpid, futex and epoll waits), as on Linux; an ignored signal
+            // or a host-only wake-up keeps it waiting.
             return match WasiEnv::process_signals_and_exit(self.ctx) {
-                Ok(Ok(_)) => {
-                    if let Some(exit_code) = has_exit {
-                        Poll::Ready(Err(WasiError::Exit(exit_code)))
-                    } else {
-                        // Re-subscribe so we get woken up for further signals as well
-                        self.ctx.data().thread.signals_subscribe(cx.waker());
-                        // Retry after Sigwakeup drain: dl ops may have started after the check above.
-                        if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
-                            return Poll::Ready(Err(err));
-                        }
-                        Poll::Pending
+                Ok(Ok(true)) => Poll::Ready(Ok(Waited::Interrupted)),
+                Ok(Ok(false)) => {
+                    // Re-subscribe so we get woken up for further signals as well
+                    self.ctx.data().thread.signals_subscribe(cx.waker());
+                    // Retry after Sigwakeup drain: dl ops may have started after the check above.
+                    if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
+                        return Poll::Ready(Err(err));
                     }
+                    Poll::Pending
                 }
                 Ok(Err(err)) => Poll::Ready(Err(WasiError::Exit(ExitCode::from(err)))),
                 Err(err) => Poll::Ready(Err(err)),
@@ -458,6 +460,9 @@ pub enum AsyncifyAction<'a, R> {
     /// Indicates that asyncify should unwind by immediately exiting
     /// the current function
     Unwind,
+    /// A guest signal handler ran before the work finished. The caller has the ctx
+    /// again and returns EINTR (or waits again where POSIX restarts the call).
+    Interrupted(FunctionEnvMut<'a, WasiEnv>),
 }
 
 /// Exponentially increasing backoff of CPU usage
@@ -484,12 +489,10 @@ pub(crate) fn maybe_backoff<M: MemorySize>(
     // Determine if we need to do a backoff, if so lets do one
     if let Some(backoff) = env.process.acquire_cpu_backoff_token(env.tasks()) {
         tracing::trace!("exponential CPU backoff {:?}", backoff.backoff_time());
-        if let AsyncifyAction::Finish(mut ctx, _) =
-            __asyncify_with_deep_sleep::<M, _, _>(ctx, backoff)?
-        {
-            Ok(Ok(ctx))
-        } else {
-            Ok(Err(Errno::Success))
+        match __asyncify_with_deep_sleep::<M, _, _>(ctx, backoff)? {
+            // A handler that ran during the backoff does not concern the call itself.
+            AsyncifyAction::Finish(ctx, _) | AsyncifyAction::Interrupted(ctx) => Ok(Ok(ctx)),
+            AsyncifyAction::Unwind => Ok(Err(Errno::Success)),
         }
     } else {
         Ok(Ok(ctx))
@@ -550,8 +553,10 @@ where
                 ctx: &mut ctx,
                 work: &mut trigger,
             } => {
-                let result = res?;
-                AsyncifyAction::Finish(ctx, result)
+                match res? {
+                    Waited::Done(result) => AsyncifyAction::Finish(ctx, result),
+                    Waited::Interrupted => AsyncifyAction::Interrupted(ctx),
+                }
             },
             // Determines when and if we should go into a deep sleep
             _ = deep_sleep_wait => {

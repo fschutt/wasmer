@@ -34,15 +34,22 @@ pub(super) fn thread_join_internal<M: MemorySize + 'static>(
     let tid: WasiThreadId = join_tid.into();
     let other_thread = env.process.get_thread(&tid);
     if let Some(other_thread) = other_thread {
-        let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
-            other_thread
-                .join()
-                .await
-                .map_err(|err| err.as_exit_code().unwrap_or(ExitCode::from(Errno::Unknown)))
-                .unwrap_or_else(|a| a)
-                .raw()
-        })?;
-        Ok(Errno::Success)
+        // pthread_join never fails with EINTR: after a signal handler ran, wait again.
+        loop {
+            let other_thread = other_thread.clone();
+            let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
+                other_thread
+                    .join()
+                    .await
+                    .map_err(|err| err.as_exit_code().unwrap_or(ExitCode::from(Errno::Unknown)))
+                    .unwrap_or_else(|a| a)
+                    .raw()
+            })?;
+            match res {
+                AsyncifyAction::Interrupted(again) => ctx = again,
+                AsyncifyAction::Finish(..) | AsyncifyAction::Unwind => return Ok(Errno::Success),
+            }
+        }
     } else {
         Ok(Errno::Success)
     }

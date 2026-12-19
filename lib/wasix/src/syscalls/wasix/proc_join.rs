@@ -135,6 +135,8 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
             })?;
             return match res {
                 AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),
+                // A signal handler ran first: waitpid gives EINTR, no child is reaped.
+                AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
                 AsyncifyAction::Unwind => Ok(Errno::Success),
             };
         }
@@ -157,6 +159,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
         inner.children.retain(|c| c.pid != pid);
         process
     };
+    let was_child = process.is_some();
 
     // Otherwise it could be the case that we are waiting for a process
     // that is not a child of this process but may still be running
@@ -179,6 +182,10 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                 let exit_code = status.unwrap_or_else(|_| Errno::Child.into());
                 ret_result(ctx, JoinStatusResult::Exited(pid, exit_code))
             } else {
+                // Still running: WNOHANG reaps nothing, so the child stays a child.
+                if was_child {
+                    ctx.data().process.lock().children.push(process);
+                }
                 ret_result(ctx, JoinStatusResult::Nothing)
             }
         } else {
@@ -191,6 +198,14 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
             })?;
             match res {
                 AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),
+                // A signal handler ran first: waitpid gives EINTR and the child stays
+                // unreaped, so it goes back into the list of children it was taken from.
+                AsyncifyAction::Interrupted(ctx) => {
+                    if was_child {
+                        ctx.data().process.lock().children.push(process2);
+                    }
+                    Ok(Errno::Intr)
+                }
                 AsyncifyAction::Unwind => Ok(Errno::Success),
             }
         }
