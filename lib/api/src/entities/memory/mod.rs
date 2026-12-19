@@ -9,10 +9,12 @@ use crate::{
 pub(crate) mod buffer;
 pub(crate) mod inner;
 pub(crate) mod location;
+pub(crate) mod object;
 pub(crate) mod shared;
 pub(crate) mod view;
 
 pub(crate) use inner::*;
+pub use object::{MemoryObject, ObjectSharing};
 pub use view::*;
 
 #[inline]
@@ -218,6 +220,24 @@ impl Memory {
         len: u64,
     ) -> Result<(), MemoryError> {
         self.0.map_new_shared(store, start, len)
+    }
+
+    /// Map `len` bytes of `object`, from `object_offset` on, over
+    /// `start..start + len` (whole host pages inside the memory), replacing
+    /// what was there. [`ObjectSharing::Shared`] mappings stay shared with
+    /// copies of this memory (a fork); private ones are copied. Sys backend
+    /// on Unix only.
+    pub fn map_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+        object: &MemoryObject,
+        object_offset: u64,
+        sharing: ObjectSharing,
+    ) -> Result<(), MemoryError> {
+        self.0
+            .map_object(store, start, len, object, object_offset, sharing)
     }
 
     /// Take the objects mapped over `start..start + len` out again: those
