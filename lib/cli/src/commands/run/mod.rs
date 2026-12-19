@@ -50,7 +50,7 @@ use wasmer_wasix::{
     bin_factory::{BinaryPackage, BinaryPackageCommand},
     journal::CompactingLogFileJournal,
     runners::{
-        MappedCommand, MappedDirectory, Runner,
+        HOST_PANIC_TAG_VAR, MappedCommand, MappedDirectory, Runner,
         wasi::{RuntimeOrEngine, WasiRunner},
     },
     runtime::{
@@ -810,12 +810,11 @@ const HOST_PANIC_EXIT_CODE: i32 = 134;
 /// runtime panics.
 static HOST_PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The variable by which a runner gives the engine a tag for its host panics.
-/// The guest shares the engine's stderr and can print any panic message of
-/// its own; it cannot print this tag, which only the engine's environment
-/// holds (`wasmer run` passes a guest only the variables named with `--env`
-/// or forwarded on request).
-const HOST_PANIC_TAG_VAR: &str = "WASMER_HOST_PANIC_TAG";
+// HOST_PANIC_TAG_VAR is the variable by which a runner gives the engine a tag
+// for its host panics. The guest shares the engine's stderr and can print any
+// panic message of its own; it cannot print this tag, which only the engine's
+// environment holds: `wasmer run` passes a guest only the variables named with
+// `--env` and, with `--forward-host-env`, the host's variables without this one.
 
 /// Records every panic of a host thread during the run. The task managers
 /// catch the panics of their worker threads (tokio, thread pools), and a

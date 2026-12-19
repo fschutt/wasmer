@@ -178,7 +178,13 @@ impl CommonWasiOptions {
 // type ContainerFs =
 //     OverlayFileSystem<TmpFileSystem, [RelativeOrAbsolutePathHack<Arc<dyn FileSystem>>; 1]>;
 
-/// Turn host environment variables into raw byte pairs.
+/// The variable by which a runner gives the engine a tag that marks its host
+/// panics on stderr. Only the engine may know it, so forwarding the host
+/// environment leaves it out; an explicit `--env` still passes it.
+pub const HOST_PANIC_TAG_VAR: &str = "WASMER_HOST_PANIC_TAG";
+
+/// Turn host environment variables into raw byte pairs, without
+/// [`HOST_PANIC_TAG_VAR`].
 ///
 /// [`std::env::vars`] panics on entries that are not valid UTF-8, while both
 /// unix and WASI environment variables are byte strings.
@@ -186,6 +192,7 @@ fn os_env_vars(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
     vars.into_iter()
+        .filter(|(name, _)| name != HOST_PANIC_TAG_VAR)
         .map(|(name, value)| (name.into_encoded_bytes(), value.into_encoded_bytes()))
 }
 
@@ -461,6 +468,28 @@ mod tests {
             [
                 ("VALID".to_string(), b"ok".to_vec()),
                 ("INVALID".to_string(), b"V\xffW".to_vec()),
+            ]
+        );
+    }
+
+    /// Forwarding the host environment leaves out the host panic tag, which
+    /// only the engine may know; the other variables pass.
+    #[test]
+    fn the_host_panic_tag_is_not_forwarded_to_the_guest() {
+        let vars = [
+            (OsString::from("PATH"), OsString::from("/bin")),
+            (OsString::from(HOST_PANIC_TAG_VAR), OsString::from("3f9a")),
+            (OsString::from("HOME"), OsString::from("/home/user")),
+        ];
+
+        let mut builder = WasiEnvBuilder::new("test");
+        builder.add_envs(os_env_vars(vars));
+
+        assert_eq!(
+            builder.get_env(),
+            [
+                ("PATH".to_string(), b"/bin".to_vec()),
+                ("HOME".to_string(), b"/home/user".to_vec()),
             ]
         );
     }
