@@ -157,6 +157,7 @@ pub(crate) fn path_link_internal(
         }
     };
 
+    let mut linked_on_disk = false;
     let target_inode = if let Some((source_path, target_path)) = materialized_paths {
         match state.fs.root_fs.symlink_metadata(&target_path) {
             Ok(_) => return Err(Errno::Exist),
@@ -166,15 +167,18 @@ pub(crate) fn path_link_internal(
 
         match state.fs.root_fs.hard_link(&source_path, &target_path) {
             Ok(()) => {
+                linked_on_disk = true;
                 let kind = Kind::File {
                     handle: None,
                     path: target_path.clone(),
                     fd: None,
                 };
-                match state
-                    .fs
-                    .create_inode(inodes, kind, false, new_entry_name.clone())
-                {
+                match state.fs.create_linked_inode(
+                    inodes,
+                    kind,
+                    new_entry_name.clone(),
+                    &source_inode,
+                ) {
                     Ok(inode) => inode,
                     Err(err) => {
                         let _ = state.fs.root_fs.remove_file(&target_path);
@@ -215,12 +219,16 @@ pub(crate) fn path_link_internal(
             | Kind::Epoll { .. } => return Err(Errno::Notdir),
         }
     }
-    let new_link_count = {
-        let mut stat = source_inode.stat.write().unwrap();
-        stat.st_nlink += 1;
-        stat.st_nlink
-    };
-    target_inode.stat.write().unwrap().st_nlink = new_link_count;
+    // Only links kept in memory need a shared count. For a link on disk it would
+    // stop `unlink` from deleting either name, and the disk keeps its own count.
+    if !linked_on_disk {
+        let new_link_count = {
+            let mut stat = source_inode.stat.write().unwrap();
+            stat.st_nlink += 1;
+            stat.st_nlink
+        };
+        target_inode.stat.write().unwrap().st_nlink = new_link_count;
+    }
 
     Ok(())
 }

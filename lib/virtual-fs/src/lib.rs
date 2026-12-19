@@ -95,6 +95,23 @@ pub use ops::{copy_reference, copy_reference_ext, create_dir_all, walk};
 pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn readlink(&self, path: &Path) -> Result<PathBuf>;
     fn read_dir(&self, path: &Path) -> Result<ReadDir>;
+    /// Lists the names and the types of the entries of a folder, and nothing else.
+    ///
+    /// The entries come in no particular order. A file system that knows the type of an entry
+    /// without asking for its metadata (a host folder does) overrides this, so that listing a
+    /// folder does not cost a call per entry. The default reads the folder with
+    /// [`FileSystem::read_dir`].
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        self.read_dir(path)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok(ListedEntry {
+                    name: entry.file_name(),
+                    file_type: entry.file_type()?,
+                })
+            })
+            .collect()
+    }
     fn create_dir(&self, path: &Path) -> Result<()>;
     fn create_symlink(&self, _source: &Path, _target: &Path) -> Result<()> {
         Err(FsError::Unsupported)
@@ -135,6 +152,10 @@ where
         (**self).read_dir(path)
     }
 
+    fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
+        (**self).list_dir(path)
+    }
+
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
         (**self).readlink(path)
     }
@@ -145,6 +166,10 @@ where
 
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<()> {
         (**self).create_symlink(source, target)
+    }
+
+    fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
+        (**self).hard_link(source, target)
     }
 
     fn remove_dir(&self, path: &Path) -> Result<()> {
@@ -341,6 +366,22 @@ impl<'a> OpenOptions<'a> {
     }
 }
 
+/// What names the contents of a file on the host at one moment.
+///
+/// Two equal identities mean the same bytes, unless the file was written twice within one tick of
+/// the clock of the file system. The change time cannot be set by a program, so a file that is
+/// written in place has another identity even when its modification time is put back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostFileIdentity {
+    pub device: u64,
+    pub inode: u64,
+    pub len: u64,
+    /// Time of the last modification, in nanoseconds since the Unix epoch.
+    pub modified_ns: i128,
+    /// Time of the last change of the inode, in nanoseconds since the Unix epoch.
+    pub changed_ns: i128,
+}
+
 /// This trait relies on your file closing when it goes out of scope via `Drop`
 pub trait VirtualFile:
     fmt::Debug + AsyncRead + AsyncWrite + AsyncSeek + Unpin + Upcastable + Send
@@ -363,9 +404,34 @@ pub trait VirtualFile:
     /// the size of the file in bytes
     fn size(&self) -> u64;
 
+    /// The identity of the file on the host, or `None` for a file that is not a host file.
+    /// Only the host file system on Unix answers.
+    fn host_identity(&self) -> Option<HostFileIdentity> {
+        None
+    }
+
+    /// Writes the dirty pages of a host file to its disk, and returns whether the file system keeps
+    /// this promise: after the call, a write through a shared mapping of the file moves the modification
+    /// time again, so a file with the same [`HostFileIdentity`] holds the same bytes.
+    ///
+    /// Without it, a program that writes through a mapping that it holds changes the bytes of the file
+    /// and not its identity until the kernel writes the page back, which takes about half a minute. Only
+    /// the host file system on Linux answers, and only for the file systems that write pages back.
+    fn settle_host_file(&self) -> bool {
+        false
+    }
+
     /// Change the size of the file, if the `new_size` is greater than the current size
     /// the extra bytes will be allocated and zeroed
     fn set_len(&mut self, new_size: u64) -> Result<()>;
+
+    /// Change the permission bits of the file (`fchmod`). Only the nine bits
+    /// rwx for owner, group and other are applied; setuid, setgid and sticky
+    /// are left out. The default says no: only a file of the host filesystem
+    /// has permission bits to change.
+    fn set_mode(&mut self, _mode: u32) -> Result<()> {
+        Err(FsError::Unsupported)
+    }
 
     /// Remove the file from the filesystem namespace.
     ///
@@ -644,6 +710,13 @@ impl ReadDir {
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
+}
+
+/// The name and the type of an entry of a folder, as [`FileSystem::list_dir`] returns them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedEntry {
+    pub name: OsString,
+    pub file_type: FileType,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

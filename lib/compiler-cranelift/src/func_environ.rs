@@ -93,6 +93,9 @@ pub struct FuncEnvironment<'module_environment> {
     /// Target architecture used for native ABI classification.
     architecture: Architecture,
 
+    /// Whether to call other functions with direct jumps.
+    pub(crate) direct_calls: bool,
+
     /// Results of the function currently being translated.
     return_types: Vec<WasmerType>,
 
@@ -211,6 +214,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
         Ok(Self {
             target_config,
             architecture,
+            direct_calls: true,
             return_types: Vec::new(),
             module,
             signatures,
@@ -1683,7 +1687,8 @@ impl FuncEnvironment<'_> {
         Ok(func.import_function(ir::ExtFuncData {
             name,
             signature,
-            colocated: true,
+            // A colocated function is called with a direct jump.
+            colocated: self.direct_calls,
             patchable: false,
         }))
     }

@@ -7,7 +7,7 @@ use std::{
 use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
-use crate::{FileOpener, FileSystem, OpenOptionsConfig, VirtualFile};
+use crate::{FileOpener, FileSystem, ListedEntry, OpenOptionsConfig, VirtualFile};
 
 /// A [`FileSystem`] wrapper that will automatically log all operations at the
 /// `trace` level.
@@ -47,6 +47,11 @@ where
     #[tracing::instrument(level = "trace", skip(self), err)]
     fn read_dir(&self, path: &std::path::Path) -> crate::Result<crate::ReadDir> {
         self.0.read_dir(path)
+    }
+
+    #[tracing::instrument(level = "trace", skip(self), err)]
+    fn list_dir(&self, path: &std::path::Path) -> crate::Result<Vec<ListedEntry>> {
+        self.0.list_dir(path)
     }
 
     #[tracing::instrument(level = "trace", skip(self), err)]
@@ -142,6 +147,10 @@ impl VirtualFile for TraceFile {
     #[tracing::instrument(level = "trace", skip(self), fields(path=%self.path.display()), err)]
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         self.file.set_len(new_size)
+    }
+
+    fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
+        self.file.set_mode(mode)
     }
 
     fn unlink(&mut self) -> crate::Result<()> {

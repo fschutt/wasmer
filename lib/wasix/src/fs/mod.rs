@@ -519,6 +519,10 @@ impl FileSystem for WasiFsRoot {
         self.root.read_dir(path)
     }
 
+    fn list_dir(&self, path: &Path) -> virtual_fs::Result<Vec<virtual_fs::ListedEntry>> {
+        self.root.list_dir(path)
+    }
+
     fn create_dir(&self, path: &Path) -> virtual_fs::Result<()> {
         self.root.create_dir(path)
     }
@@ -558,6 +562,9 @@ impl FileSystem for WasiFsRoot {
         self.root.new_open_options()
     }
 }
+
+/// The entries of one directory as `fd_readdir` serves them: name, file type and inode.
+pub type DirListing = Arc<Vec<(String, Filetype, u64)>>;
 
 /// Warning, modifying these fields directly may cause invariants to break and
 /// should be considered unsafe.  These fields may be made private in a future release
@@ -2025,6 +2032,25 @@ impl WasiFs {
         Ok(self.create_inode_with_stat(inodes, kind, is_preopened, name.into(), stat))
     }
 
+    /// Creates the inode of a name that was hard-linked to `source`. It has a backing path of its
+    /// own and the file identity of `source`, so that `stat` of the two names gives one inode.
+    pub(crate) fn create_linked_inode(
+        &self,
+        inodes: &WasiInodes,
+        kind: Kind,
+        name: String,
+        source: &InodeGuard,
+    ) -> Result<InodeGuard, Errno> {
+        let mut stat = self.get_stat_for_kind(&kind)?;
+        stat.st_ino = source.ino().as_u64();
+        Ok(inodes.add_inode_val(InodeVal {
+            stat: RwLock::new(stat),
+            is_preopened: false,
+            name: RwLock::new(name.into()),
+            kind: RwLock::new(kind),
+        }))
+    }
+
     /// Creates an inode and inserts it given a Kind, does not assume the file exists.
     pub(crate) fn create_inode_with_default_stat(
         &self,
@@ -2112,6 +2138,7 @@ impl WasiFs {
                 rights_inheriting,
                 flags: fs_flags,
                 offset: Arc::new(AtomicU64::new(0)),
+                readdir: Arc::default(),
                 fd_flags,
             },
             open_flags,
@@ -2181,6 +2208,7 @@ impl WasiFs {
                     rights_inheriting: fd.inner.rights_inheriting,
                     flags: fd.inner.flags,
                     offset: fd.inner.offset.clone(),
+                    readdir: fd.inner.readdir.clone(),
                     fd_flags: match cloexec {
                         None => fd.inner.fd_flags,
                         Some(cloexec) => {
@@ -2218,6 +2246,7 @@ impl WasiFs {
                 rights_inheriting: ALL_RIGHTS,
                 flags: Fdflags::empty(),
                 offset: Arc::new(AtomicU64::new(0)),
+                readdir: Arc::default(),
                 fd_flags: Fdflagsext::empty(),
             },
             open_flags: 0,
@@ -2294,6 +2323,7 @@ impl WasiFs {
             let new_fd_entry = Fd {
                 inner: FdInner {
                     offset: fd_entry.inner.offset.clone(),
+                    readdir: fd_entry.inner.readdir.clone(),
                     // dup2 aliases an existing descriptor; it does not open a
                     // child beneath it. Preserve the descriptor's active
                     // rights just like clone_fd does. In particular, stdio's
@@ -2725,6 +2755,7 @@ impl WasiFs {
                     rights_inheriting: Rights::empty(),
                     flags: fd_flags,
                     offset: Arc::new(AtomicU64::new(0)),
+                    readdir: Arc::default(),
                     fd_flags: Fdflagsext::empty(),
                 },
                 // since we're not calling open on this, we don't need open flags

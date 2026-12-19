@@ -10,9 +10,10 @@ use std::{
 
 use anyhow::Context;
 use shared_buffer::OwnedBuffer;
-use virtual_fs::{AsyncReadExt, FileSystem};
-use wasmer::FunctionEnvMut;
+use virtual_fs::{AsyncReadExt, FileSystem, HostFileIdentity};
+use wasmer::{FunctionEnvMut, Module};
 use wasmer_package::utils::from_bytes;
+use wasmer_types::ModuleHash;
 
 mod binary_package;
 mod exec;
@@ -39,6 +40,7 @@ pub struct BinFactory {
     pub(crate) commands: Commands,
     runtime: Arc<dyn Runtime + Send + Sync + 'static>,
     pub(crate) local: Arc<RwLock<HashMap<String, Option<CommandBinaryPackage>>>>,
+    known_executables: Arc<RwLock<KnownExecutables>>,
 }
 
 impl BinFactory {
@@ -47,6 +49,7 @@ impl BinFactory {
             commands: Commands::new_with_builtins(runtime.clone()),
             runtime,
             local: Arc::new(RwLock::new(HashMap::new())),
+            known_executables: Arc::new(RwLock::new(KnownExecutables::default())),
         }
     }
 
@@ -102,7 +105,7 @@ impl BinFactory {
         self.get_executable(name, fs)
             .await
             .and_then(|executable| match executable {
-                Executable::Wasm(_) | Executable::Script(_) => None,
+                Executable::Wasm(_) | Executable::Module(_) | Executable::Script(_) => None,
                 Executable::BinaryPackage(pkg) => Some(pkg),
             })
     }
@@ -141,7 +144,7 @@ impl BinFactory {
             // is a filesystem lookup: see this method's docs for why a builtin
             // interpreter is out of reach.
             for _ in 0..MAX_SHEBANG_DEPTH {
-                let (resolved_name, executable) = self
+                let (resolved_name, executable, sample) = self
                     .get_executable_for_spawn(name.as_str(), &env)
                     .await?
                     .ok_or_else(|| SpawnError::BinaryNotFound {
@@ -152,8 +155,19 @@ impl BinFactory {
                 match executable {
                     Executable::Wasm(bytes) => {
                         let data = HashedModuleData::new(bytes.clone());
+                        if let Some(sample) = sample {
+                            self.known_executables.write().unwrap().remember(
+                                sample.identity,
+                                *data.hash(),
+                                sample.taken_ns,
+                            );
+                        }
                         commit_script_args(&env, rewritten_args);
                         return spawn_exec_wasm(data, name.as_str(), env, &self.runtime).await;
+                    }
+                    Executable::Module(module) => {
+                        commit_script_args(&env, rewritten_args);
+                        return spawn_exec_module(module, env, &self.runtime);
                     }
                     Executable::BinaryPackage(pkg) => {
                         {
@@ -232,8 +246,8 @@ impl BinFactory {
         if name.starts_with('/')
             && let Some(fs) = fs
         {
-            match load_executable_from_filesystem(fs, name.as_ref(), self.runtime()).await {
-                Ok(executable) => {
+            match load_executable_from_filesystem(fs, name.as_ref(), self.runtime(), None).await {
+                Ok((executable, _)) => {
                     if let Executable::BinaryPackage(pkg) = &executable {
                         cache.insert(name, Some(pkg.clone()));
                     }
@@ -259,7 +273,7 @@ impl BinFactory {
         &self,
         name: &str,
         env: &WasiEnv,
-    ) -> Result<Option<(String, Executable)>, SpawnError> {
+    ) -> Result<Option<(String, Executable, Option<FileSample>)>, SpawnError> {
         if name.contains('/') {
             let name = if name.starts_with('/') {
                 name.to_string()
@@ -267,7 +281,7 @@ impl BinFactory {
                 env.state.fs.relative_path_to_absolute(name.to_string())
             };
             let executable = self.get_executable_from_wasi_fs(&name, env).await?;
-            return Ok(executable.map(|executable| (name, executable)));
+            return Ok(executable.map(|(executable, sample)| (name, executable, sample)));
         }
 
         for directory in executable_search_path(env) {
@@ -281,8 +295,9 @@ impl BinFactory {
             } else {
                 env.state.fs.relative_path_to_absolute(path)
             };
-            if let Some(executable) = self.get_executable_from_wasi_fs(&path, env).await? {
-                return Ok(Some((path, executable)));
+            if let Some((executable, sample)) = self.get_executable_from_wasi_fs(&path, env).await?
+            {
+                return Ok(Some((path, executable, sample)));
             }
         }
 
@@ -293,20 +308,21 @@ impl BinFactory {
         &self,
         path: &str,
         env: &WasiEnv,
-    ) -> Result<Option<Executable>, SpawnError> {
+    ) -> Result<Option<(Executable, Option<FileSample>)>, SpawnError> {
         if let Some(binary) = self.local.read().unwrap().get(path).cloned().flatten() {
-            return Ok(Some(Executable::BinaryPackage(binary)));
+            return Ok(Some((Executable::BinaryPackage(binary), None)));
         }
 
-        match load_executable_from_wasi_fs(env, Path::new(path), self.runtime()).await {
-            Ok(executable) => {
+        let known = Some(&*self.known_executables);
+        match load_executable_from_wasi_fs(env, Path::new(path), self.runtime(), known).await {
+            Ok((executable, sample)) => {
                 if let Executable::BinaryPackage(package) = &executable {
                     self.local
                         .write()
                         .unwrap()
                         .insert(path.to_string(), Some(package.clone()));
                 }
-                Ok(Some(executable))
+                Ok(Some((executable, sample)))
             }
             // A script whose shebang cannot be used is not a missing file, and
             // continuing the PATH walk would report the wrong error.
@@ -343,6 +359,8 @@ fn executable_search_path(env: &WasiEnv) -> Vec<String> {
 
 pub enum Executable {
     Wasm(OwnedBuffer),
+    /// The module of a host file that was spawned before and has not changed since. The file was not read.
+    Module(Module),
     BinaryPackage(CommandBinaryPackage),
     Script(Shebang),
 }
@@ -440,11 +458,16 @@ fn script_command(
     (script.interpreter, args)
 }
 
+/// Also returns the sample of the host file that was read, if it is one.
+///
+/// If `known` holds this file under the same identity, the file is not read and the module comes
+/// from the module cache.
 async fn load_executable_from_filesystem(
     fs: &dyn FileSystem,
     path: &Path,
     rt: &(dyn Runtime + Send + Sync),
-) -> Result<Executable, anyhow::Error> {
+    known: Option<&RwLock<KnownExecutables>>,
+) -> Result<(Executable, Option<FileSample>), anyhow::Error> {
     let mut f = fs
         .new_open_options()
         .read(true)
@@ -454,19 +477,43 @@ async fn load_executable_from_filesystem(
     // Fast path if the file is fully available in memory. This prevents a
     // redundant copy and keeps executable classification in one place.
     if let Some(buf) = f.as_owned_buffer() {
-        load_executable_from_buffer(buf, rt).await
-    } else {
-        let mut data = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut data).await.context("Read failed")?;
-        load_executable_from_buffer(OwnedBuffer::from_bytes(data), rt).await
+        return Ok((load_executable_from_buffer(buf, rt).await?, None));
     }
+
+    // The time is taken first, then the identity, both before the file is read. A change after
+    // that leaves an identity that no later spawn matches. `remember` needs this time. The time
+    // after the read and the hash is wrong for it: a file written just before the identity was
+    // taken could look settled by then.
+    let taken_ns = unix_now_ns();
+    let sample = f
+        .host_identity()
+        .map(|identity| FileSample { identity, taken_ns });
+    if let (Some(sample), Some(known)) = (&sample, known)
+        && let Some(module) = known_module(known, &sample.identity, rt).await
+    {
+        return Ok((Executable::Module(module), Some(*sample)));
+    }
+
+    // Only a file that `remember` is going to keep needs the barrier, and it comes before the read.
+    // A sample of a file that changed a moment ago is returned as it is. `remember` drops it.
+    // A program that holds a writable shared mapping of the file can change the bytes without a
+    // change of the identity, as long as the page that it writes to is dirty. After the barrier a
+    // write has to fault again, and a fault moves the modification time. A file on a file system
+    // that cannot promise this loses its sample, and it is read again at each spawn.
+    let sample = sample.filter(|sample| !sample.is_settled() || f.settle_host_file());
+
+    let mut data = Vec::with_capacity(f.size() as usize);
+    f.read_to_end(&mut data).await.context("Read failed")?;
+    let executable = load_executable_from_buffer(OwnedBuffer::from_bytes(data), rt).await?;
+    Ok((executable, sample))
 }
 
 async fn load_executable_from_wasi_fs(
     env: &WasiEnv,
     path: &Path,
     rt: &(dyn Runtime + Send + Sync),
-) -> Result<Executable, anyhow::Error> {
+    known: Option<&RwLock<KnownExecutables>>,
+) -> Result<(Executable, Option<FileSample>), anyhow::Error> {
     // Resolving through the inode tree follows symlinks and reaches a file that
     // only exists in memory, but it sees only what a preopen covers. Without a
     // matching one the virtual root has nothing to offer, so fall back to
@@ -485,7 +532,7 @@ async fn load_executable_from_wasi_fs(
                 path = path.to_string_lossy().as_ref(),
                 "Unable to resolve executable through the preopens",
             );
-            return load_executable_from_filesystem(env.fs_root(), path, rt).await;
+            return load_executable_from_filesystem(env.fs_root(), path, rt, known).await;
         }
     };
 
@@ -503,9 +550,9 @@ async fn load_executable_from_wasi_fs(
     };
 
     if let Some(buffer) = buffer {
-        load_executable_from_buffer(buffer, rt).await
+        Ok((load_executable_from_buffer(buffer, rt).await?, None))
     } else {
-        load_executable_from_filesystem(&env.state.fs.root_fs, &backing_path, rt).await
+        load_executable_from_filesystem(&env.state.fs.root_fs, &backing_path, rt, known).await
     }
 }
 
@@ -528,6 +575,92 @@ async fn load_executable_from_buffer(
         ShebangLine::Malformed => Err(MalformedShebang.into()),
         ShebangLine::Absent => Ok(Executable::Wasm(buffer)),
     }
+}
+
+/// The identity of a host file and the time before it was taken, which is also before the file was
+/// read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileSample {
+    identity: HostFileIdentity,
+    /// Nanoseconds since the Unix epoch.
+    taken_ns: i128,
+}
+
+impl FileSample {
+    /// Whether the file had not changed for the settling time when the identity was taken.
+    fn is_settled(&self) -> bool {
+        KnownExecutables::is_settled(&self.identity, self.taken_ns)
+    }
+}
+
+/// The hash of the bytes of each host executable at its last spawn, with the identity of the file
+/// they were read from.
+///
+/// A file that is spawned again with the same identity holds the same bytes. Its module is then
+/// asked of the module cache by the remembered hash, and the file is neither read nor hashed again.
+#[derive(Debug, Default)]
+struct KnownExecutables {
+    by_file: HashMap<(u64, u64), (HostFileIdentity, ModuleHash)>,
+}
+
+impl KnownExecutables {
+    /// A file that changed less than this long before its identity was taken is not remembered. The
+    /// clock of a file system ticks in steps, and a second change within the same step would leave
+    /// the identity as it was. Once the identity was taken that long after the last change, no
+    /// later change can share its step.
+    const SETTLE_NS: i128 = 2_000_000_000;
+
+    /// Bounds the memory of an embedder that runs for a long time.
+    const MAX_FILES: usize = 1024;
+
+    fn is_settled(identity: &HostFileIdentity, taken_ns: i128) -> bool {
+        taken_ns - identity.modified_ns.max(identity.changed_ns) > Self::SETTLE_NS
+    }
+
+    fn lookup(&self, identity: &HostFileIdentity) -> Option<ModuleHash> {
+        let (known, hash) = self.by_file.get(&(identity.device, identity.inode))?;
+        (known == identity).then_some(*hash)
+    }
+
+    /// `taken_ns` is the time before the identity was taken, not the time of this call: the file is
+    /// read and hashed in between, and that can take longer than the settling time.
+    fn remember(&mut self, identity: HostFileIdentity, hash: ModuleHash, taken_ns: i128) {
+        if !Self::is_settled(&identity, taken_ns) {
+            return;
+        }
+        let key = (identity.device, identity.inode);
+        if self.by_file.len() >= Self::MAX_FILES && !self.by_file.contains_key(&key) {
+            self.by_file.clear();
+        }
+        self.by_file.insert(key, (identity, hash));
+    }
+
+    fn forget(&mut self, identity: &HostFileIdentity) {
+        self.by_file.remove(&(identity.device, identity.inode));
+    }
+}
+
+/// The module of a file that was spawned before and has not changed since, if the module cache
+/// still holds it.
+async fn known_module(
+    known: &RwLock<KnownExecutables>,
+    identity: &HostFileIdentity,
+    rt: &(dyn Runtime + Send + Sync),
+) -> Option<Module> {
+    let hash = known.read().unwrap().lookup(identity)?;
+    match rt.module_cache().load(hash, &rt.engine()).await {
+        Ok(module) => Some(module),
+        Err(_) => {
+            known.write().unwrap().forget(identity);
+            None
+        }
+    }
+}
+
+fn unix_now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as i128)
 }
 
 #[cfg(test)]
