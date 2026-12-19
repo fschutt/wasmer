@@ -241,9 +241,8 @@ mod tests {
             .unwrap();
         assert_eq!(child.ppid(), parent.pid());
 
-        // The parent installed a disposition, so its libc registered the
-        // signal callback.
-        parent.set_signal_callback(true);
+        // The parent's libc exports the marker (callback_signal saw it).
+        parent.set_signal_defaults_safe(true);
         child.signal_parent_child_exited();
         assert!(parent_main.as_thread().has_signal(&[Signal::Sigchld]));
         assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
@@ -253,12 +252,12 @@ mod tests {
         assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
     }
 
-    /// A parent without a signal callback has SIGCHLD at its default,
-    /// ignore: a child's exit does not signal it (a program that never
-    /// called `sigaction` lost its `waitpid` to that signal, FORKCHLD1).
-    /// After an exec the new program starts without one.
+    /// A parent whose libc does not export the marker is not sent SIGCHLD:
+    /// a stock wasix-libc calls a NULL default handler for it and traps
+    /// (FORKCHLD1, FORKCHLD2). After an exec the new program starts without
+    /// the marker until its own libc registers.
     #[test]
-    fn child_exit_without_a_parent_signal_callback_sends_nothing() {
+    fn child_exit_to_a_parent_without_the_marker_sends_nothing() {
         use std::sync::Arc;
         use wasmer_wasix_types::types::Signal;
 
@@ -281,9 +280,9 @@ mod tests {
         child.signal_parent_child_exited();
         assert!(!parent_main.as_thread().has_signal(&[Signal::Sigchld]));
 
-        // registered, then cleared as spawn_exec_module does for a new program
-        parent.set_signal_callback(true);
-        parent.set_signal_callback(false);
+        // set, then cleared as spawn_exec_module does for a new program
+        parent.set_signal_defaults_safe(true);
+        parent.set_signal_defaults_safe(false);
         child.signal_parent_child_exited();
         assert!(!parent_main.as_thread().has_signal(&[Signal::Sigchld]));
     }

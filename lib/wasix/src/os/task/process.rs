@@ -192,11 +192,13 @@ pub struct WasiProcessInner {
     /// which will be used to determine if the CPU should be
     /// throttled or not
     pub(super) backoff: WasiProcessCpuBackoff,
-    /// Whether the program has registered its signal callback
-    /// (`callback_signal`). A libc registers it when the program first
-    /// installs a disposition, so a process without it has no handler for
-    /// SIGCHLD; it is cleared when the process execs another program.
-    pub signal_callback: bool,
+    /// Whether the program's libc can take a signal whose disposition is
+    /// the default or ignore. Set when the program registers its signal
+    /// callback (`callback_signal`) and its module exports
+    /// [`SIGNAL_DEFAULTS_SAFE_EXPORT`](crate::syscalls::SIGNAL_DEFAULTS_SAFE_EXPORT);
+    /// cleared when the process execs another program. Only such a process
+    /// is sent SIGCHLD when a child exits.
+    pub signal_defaults_safe: bool,
 }
 
 pub enum MaybeCheckpointResult<'a> {
@@ -452,7 +454,7 @@ impl WasiProcess {
                 disable_journaling_after_checkpoint: false,
                 stop_running_after_checkpoint: false,
                 backoff: WasiProcessCpuBackoff::new(max_cpu_backoff_time, max_cpu_cool_off_time),
-                signal_callback: false,
+                signal_defaults_safe: false,
             }),
             Condvar::new(),
         ));
@@ -634,18 +636,21 @@ impl WasiProcess {
     /// thread, not through `signal_process`, which would forward it to the
     /// parent's children while the parent waits on them.
     ///
-    /// A parent that has not registered a signal callback gets nothing: its
-    /// SIGCHLD disposition is the default, ignore, and waking it out of a
-    /// wait for an ignored signal broke `waitpid` (ticket FORKCHLD1: a
-    /// program that never called `sigaction` printed nothing, and the host
-    /// panicked rewinding the wait).
+    /// Only a parent whose libc says it can take a signal at the default or
+    /// ignore disposition gets it (see
+    /// [`WasiProcessInner::signal_defaults_safe`]). wasix-libc up to
+    /// v2026-10-02.1 registers its signal callback at startup in every
+    /// program, but calls a NULL default handler for a signal the program
+    /// never gave a disposition: a parent that never called `sigaction`
+    /// trapped with "uninitialized element" when SIGCHLD was pending across
+    /// `fork` (tickets FORKCHLD1 and FORKCHLD2).
     pub fn signal_parent_child_exited(&self) {
         let Some(parent) = self.parent.as_ref().and_then(|parent| parent.upgrade()) else {
             return;
         };
         let inner = parent.0.lock().unwrap();
-        if !inner.signal_callback {
-            trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld) skipped: no signal callback");
+        if !inner.signal_defaults_safe {
+            trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld) skipped: the parent's libc does not export the signal defaults marker");
             return;
         }
         let main_tid: WasiThreadId = inner.pid.raw().into();
@@ -660,10 +665,10 @@ impl WasiProcess {
         }
     }
 
-    /// Records whether the program has registered its signal callback
-    /// (see [`WasiProcessInner::signal_callback`]).
-    pub fn set_signal_callback(&self, registered: bool) {
-        self.inner.0.lock().unwrap().signal_callback = registered;
+    /// Records whether the program's libc can take a signal at the default
+    /// or ignore disposition (see [`WasiProcessInner::signal_defaults_safe`]).
+    pub fn set_signal_defaults_safe(&self, safe: bool) {
+        self.inner.0.lock().unwrap().signal_defaults_safe = safe;
     }
 
     /// Registers the shared memory used by this process.
