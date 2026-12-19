@@ -600,6 +600,18 @@ impl crate::FileSystem for FileSystem {
         }
     }
 
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        // Read lock.
+        let guard = self.inner.read().map_err(|_| FsError::Lock)?;
+        match guard.inode_of(path)? {
+            InodeResolution::Found(_) => Ok(guard.stats(Arc::as_ptr(&self.inner) as usize as u64)),
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.statfs(path.as_path())
+            }
+        }
+    }
+
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata> {
         // Read lock.
         let guard = self.inner.read().map_err(|_| FsError::Lock)?;
@@ -796,6 +808,24 @@ impl FileSystemInner {
     }
 
     /// Get the inode associated to a path if it exists.
+    /// `statfs` of this file system, a tmpfs: the bytes its files hold, against the
+    /// limiter's capacity, or else half the host's memory (Linux's tmpfs default).
+    pub(super) fn stats(&self, fsid: u64) -> crate::FsStats {
+        let used: u64 = self
+            .storage
+            .iter()
+            .map(|(_, node)| node.metadata())
+            .filter(|m| m.is_file())
+            .map(|m| m.len)
+            .sum();
+        let total = self
+            .limiter
+            .as_ref()
+            .and_then(|l| l.capacity())
+            .unwrap_or_else(|| crate::fs_stats::host_memory_bytes() / 2);
+        crate::FsStats::memory(crate::fs_stats::fs_type::TMPFS, used, total, fsid)
+    }
+
     pub(super) fn inode_of(&self, path: &Path) -> Result<InodeResolution> {
         // SAFETY: The root node always exists, so it's safe to unwrap here.
         let mut node = self.storage.get(ROOT_INODE).unwrap();

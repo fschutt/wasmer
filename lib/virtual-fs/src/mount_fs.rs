@@ -774,6 +774,37 @@ impl FileSystem for MountFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
+
+    /// The statistics of the file system mounted at or above `path`. A directory
+    /// that exists only because mounts lie below it holds nothing: it reports an
+    /// empty, read-only file system.
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        let path = self.prepare_path(path)?;
+
+        if let Some(node) = self.exact_node(&path) {
+            let synthetic = || {
+                crate::FsStats::memory(crate::fs_stats::fs_type::TMPFS, 0, 0, 0).read_only()
+            };
+            return if let Some(fs) = node.fs {
+                fs.statfs(&node.source_path).or_else(|error| {
+                    if Self::should_fallback_to_synthetic_dir(&error) {
+                        Ok(synthetic())
+                    } else {
+                        Err(error)
+                    }
+                })
+            } else if node.has_children() {
+                Ok(synthetic())
+            } else {
+                Err(FsError::EntryNotFound)
+            };
+        }
+
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.statfs(&resolved.delegated_path),
+            None => Err(FsError::EntryNotFound),
+        }
+    }
 }
 
 #[derive(Debug)]

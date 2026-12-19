@@ -250,6 +250,12 @@ impl crate::FileSystem for FileSystem {
             .and_then(TryInto::try_into)
             .map_err(Into::into)
     }
+
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        let path = self.prepare_path(path)?;
+
+        crate::host_statfs::host_statfs(&path).map_err(Into::into)
+    }
 }
 
 impl TryInto<Metadata> for std::fs::Metadata {

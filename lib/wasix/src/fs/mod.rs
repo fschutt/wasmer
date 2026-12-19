@@ -19,6 +19,7 @@ mod fd_list;
 mod inode_guard;
 mod notification;
 mod path_posix;
+mod proc_mounts;
 
 use std::{
     borrow::Cow,
@@ -47,7 +48,7 @@ use wasmer_config::package::PackageId;
 use wasmer_wasix_types::{
     types::{__WASI_STDERR_FILENO, __WASI_STDIN_FILENO, __WASI_STDOUT_FILENO},
     wasi::{
-        Errno, Fd as WasiFd, Fdflags, Fdflagsext, Fdstat, Filesize, Filestat, Filetype,
+        Errno, Fd as WasiFd, Fdflags, Fdflagsext, Fdstat, Filesize, Filestat, Filetype, Fsstat,
         Preopentype, Prestat, PrestatEnum, Rights, Socktype,
     },
 };
@@ -510,52 +511,158 @@ fn find_writable_root(fs: &(dyn FileSystem + Send + Sync)) -> Option<TmpFileSyst
     None
 }
 
+impl WasiFsRoot {
+    /// The normalised absolute path, when `path` lies in the engine's `/proc`
+    /// view: it is at or below `/proc` and the guest's root has no `/proc`.
+    fn proc_path(&self, path: &Path) -> Option<PathBuf> {
+        let mut abs = PathBuf::from("/");
+        for component in path.components() {
+            match component {
+                std::path::Component::Normal(part) => abs.push(part),
+                std::path::Component::ParentDir => {
+                    abs.pop();
+                }
+                _ => {}
+            }
+        }
+        if !proc_mounts::under_proc(&abs) || self.root.metadata(Path::new(proc_mounts::PROC_DIR)).is_ok()
+        {
+            return None;
+        }
+        Some(abs)
+    }
+
+    fn proc_node(&self, path: &Path) -> Option<virtual_fs::Result<proc_mounts::ProcNode>> {
+        self.proc_path(path)
+            .map(|p| proc_mounts::proc_node(&p).ok_or(FsError::EntryNotFound))
+    }
+
+    fn proc_metadata(&self, path: &Path) -> Option<virtual_fs::Result<virtual_fs::Metadata>> {
+        self.proc_node(path)
+            .map(|node| node.map(|node| proc_mounts::proc_metadata(node, &self.root)))
+    }
+
+    /// Writes below `/proc` are refused: the view is read-only.
+    fn refuse_in_proc(&self, path: &Path) -> virtual_fs::Result<()> {
+        match self.proc_path(path) {
+            Some(_) => Err(FsError::PermissionDenied),
+            None => Ok(()),
+        }
+    }
+}
+
 impl FileSystem for WasiFsRoot {
     fn readlink(&self, path: &Path) -> virtual_fs::Result<PathBuf> {
+        if let Some(node) = self.proc_node(path) {
+            node?;
+            return Err(FsError::InvalidInput);
+        }
         self.root.readlink(path)
     }
 
     fn read_dir(&self, path: &Path) -> virtual_fs::Result<virtual_fs::ReadDir> {
-        self.root.read_dir(path)
+        if let Some(node) = self.proc_node(path) {
+            return match node? {
+                proc_mounts::ProcNode::Dir => Ok(virtual_fs::ReadDir::new(
+                    proc_mounts::proc_dir_entries(&self.proc_path(path).unwrap(), &self.root),
+                )),
+                proc_mounts::ProcNode::Mounts => Err(FsError::BaseNotDirectory),
+            };
+        }
+        let entries = self.root.read_dir(path)?;
+        let is_root = path.components().all(|c| {
+            matches!(c, std::path::Component::RootDir | std::path::Component::CurDir)
+        });
+        if is_root && self.proc_path(Path::new(proc_mounts::PROC_DIR)).is_some() {
+            let mut all: Vec<_> = entries.filter_map(|e| e.ok()).collect();
+            all.push(proc_mounts::proc_root_entry(&self.root));
+            return Ok(virtual_fs::ReadDir::new(all));
+        }
+        Ok(entries)
     }
 
     fn create_dir(&self, path: &Path) -> virtual_fs::Result<()> {
+        self.refuse_in_proc(path)?;
         self.root.create_dir(path)
     }
 
     fn create_symlink(&self, source: &Path, target: &Path) -> virtual_fs::Result<()> {
+        self.refuse_in_proc(target)?;
         self.root.create_symlink(source, target)
     }
 
     fn hard_link(&self, source: &Path, target: &Path) -> virtual_fs::Result<()> {
+        self.refuse_in_proc(source)?;
+        self.refuse_in_proc(target)?;
         self.root.hard_link(source, target)
     }
 
     fn remove_dir(&self, path: &Path) -> virtual_fs::Result<()> {
+        self.refuse_in_proc(path)?;
         self.root.remove_dir(path)
     }
 
     fn rename<'a>(&'a self, from: &Path, to: &Path) -> BoxFuture<'a, virtual_fs::Result<()>> {
+        let refused = self.refuse_in_proc(from).and_then(|_| self.refuse_in_proc(to));
         let from = from.to_owned();
         let to = to.to_owned();
         let this = self.clone();
-        Box::pin(async move { this.root.rename(&from, &to).await })
+        Box::pin(async move {
+            refused?;
+            this.root.rename(&from, &to).await
+        })
     }
 
     fn metadata(&self, path: &Path) -> virtual_fs::Result<virtual_fs::Metadata> {
+        if let Some(md) = self.proc_metadata(path) {
+            return md;
+        }
         self.root.metadata(path)
     }
 
     fn symlink_metadata(&self, path: &Path) -> virtual_fs::Result<virtual_fs::Metadata> {
+        if let Some(md) = self.proc_metadata(path) {
+            return md;
+        }
         self.root.symlink_metadata(path)
     }
 
     fn remove_file(&self, path: &Path) -> virtual_fs::Result<()> {
+        self.refuse_in_proc(path)?;
         self.root.remove_file(path)
     }
 
     fn new_open_options(&self) -> OpenOptions<'_> {
-        self.root.new_open_options()
+        OpenOptions::new(self)
+    }
+
+    fn statfs(&self, path: &Path) -> virtual_fs::Result<virtual_fs::FsStats> {
+        if let Some(node) = self.proc_node(path) {
+            node?;
+            return Ok(proc_mounts::proc_statfs());
+        }
+        self.root.statfs(path)
+    }
+}
+
+impl virtual_fs::FileOpener for WasiFsRoot {
+    fn open(
+        &self,
+        path: &Path,
+        conf: &virtual_fs::OpenOptionsConfig,
+    ) -> virtual_fs::Result<Box<dyn VirtualFile + Send + Sync + 'static>> {
+        if let Some(node) = self.proc_node(path) {
+            if conf.write || conf.append || conf.truncate || conf.create || conf.create_new {
+                return Err(FsError::PermissionDenied);
+            }
+            return match node? {
+                proc_mounts::ProcNode::Mounts => Ok(Box::new(virtual_fs::StaticFile::new(
+                    proc_mounts::render_mounts(&self.root).into_bytes(),
+                ))),
+                proc_mounts::ProcNode::Dir => Err(FsError::NotAFile),
+            };
+        }
+        self.root.new_open_options().options(conf.clone()).open(path)
     }
 }
 
@@ -2795,6 +2902,42 @@ impl WasiFs {
         })
     }
 
+    /// `statfs` of the file system that holds an inode. Pipes, sockets and the
+    /// other kernel-object fds report Linux's pseudo file systems for them.
+    pub fn get_statfs_for_kind(&self, kind: &Kind) -> Result<Fsstat, Errno> {
+        use virtual_fs::fs_stats::fs_type;
+        let pseudo = |t: u64| virtual_fs::FsStats::memory(t, 0, 0, t);
+        let stats = match kind {
+            Kind::File { path, .. } | Kind::Dir { path, .. } => self
+                .root_fs
+                .statfs(path)
+                .map_err(fs_error_into_wasi_err)?,
+            Kind::Root { .. } => self
+                .root_fs
+                .statfs(Path::new("/"))
+                .map_err(fs_error_into_wasi_err)?,
+            Kind::Symlink {
+                path_to_symlink, ..
+            } => {
+                let symlink_path = PosixPath::new("/")
+                    .join(&PosixPath::from_path(path_to_symlink))
+                    .into_path_buf();
+                // The symlink itself lives in its parent directory's file system.
+                let dir = symlink_path.parent().unwrap_or(Path::new("/"));
+                self.root_fs
+                    .statfs(dir)
+                    .map_err(fs_error_into_wasi_err)?
+            }
+            Kind::PipeTx { .. } | Kind::PipeRx { .. } | Kind::DuplexPipe { .. } => {
+                pseudo(fs_type::PIPEFS)
+            }
+            Kind::Socket { .. } => pseudo(fs_type::SOCKFS),
+            Kind::Epoll { .. } | Kind::EventNotifications { .. } => pseudo(fs_type::ANON_INODE),
+            Kind::Buffer { .. } => pseudo(fs_type::TMPFS),
+        };
+        Ok(fsstat_from(stats))
+    }
+
     /// Closes an open FD under `fd_map.write()`, capturing a file handle for
     /// post-close flush while the map lock is held.
     ///
@@ -2988,6 +3131,23 @@ pub fn fs_error_from_wasi_err(err: Errno) -> FsError {
         Errno::Nospc => FsError::WriteZero,
         Errno::Notempty => FsError::DirectoryNotEmpty,
         _ => FsError::UnknownError,
+    }
+}
+
+/// The ABI form of a file system's statistics.
+pub fn fsstat_from(s: virtual_fs::FsStats) -> Fsstat {
+    Fsstat {
+        fs_type: s.fs_type,
+        bsize: s.bsize,
+        frsize: s.frsize,
+        blocks: s.blocks,
+        bfree: s.bfree,
+        bavail: s.bavail,
+        files: s.files,
+        ffree: s.ffree,
+        fsid: s.fsid,
+        namemax: s.namemax,
+        flags: s.flags,
     }
 }
 

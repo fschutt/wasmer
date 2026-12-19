@@ -87,6 +87,11 @@ where
     fn new_open_options(&self) -> crate::OpenOptions<'_> {
         crate::OpenOptions::new(self)
     }
+
+    #[tracing::instrument(level = "trace", skip(self), err)]
+    fn statfs(&self, path: &std::path::Path) -> crate::Result<crate::FsStats> {
+        self.0.statfs(path)
+    }
 }
 
 impl<F> FileOpener for TraceFileSystem<F>

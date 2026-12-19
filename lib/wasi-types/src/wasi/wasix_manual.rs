@@ -518,3 +518,59 @@ unsafe impl<M: MemorySize> ValueType for ProcSpawnFdOp<M> {
     #[inline]
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
 }
+
+/// Statistics of a file system, as `fd_statfs` and `path_statfs` write them.
+///
+/// Eleven little-endian `u64`s (88 bytes, align 8). Field meanings and values
+/// follow Linux's `statfs(2)`, so a libc copies them into `struct statfs` and
+/// `struct statvfs` unchanged.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fsstat {
+    /// The Linux magic number of the file system type (`f_type`).
+    pub fs_type: u64,
+    /// The preferred I/O block size (`f_bsize`).
+    pub bsize: u64,
+    /// The fragment size, the unit of the block counts (`f_frsize`).
+    pub frsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    /// Free blocks for an unprivileged user (`f_bavail`).
+    pub bavail: u64,
+    /// Inodes; 0 when the file system does not count them.
+    pub files: u64,
+    pub ffree: u64,
+    pub fsid: u64,
+    /// The longest file name (`f_namelen` / `f_namemax`).
+    pub namemax: u64,
+    /// `ST_*` mount flags, Linux values (`ST_RDONLY` = 1, ...).
+    pub flags: u64,
+}
+
+unsafe impl ValueType for Fsstat {
+    #[inline]
+    fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
+}
+
+#[cfg(test)]
+mod fsstat_layout_tests {
+    use super::Fsstat;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn fsstat_is_eleven_u64s() {
+        assert_eq!(size_of::<Fsstat>(), 88);
+        assert_eq!(align_of::<Fsstat>(), 8);
+        assert_eq!(offset_of!(Fsstat, fs_type), 0);
+        assert_eq!(offset_of!(Fsstat, bsize), 8);
+        assert_eq!(offset_of!(Fsstat, frsize), 16);
+        assert_eq!(offset_of!(Fsstat, blocks), 24);
+        assert_eq!(offset_of!(Fsstat, bfree), 32);
+        assert_eq!(offset_of!(Fsstat, bavail), 40);
+        assert_eq!(offset_of!(Fsstat, files), 48);
+        assert_eq!(offset_of!(Fsstat, ffree), 56);
+        assert_eq!(offset_of!(Fsstat, fsid), 64);
+        assert_eq!(offset_of!(Fsstat, namemax), 72);
+        assert_eq!(offset_of!(Fsstat, flags), 80);
+    }
+}
