@@ -2,14 +2,15 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, atomic::AtomicU64},
+    sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak, atomic::AtomicU64},
 };
 
-use virtual_fs::{Pipe, PipeRx, PipeTx, VirtualFile};
+use virtual_fs::{FileKey, Pipe, PipeRx, PipeTx, VirtualFile};
 use wasmer_wasix_types::wasi::{Fdflags, Fdflagsext, Filestat, Rights};
 
 use crate::net::socket::InodeSocket;
 use crate::os::epoll::EpollState;
+use crate::os::task::file_locks::FileLockTable;
 
 use super::{DirListing, InodeGuard, InodeWeakGuard, NotificationInner};
 
@@ -40,7 +41,84 @@ pub struct FdInner {
     /// to the open file description like the offset: a duplicate and a forked process share it, and it
     /// goes away with the last descriptor that holds it.
     pub readdir: Arc<Mutex<Option<DirListing>>>,
-    pub fd_flags: Fdflagsext, // This is the actual FD flags that belongs here
+    pub fd_flags: Fdflagsext,   // This is the actual FD flags that belongs here
+    /// The open file description this fd refers to. dup, dup2, F_DUPFD and
+    /// fork clone the Arc; open() makes a new one.
+    pub ofd: Arc<OpenFileDescription>,
+}
+
+/// One open file description: what open() creates, and what dup, dup2,
+/// F_DUPFD and fork share. It owns the flock lock of its fds. The lock goes
+/// away when the last fd that shares the description closes, in whichever
+/// process that happens.
+#[derive(Debug, Default)]
+pub struct OpenFileDescription {
+    flock: Mutex<Option<OfdFlock>>,
+}
+
+/// Where this description's flock lock lives: the table, the file, and the
+/// owner id the table knows the description by.
+#[derive(Debug)]
+struct OfdFlock {
+    table: Weak<FileLockTable>,
+    key: FileKey,
+    id: u64,
+}
+
+impl OfdFlock {
+    fn release(&self) {
+        if let Some(table) = self.table.upgrade() {
+            table.flock_unlock(self.key, self.id);
+        }
+    }
+}
+
+impl OpenFileDescription {
+    /// The owner id of this description for flock locks on `key` in
+    /// `table`, made on first use. The id lives as long as the description,
+    /// so the table never sees a stale owner.
+    pub(crate) fn flock_owner(&self, table: &Arc<FileLockTable>, key: FileKey) -> u64 {
+        let mut binding = self.flock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = binding.as_ref()
+            && current.key == key
+            && std::ptr::eq(current.table.as_ptr(), Arc::as_ptr(table))
+        {
+            return current.id;
+        }
+        // The description now names another file (or table): its old lock
+        // cannot stay behind.
+        if let Some(old) = binding.take() {
+            old.release();
+        }
+        let id = table.new_ofd_id();
+        *binding = Some(OfdFlock {
+            table: Arc::downgrade(table),
+            key,
+            id,
+        });
+        id
+    }
+
+    /// LOCK_UN: removes the flock lock of this description, if it has one.
+    pub(crate) fn flock_unlock(&self) {
+        let binding = self.flock.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(current) = binding.as_ref() {
+            current.release();
+        }
+    }
+}
+
+impl Drop for OpenFileDescription {
+    fn drop(&mut self) {
+        let binding = self
+            .flock
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(binding) = binding {
+            binding.release();
+        }
+    }
 }
 
 impl Fd {
