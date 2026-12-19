@@ -103,6 +103,15 @@ impl MemoryObject {
         }
     }
 
+    /// Whether this host can map objects that may shrink (files): it needs
+    /// the guarded copy, so that a fault never reaches the host.
+    pub fn files_mappable() -> bool {
+        #[cfg(feature = "sys")]
+        return wasmer_vm::guarded_copy::SUPPORTED;
+        #[cfg(not(feature = "sys"))]
+        false
+    }
+
     /// Whether the object can shrink under its mappings (a file).
     pub fn may_shrink(&self) -> bool {
         #[cfg(feature = "sys")]

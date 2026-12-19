@@ -173,6 +173,8 @@ fn file_object(
     // can fault), so journaling engines map copies only.
     #[cfg(feature = "journal")]
     let host_fd = host_fd.filter(|_| !env.should_journal());
+    // Without the guarded copy a fault could reach the host: copy instead.
+    let host_fd = host_fd.filter(|_| wasmer::MemoryObject::files_mappable());
     let plan = match plan_file_map(
         req.kind,
         req.prot,
