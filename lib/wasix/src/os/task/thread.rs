@@ -8,12 +8,12 @@ use crate::{
     state::LinkError,
     syscalls::HandleRewindType,
 };
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
-    ops::{Deref, DerefMut},
+    ops::DerefMut,
     sync::{Arc, Condvar, Mutex, Weak},
     task::Waker,
 };
@@ -76,20 +76,83 @@ impl std::fmt::Debug for WasiThreadId {
     }
 }
 
-/// Represents a linked list of stack snapshots
+/// A stack snapshot that `stack_checkpoint` (setjmp) took
 #[derive(Debug, Clone)]
 struct ThreadSnapshot {
+    /// Bytes from the stack pointer to the top of the stack when the snapshot was taken
+    depth: usize,
+    /// When the snapshot was taken: a larger number is a newer snapshot
+    taken: u64,
     call_stack: Bytes,
     store_data: Bytes,
 }
 
-/// Represents a linked list of stack snapshots
+/// The stack snapshots of a thread, found by their hash
+///
+/// A snapshot stays valid while the function that took it is still on the stack.
+/// The stack grows down, so that function's frame lies above the stack pointer of
+/// every later checkpoint it calls. A snapshot taken deeper than a new checkpoint
+/// (by more than the frames of setjmp itself) therefore belongs to a function that
+/// has returned, and is dropped. A snapshot at the same depth or shallower is kept,
+/// whatever its bytes are: an outer `setjmp` stays usable after deeper calls have
+/// checkpointed and returned.
 #[derive(Debug, Clone, Default)]
 pub struct ThreadStack {
-    memory_stack: Vec<u8>,
-    memory_stack_corrected: Vec<u8>,
     snapshots: HashMap<u128, ThreadSnapshot>,
-    next: Option<Box<ThreadStack>>,
+    taken: u64,
+}
+
+impl ThreadStack {
+    /// How much deeper than a new checkpoint a live snapshot can be: the frames between
+    /// the caller of setjmp and the syscall (setjmp, sigsetjmp) differ in size.
+    const SETJMP_FRAMES: usize = 4096;
+
+    /// The most snapshots a thread keeps; past it the deepest (and then the oldest) go first
+    const MAX_SNAPSHOTS: usize = 1024;
+
+    /// Adds a snapshot and drops the ones of functions that have returned. Returns how
+    /// many were dropped.
+    fn add(&mut self, depth: usize, hash: u128, call_stack: &[u8], store_data: &[u8]) -> usize {
+        let before = self.snapshots.len();
+        let limit = depth.saturating_add(Self::SETJMP_FRAMES);
+        self.snapshots.retain(|_, s| s.depth <= limit);
+        let mut dropped = before - self.snapshots.len();
+
+        self.taken += 1;
+        self.snapshots.insert(
+            hash,
+            ThreadSnapshot {
+                depth,
+                taken: self.taken,
+                call_stack: Bytes::copy_from_slice(call_stack),
+                store_data: Bytes::copy_from_slice(store_data),
+            },
+        );
+
+        while self.snapshots.len() > Self::MAX_SNAPSHOTS {
+            let victim = self
+                .snapshots
+                .iter()
+                .filter(|(h, _)| **h != hash)
+                .max_by_key(|(_, s)| (s.depth, std::cmp::Reverse(s.taken)))
+                .map(|(h, _)| *h);
+            match victim {
+                Some(h) => {
+                    self.snapshots.remove(&h);
+                    dropped += 1;
+                }
+                None => break,
+            }
+        }
+        dropped
+    }
+
+    /// The call stack and the store data of a snapshot
+    fn get(&self, hash: u128) -> Option<(Bytes, Bytes)> {
+        self.snapshots
+            .get(&hash)
+            .map(|s| (s.call_stack.clone(), s.store_data.clone()))
+    }
 }
 
 /// Represents a running thread which allows a joiner to
@@ -256,8 +319,6 @@ struct WasiThreadState {
     // Never accessed, since it's a drop guard.
     _task_count_guard: TaskCountGuard,
 }
-
-static NO_MORE_BYTES: [u8; 0] = [0u8; 0];
 
 impl WasiThread {
     pub fn new(
@@ -451,121 +512,29 @@ impl WasiThread {
         ret
     }
 
-    /// Adds a stack snapshot and removes dead ones
+    /// Adds a stack snapshot and removes the ones of functions that have returned
     pub fn add_snapshot(
         &self,
-        mut memory_stack: &[u8],
-        mut memory_stack_corrected: &[u8],
+        memory_stack: &[u8],
         hash: u128,
         rewind_stack: &[u8],
         store_data: &[u8],
     ) {
-        // Lock the stack
         let mut stack = self.state.stack.lock().unwrap();
-        let mut pstack = stack.deref_mut();
-        loop {
-            // First we validate if the stack is no longer valid
-            let memory_stack_before = pstack.memory_stack.len();
-            let memory_stack_after = memory_stack.len();
-            if memory_stack_before > memory_stack_after
-                || (!pstack
-                    .memory_stack
-                    .iter()
-                    .zip(memory_stack.iter())
-                    .any(|(a, b)| *a == *b)
-                    && !pstack
-                        .memory_stack_corrected
-                        .iter()
-                        .zip(memory_stack.iter())
-                        .any(|(a, b)| *a == *b))
-            {
-                // The stacks have changed so need to start again at this segment
-                let mut new_stack = ThreadStack {
-                    memory_stack: memory_stack.to_vec(),
-                    memory_stack_corrected: memory_stack_corrected.to_vec(),
-                    ..Default::default()
-                };
-                std::mem::swap(pstack, &mut new_stack);
-                memory_stack = &NO_MORE_BYTES[..];
-                memory_stack_corrected = &NO_MORE_BYTES[..];
-
-                // Output debug info for the dead stack
-                let mut disown = Some(Box::new(new_stack));
-                if let Some(disown) = disown.as_ref()
-                    && !disown.snapshots.is_empty()
-                {
-                    tracing::trace!(
-                        "wasi[{}]::stacks forgotten (memory_stack_before={}, memory_stack_after={})",
-                        self.pid(),
-                        memory_stack_before,
-                        memory_stack_after
-                    );
-                }
-                let mut total_forgotten = 0usize;
-                while let Some(disowned) = disown {
-                    for _hash in disowned.snapshots.keys() {
-                        total_forgotten += 1;
-                    }
-                    disown = disowned.next;
-                }
-                if total_forgotten > 0 {
-                    tracing::trace!(
-                        "wasi[{}]::stack has been forgotten (cnt={})",
-                        self.pid(),
-                        total_forgotten
-                    );
-                }
-            } else {
-                memory_stack = &memory_stack[pstack.memory_stack.len()..];
-                memory_stack_corrected =
-                    &memory_stack_corrected[pstack.memory_stack_corrected.len()..];
-            }
-
-            // If there is no more memory stack then we are done and can add the call stack
-            if memory_stack.is_empty() {
-                break;
-            }
-
-            // Otherwise we need to add a next stack pointer and continue the iterations
-            if pstack.next.is_none() {
-                let new_stack = ThreadStack {
-                    memory_stack: memory_stack.to_vec(),
-                    memory_stack_corrected: memory_stack_corrected.to_vec(),
-                    ..Default::default()
-                };
-                pstack.next.replace(Box::new(new_stack));
-            }
-            pstack = pstack.next.as_mut().unwrap();
+        let dropped = stack.add(memory_stack.len(), hash, rewind_stack, store_data);
+        if dropped > 0 {
+            tracing::trace!(
+                "wasi[{}]::stack snapshots of returned functions dropped (cnt={}, depth={})",
+                self.pid(),
+                dropped,
+                memory_stack.len()
+            );
         }
-
-        // Add the call stack
-        pstack.snapshots.insert(
-            hash,
-            ThreadSnapshot {
-                call_stack: BytesMut::from(rewind_stack).freeze(),
-                store_data: BytesMut::from(store_data).freeze(),
-            },
-        );
     }
 
-    /// Gets a snapshot that was previously addedf
-    pub fn get_snapshot(&self, hash: u128) -> Option<(BytesMut, Bytes, Bytes)> {
-        let mut memory_stack = BytesMut::new();
-
-        let stack = self.state.stack.lock().unwrap();
-        let mut pstack = stack.deref();
-        loop {
-            memory_stack.extend(pstack.memory_stack_corrected.iter());
-            if let Some(snapshot) = pstack.snapshots.get(&hash) {
-                return Some((
-                    memory_stack,
-                    snapshot.call_stack.clone(),
-                    snapshot.store_data.clone(),
-                ));
-            }
-            let next = pstack.next.as_ref()?;
-            pstack = next.deref();
-        }
+    /// Gets the call stack and the store data of a snapshot that was previously added
+    pub fn get_snapshot(&self, hash: u128) -> Option<(Bytes, Bytes)> {
+        self.state.stack.lock().unwrap().get(hash)
     }
 
     // Copy the stacks from another thread
@@ -713,5 +682,94 @@ impl From<WasiThreadError> for Errno {
             WasiThreadError::InitFailed(_) => Errno::Noexec,
             WasiThreadError::InvalidWasmContext => Errno::Noexec,
         }
+    }
+}
+
+#[cfg(test)]
+mod stack_snapshot_tests {
+    use super::ThreadStack;
+
+    fn add(stack: &mut ThreadStack, depth: usize, hash: u128) -> usize {
+        stack.add(depth, hash, &hash.to_le_bytes(), b"store")
+    }
+
+    #[test]
+    fn an_outer_snapshot_survives_deeper_checkpoints_that_returned() {
+        // bash: setjmp(top) in the reader loop, then function calls that each
+        // checkpoint deeper and return, then a checkpoint shallower than those,
+        // then longjmp(top) from a deep call chain.
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 1_000, 1);
+        add(&mut stack, 9_000, 2);
+        add(&mut stack, 17_000, 3);
+        add(&mut stack, 1_016, 4);
+        add(&mut stack, 30_000, 5);
+        let (call_stack, store_data) = stack.get(1).expect("the outer snapshot is still there");
+        assert_eq!(&call_stack[..], &1u128.to_le_bytes()[..]);
+        assert_eq!(&store_data[..], b"store");
+        assert!(stack.get(4).is_some());
+        assert!(stack.get(5).is_some());
+    }
+
+    #[test]
+    fn a_snapshot_far_below_a_new_checkpoint_is_dropped() {
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 1_000, 1);
+        add(&mut stack, 9_000, 2);
+        add(&mut stack, 4_000 + ThreadStack::SETJMP_FRAMES, 3);
+        let dropped = add(&mut stack, 4_000, 4);
+        assert_eq!(dropped, 1);
+        assert!(stack.get(2).is_none(), "its function has returned");
+        assert!(stack.get(3).is_some(), "within the frames of setjmp");
+        assert!(stack.get(1).is_some());
+        assert!(stack.get(4).is_some());
+    }
+
+    #[test]
+    fn a_shallower_checkpoint_keeps_the_ones_of_the_same_depth() {
+        // sigsetjmp and setjmp of one function differ in the frames below it
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 2_048, 1);
+        add(&mut stack, 2_000, 2);
+        add(&mut stack, 2_048, 3);
+        for hash in 1..=3 {
+            assert!(stack.get(hash).is_some(), "{hash}");
+        }
+    }
+
+    #[test]
+    fn the_same_snapshot_again_replaces_it() {
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 1_000, 7);
+        add(&mut stack, 1_000, 7);
+        assert_eq!(stack.snapshots.len(), 1);
+    }
+
+    #[test]
+    fn past_the_cap_the_deepest_and_then_the_oldest_go_first() {
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 100, 0);
+        for hash in 1..=ThreadStack::MAX_SNAPSHOTS as u128 {
+            add(&mut stack, 200, hash);
+        }
+        assert_eq!(stack.snapshots.len(), ThreadStack::MAX_SNAPSHOTS);
+        assert!(stack.get(0).is_some(), "the shallow one stays");
+        assert!(stack.get(1).is_none(), "the oldest of the deepest went");
+        assert!(stack.get(ThreadStack::MAX_SNAPSHOTS as u128).is_some());
+        add(&mut stack, 300, 5_000);
+        assert!(
+            stack.get(5_000).is_some(),
+            "the new one is never the one to go"
+        );
+        assert!(stack.get(2).is_none());
+        assert_eq!(stack.snapshots.len(), ThreadStack::MAX_SNAPSHOTS);
+    }
+
+    #[test]
+    fn a_copy_for_a_forked_thread_keeps_the_snapshots() {
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 1_000, 1);
+        let copy = stack.clone();
+        assert!(copy.get(1).is_some());
     }
 }
