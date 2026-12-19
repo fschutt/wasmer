@@ -184,6 +184,24 @@ pub(super) fn call_initialization_function<Ret: WasmTypeList>(
     }
 }
 
+/// Sets the `__tls_base` global of `instance`, when it exports one.
+pub(super) fn set_tls_base_export(
+    instance: &Instance,
+    store: &mut impl AsStoreMut,
+    tls_base: u64,
+) -> Result<(), LinkError> {
+    match instance.exports.get_global("__tls_base") {
+        Ok(global) => {
+            if !matches!(global.ty(store).ty, Type::I32 | Type::I64) {
+                return Err(LinkError::BadTlsBaseExport);
+            }
+            set_integer_global(store, "__tls_base", global, tls_base)
+        }
+        Err(ExportError::Missing(_)) => Ok(()),
+        Err(ExportError::IncompatibleType) => Err(LinkError::BadTlsBaseExport),
+    }
+}
+
 pub(super) fn get_tls_base_export(
     instance: &Instance,
     store: &mut impl AsStoreMut,

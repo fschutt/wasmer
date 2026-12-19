@@ -62,6 +62,31 @@ pub(super) struct LinkerState {
 }
 
 impl LinkerState {
+    /// Copies the state for the child of a fork.
+    ///
+    /// The child is a process of its own. It keeps the modules, their places
+    /// in the memory and in the function table, and the symbols resolved so
+    /// far. It gets buses of its own, because its instance groups take no
+    /// part in the link operations of the parent.
+    pub(super) fn fork(&self) -> Self {
+        Self {
+            engine: self.engine.clone(),
+            main_module: self.main_module.clone(),
+            main_module_dylink_info: self.main_module_dylink_info.clone(),
+            main_module_memory_base: self.main_module_memory_base,
+            side_modules: self.side_modules.clone(),
+            side_modules_by_name: self.side_modules_by_name.clone(),
+            next_module_handle: self.next_module_handle,
+            memory_allocator: self.memory_allocator.clone(),
+            heap_base: self.heap_base,
+            allocated_closure_functions: self.allocated_closure_functions.clone(),
+            available_closure_functions: self.available_closure_functions.clone(),
+            symbol_resolution_records: self.symbol_resolution_records.clone(),
+            send_pending_operation_barrier: bus::Bus::new(1),
+            send_pending_operation: bus::Bus::new(1),
+        }
+    }
+
     pub(super) fn allocate_memory(
         &mut self,
         store: &mut impl AsStoreMut,

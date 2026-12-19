@@ -139,7 +139,7 @@ pub(super) enum SymbolResolutionKey {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum SymbolResolutionResult {
     // The symbol was resolved to a global address. We don't resolve again because
     // the value of globals and the memory_base for each module and all of its instances
@@ -171,6 +171,7 @@ pub(super) enum SymbolResolutionResult {
     StubFunction(FunctionType),
 }
 
+#[derive(Clone)]
 pub(super) struct DlModule {
     pub(super) module: Module,
     pub(super) dylink_info: DylinkInfo,

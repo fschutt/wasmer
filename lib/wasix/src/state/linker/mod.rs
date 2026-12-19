@@ -293,7 +293,9 @@ use std::{
 
 use bus::Bus;
 use tracing::trace;
-use wasmer::{AsStoreMut, Engine, FunctionEnvMut, Memory, Module, StoreMut, Tag, Type};
+use wasmer::{
+    AsStoreMut, Engine, FunctionEnvMut, Instance, Memory, Module, StoreMut, Tag, Type, Value,
+};
 use wasmer_wasix_types::wasix::WasiMemoryLayout;
 
 use crate::{WasiEnv, WasiFunctionEnv, WasiModuleTreeHandles, import_object_for_all_wasi_versions};
@@ -646,7 +648,107 @@ impl Linker {
             memory,
             indirect_function_table_type,
             expected_table_length,
+            forked: None,
         })
+    }
+
+    /// Gathers what the child of a fork needs to build its own module tree,
+    /// and copies the memory.
+    ///
+    /// The child calls [`Self::create_instance_group`] with the result, as a
+    /// new thread does. Its group is the first one of a linker of its own:
+    /// the linker state is copied, so later link operations of the parent and
+    /// of the child do not see each other.
+    ///
+    /// The child builds the tree the way a thread does, from the linker state
+    /// alone. Every module gets the same place in the memory and in the
+    /// function table, and every symbol resolves as in the parent, so the
+    /// addresses and function pointers in the copied memory stay valid.
+    ///
+    /// Call this when the wasm stack of the parent has unwound.
+    pub fn prepare_for_fork(
+        &self,
+        parent_ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+    ) -> Result<PreparedInstanceGroupData, LinkError> {
+        trace!("Preparing the module tree of a forked process");
+
+        lock_instance_group_state!(
+            parent_group_state_guard,
+            parent_group_state,
+            self,
+            LinkError::InstanceGroupIsDead
+        );
+
+        // No other group may load a module or resolve a symbol between the
+        // copy of the memory and the copy of the linker state.
+        let (topology_token, linker_state) = self
+            .shared
+            .write_linker_state_with_topology(parent_group_state, parent_ctx)?;
+
+        let mut store = parent_ctx.as_store_mut();
+
+        let memory = parent_group_state.memory.copy(&store)?;
+
+        let indirect_function_table_type = parent_group_state.indirect_function_table.ty(&store);
+
+        let expected_table_length = parent_group_state.indirect_function_table.size(&store);
+
+        let stack_pointer = match parent_group_state.stack_pointer.get(&mut store) {
+            Value::I32(value) => u64::from(value as u32),
+            Value::I64(value) => value as u64,
+            _ => unreachable!("Internal error: expected global of type I32 or I64"),
+        };
+
+        let main_tls_base = match parent_group_state.main_instance.as_ref() {
+            Some(instance) => get_tls_base_export(instance, &mut store)?,
+            None => None,
+        };
+
+        let mut side_tls_bases = HashMap::new();
+        for (module_handle, side_instance) in &parent_group_state.side_instances {
+            let tls_base = get_tls_base_export(&side_instance.instance, &mut store)?;
+            side_tls_bases.insert(*module_handle, tls_base);
+        }
+
+        let child_shared = LinkerShared::new(linker_state.fork());
+
+        drop(linker_state);
+        drop(topology_token);
+
+        let topology_token = child_shared.lease_unshared_topology();
+
+        Ok(PreparedInstanceGroupData {
+            linker_shared: child_shared,
+            topology_token,
+            memory,
+            indirect_function_table_type,
+            expected_table_length,
+            forked: Some(ForkedInstanceGroup {
+                stack_pointer,
+                main_tls_base,
+                side_tls_bases,
+            }),
+        })
+    }
+
+    /// Whether every module of the tree was compiled so that the engine can
+    /// unwind the wasm stack through it.
+    ///
+    /// An unwind returns through the frames of any module of the tree. One
+    /// module without the unwind code would carry on with the results of a
+    /// call that did not finish.
+    pub(crate) fn engine_unwinds(&self) -> bool {
+        let guard = self.instance_group_state.lock().unwrap();
+        let Some(group_state) = guard.as_ref() else {
+            return false;
+        };
+        let instrumented =
+            |instance: &Instance| instance.module().info().unwind_imports.is_some();
+        group_state.main_instance.as_ref().is_some_and(instrumented)
+            && group_state
+                .side_instances
+                .values()
+                .all(|side_instance| instrumented(&side_instance.instance))
     }
 
     pub(crate) fn do_pending_link_operations(
@@ -683,6 +785,7 @@ impl Linker {
             memory,
             indirect_function_table_type,
             expected_table_length,
+            forked,
         } = prepared_instance_group_data;
 
         let (topology_hold, mut ls_write) =
@@ -705,20 +808,25 @@ impl Linker {
         // FIXME: this needs to become a parameter if we ever decouple the linker from WASIX
         let (stack_low, stack_high, tls_base) = {
             let layout = &func_env.env.as_ref(store).layout;
-            (
-                layout.stack_lower,
-                layout.stack_upper,
-                layout.tls_base.expect(
+            let tls_base = match &forked {
+                // The child of a fork carries on with the TLS area of the thread that
+                // forked. A main module without TLS has none.
+                Some(forked) => forked.main_tls_base.or(layout.tls_base),
+                None => Some(layout.tls_base.expect(
                     "tls_base must be set in memory layout of new instance group's main instance",
-                ),
-            )
+                )),
+            };
+            (layout.stack_lower, layout.stack_upper, tls_base)
         };
 
         trace!(stack_low, stack_high, "Memory layout");
 
         // WASIX threads initialize their own stack pointer global in wasi_thread_start,
-        // so no need to initialize it to a value here.
-        let stack_pointer = create_main_stack_pointer_global(store, &main_module, 0)?;
+        // so no need to initialize it to a value here. The child of a fork carries on
+        // in the middle of the parent's stack.
+        let initial_stack_pointer = forked.as_ref().map_or(0, |forked| forked.stack_pointer);
+        let stack_pointer =
+            create_main_stack_pointer_global(store, &main_module, initial_stack_pointer)?;
 
         let c_longjmp = Tag::new(store, vec![Type::I32]);
         let cpp_exception = Tag::new(store, vec![Type::I32]);
@@ -728,7 +836,7 @@ impl Linker {
 
         let mut instance_group = InstanceGroupState {
             main_instance: None,
-            main_instance_tls_base: Some(tls_base),
+            main_instance_tls_base: tls_base,
             side_instances: HashMap::new(),
             stack_pointer,
             memory: memory.clone(),
@@ -770,6 +878,14 @@ impl Linker {
         )?;
 
         instance_group.main_instance = Some(main_instance.clone());
+
+        if forked.is_some()
+            && let Some(tls_base) = tls_base
+        {
+            // A thread sets this global in wasi_thread_start. The child of a fork
+            // is past that point.
+            set_tls_base_export(&main_instance, store, tls_base)?;
+        }
 
         let instance_group_state = Arc::new(Mutex::new(Some(instance_group)));
 
@@ -816,11 +932,29 @@ impl Linker {
                 )?
             };
 
-            // Guest code may reenter the linker (e.g. via sched_yield); do not hold the
-            // instance-group mutex across __wasix_init_tls.
-            let tls_base =
-                call_initialization_function::<i32>(&prepared.instance, store, "__wasix_init_tls")?
-                    .map(|v| v as u64);
+            let tls_base = match &forked {
+                // The TLS area of the thread that forked is in the copied memory. The
+                // new instance only has to point at it again.
+                Some(forked) => {
+                    let tls_base = forked
+                        .side_tls_bases
+                        .get(&module_handle)
+                        .copied()
+                        .flatten();
+                    if let Some(tls_base) = tls_base {
+                        set_tls_base_export(&prepared.instance, store, tls_base)?;
+                    }
+                    tls_base
+                }
+                // Guest code may reenter the linker (e.g. via sched_yield); do not hold the
+                // instance-group mutex across __wasix_init_tls.
+                None => call_initialization_function::<i32>(
+                    &prepared.instance,
+                    store,
+                    "__wasix_init_tls",
+                )?
+                .map(|v| v as u64),
+            };
 
             {
                 let mut guard = instance_group_state.lock().unwrap();

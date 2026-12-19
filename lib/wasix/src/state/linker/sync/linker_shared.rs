@@ -161,6 +161,16 @@ impl LinkerShared {
         }
     }
 
+    /// Leases the topology of a linker that no instance group uses yet.
+    ///
+    /// The linker of a forked process starts this way: its first group is created with the
+    /// lease, as a group of a thread is.
+    pub(in crate::state::linker) fn lease_unshared_topology(&self) -> TopologyToken {
+        self.topology_coordinator
+            .try_acquire()
+            .expect("Internal error: a linker without instance groups has a topology lease")
+    }
+
     /// Blocking [`RwLock`] write once a [`TopologyToken`] is already held (spawn finalization —
     /// e.g. [`super::super::Linker::create_instance_group`]).
     ///

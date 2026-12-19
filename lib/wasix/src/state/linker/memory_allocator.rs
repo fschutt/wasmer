@@ -5,6 +5,7 @@ use wasmer::{AsStoreMut, Memory, MemoryError};
 
 const WASM_PAGE_SIZE: u32 = wasmer::WASM_PAGE_SIZE as u32;
 
+#[derive(Clone)]
 struct AllocatedPage {
     // The base_ptr is mutable, and will move forward as memory is allocated from the page.
     base_ptr: u32,
@@ -18,6 +19,7 @@ struct AllocatedPage {
 // out, since each module may request a specific amount of memory to be allocated
 // for it before starting it up.
 // TODO: Only supports Memory32, should implement proper Memory64 support
+#[derive(Clone)]
 pub(super) struct MemoryAllocator {
     allocated_pages: Vec<AllocatedPage>,
 }

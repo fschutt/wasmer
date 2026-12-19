@@ -993,13 +993,6 @@ impl WasiEnv {
         self.on_called = Some(Box::new(callback));
     }
 
-    /// Helper function to ensure the module isn't dynamically linked, needed since
-    /// we only support a subset of WASIX functionality for dynamically linked modules.
-    /// Specifically, anything that requires asyncify is not supported right now.
-    pub(crate) fn ensure_static_module(&self) -> Result<(), ()> {
-        self.inner.get().unwrap().ensure_static_module()
-    }
-
     /// Tries to clone the instance from this environment, but only if it's a static
     /// module, since dynamically linked modules are made up of multiple instances.
     pub fn try_clone_instance(&self) -> Option<Instance> {

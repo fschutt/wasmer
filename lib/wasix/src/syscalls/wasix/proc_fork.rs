@@ -3,7 +3,7 @@ use crate::{
     WasiThreadHandle, WasiVForkAsyncify, capture_store_snapshot,
     os::task::OwnedTaskStatus,
     runtime::task_manager::{TaskWasm, TaskWasmRunProperties},
-    state::context_switching::ContextSwitchingEnvironment,
+    state::{LinkError, context_switching::ContextSwitchingEnvironment},
     syscalls::{
         engine_unwind::{
             engine_handle_rewind, engine_rewind, engine_unwind, engine_unwinds_through,
@@ -49,10 +49,28 @@ pub fn proc_fork<M: MemorySize>(
 
     WasiEnv::do_pending_operations(&mut ctx)?;
 
-    wasi_try_ok!(ctx.data().ensure_static_module().map_err(|_| {
-        warn!("process forking not supported for dynamically linked modules");
-        Errno::Notsup
-    }));
+    // A module that the engine can unwind needs no asyncify exports.
+    let (engine_unwinds, is_dynamic) = {
+        let inner = ctx.data().inner();
+        match inner.linker() {
+            // Any module of the tree may have made this call, and the unwind
+            // passes through the frames of any module. So every module must
+            // have the unwind code. The module that called then has this
+            // import among its unwind imports.
+            Some(linker) => (linker.engine_unwinds(), true),
+            None => {
+                let module = inner.main_module_instance_handles().module_clone();
+                (engine_unwinds_through(&module, "proc_fork"), false)
+            }
+        }
+    };
+    if is_dynamic && !engine_unwinds {
+        // Asyncify cannot unwind across the modules of a tree.
+        warn!(
+            "process forking in a dynamically linked module needs an engine that unwinds the wasm stack"
+        );
+        return Ok(Errno::Notsup);
+    }
 
     if let Some(context_switching_environment) = ctx.data().context_switching_environment.as_ref()
         && context_switching_environment.active_context_id()
@@ -85,12 +103,6 @@ pub fn proc_fork<M: MemorySize>(
         return Ok(Errno::Notsup);
     }
 
-    // A module that the engine can unwind needs no asyncify exports.
-    let engine_unwinds = ctx
-        .data()
-        .inner()
-        .static_module_instance_handles()
-        .is_some_and(|handles| engine_unwinds_through(&handles.module_clone(), "proc_fork"));
     if engine_unwinds && copy_memory == Bool::False {
         // Such a module has no asyncify code that could run the child on
         // the stack of the parent. Its libc builds `vfork` on
@@ -306,8 +318,10 @@ pub fn proc_fork<M: MemorySize>(
 
 /// Forks the process when the engine has unwound the wasm stack to `stack`.
 ///
-/// The child gets a copy of the memory, the globals of `globals` and the
-/// same wasm stack. Both processes then rewind into `proc_fork`.
+/// The child gets a copy of the memory and the same wasm stack. A static
+/// module gets the globals of `globals` too. In a dynamically linked tree,
+/// the linker builds the tree of the child and sets its globals. Both
+/// processes then rewind into `proc_fork`.
 fn fork_with_unwound_stack<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     stack: UnwindSnapshot,
@@ -325,36 +339,55 @@ fn fork_with_unwound_stack<M: MemorySize>(
         OnCalledAction::Trap(Box::new(WasiError::Exit(rewound.into())))
     };
 
-    if stack.is_store_bound() {
-        // A function reference or an extern reference on the wasm stack
-        // points into the store of the parent. A child cannot use it.
-        warn!("process forking not supported while the wasm stack holds a host reference");
+    // The parent carries on without a child.
+    let give_up = |ctx: &mut FunctionEnvMut<'_, WasiEnv>, ret: Errno| {
         ctx.data()
             .process
             .lock()
             .children
             .retain(|child| child.pid() != child_pid);
+        resume(ctx, ForkResult { pid: 0, ret })
+    };
+
+    if stack.is_store_bound() {
+        // A function reference or an extern reference on the wasm stack
+        // points into the store of the parent. A child cannot use it.
+        warn!("process forking not supported while the wasm stack holds a host reference");
         drop(child_handle);
         drop(child_env);
-        return resume(
-            &mut ctx,
-            ForkResult {
-                pid: 0,
-                ret: Errno::Notsup,
-            },
-        );
+        return give_up(&mut ctx, Errno::Notsup);
     }
 
-    let (module, spawn_type) = {
+    let (module, linker) = {
         let env_inner = ctx.data().inner();
-        let instance_handles = env_inner.static_module_instance_handles().unwrap();
-        let module = instance_handles.module_clone();
-        let memory = instance_handles.memory_clone();
-        let spawn_type = SpawnType::AttachMemory(match memory.copy(&ctx.as_store_ref()) {
-            Ok(shared) => shared,
-            Err(e) => return OnCalledAction::Trap(Box::new(e)),
-        });
-        (module, spawn_type)
+        let module = env_inner.main_module_instance_handles().module_clone();
+        (module, env_inner.linker().cloned())
+    };
+    let (spawn_type, globals) = match linker {
+        Some(linker) => match linker.prepare_for_fork(&mut ctx) {
+            // The store of the child gets its globals from the linker. The
+            // snapshot of the parent's store does not fit it: the parent
+            // loaded its modules step by step, in another order.
+            Ok(group) => (SpawnType::NewLinkerInstanceGroup(group), None),
+            Err(err) => {
+                warn!("failed to fork the module tree - {}", err);
+                drop(child_handle);
+                drop(child_env);
+                let ret = match err {
+                    LinkError::MemoryAllocationError(_) => Errno::Nomem,
+                    _ => Errno::Again,
+                };
+                return give_up(&mut ctx, ret);
+            }
+        },
+        None => {
+            let memory = ctx.data().inner().main_module_instance_handles().memory_clone();
+            let spawn_type = SpawnType::AttachMemory(match memory.copy(&ctx.as_store_ref()) {
+                Ok(shared) => shared,
+                Err(e) => return OnCalledAction::Trap(Box::new(e)),
+            });
+            (spawn_type, Some(globals))
+        }
     };
 
     // Spawn a new process with this current execution environment
@@ -369,7 +402,9 @@ fn fork_with_unwound_stack<M: MemorySize>(
         {
             trace!("rewinding child");
             let mut ctx = ctx.env.clone().into_mut(&mut store);
-            restore_store_snapshot(&mut ctx, &child_globals);
+            if let Some(child_globals) = child_globals.as_ref() {
+                restore_store_snapshot(&mut ctx, child_globals);
+            }
             let rewound = engine_rewind(
                 &mut ctx,
                 &child_stack,
@@ -391,12 +426,13 @@ fn fork_with_unwound_stack<M: MemorySize>(
         run::<M>(ctx, store, child_handle, None);
     };
 
+    let mut task =
+        TaskWasm::new(Box::new(run), child_env, module, false, false).with_memory(spawn_type);
+    if let Some(globals) = globals {
+        task = task.with_globals(globals);
+    }
     tasks
-        .task_wasm(
-            TaskWasm::new(Box::new(run), child_env, module, false, false)
-                .with_globals(globals)
-                .with_memory(spawn_type),
-        )
+        .task_wasm(task)
         .map_err(|err| {
             warn!(
                 "failed to fork as the process could not be spawned - {}",
@@ -448,8 +484,7 @@ fn run<M: MemorySize>(
         let start = ctx
             .data(&store)
             .inner()
-            .static_module_instance_handles()
-            .unwrap()
+            .main_module_instance_handles()
             .start
             .clone()
             .unwrap();
@@ -459,8 +494,7 @@ fn run<M: MemorySize>(
         let start = ctx
             .data(&store)
             .inner()
-            .static_module_instance_handles()
-            .unwrap()
+            .main_module_instance_handles()
             .thread_spawn
             .clone()
             .unwrap();

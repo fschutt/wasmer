@@ -1,4 +1,4 @@
-use std::{fmt::Display, path::Path};
+use std::{collections::HashMap, fmt::Display, path::Path};
 
 use wasmer::{Instance, Memory, SharedMemory, Table, TableType};
 
@@ -52,6 +52,25 @@ pub struct PreparedInstanceGroupData {
     pub(super) memory: SharedMemory,
     pub(super) indirect_function_table_type: TableType,
     pub(super) expected_table_length: u32,
+
+    /// Set by [`Linker::prepare_for_fork`](super::Linker::prepare_for_fork):
+    /// the new group is the first one of a forked process.
+    pub(super) forked: Option<ForkedInstanceGroup>,
+}
+
+/// What the first instance group of a forked process takes over from the
+/// group that forked.
+///
+/// A new group of a thread starts on a fresh stack and with fresh TLS areas.
+/// The child of a fork carries on in the middle of the parent's stack, and
+/// its TLS areas are in the copied memory.
+pub(super) struct ForkedInstanceGroup {
+    /// The value of `__stack_pointer`.
+    pub(super) stack_pointer: u64,
+    /// The value of `__tls_base` in the main instance.
+    pub(super) main_tls_base: Option<u64>,
+    /// The value of `__tls_base` in the instance of each side module.
+    pub(super) side_tls_bases: HashMap<ModuleHandle, Option<u64>>,
 }
 
 pub enum DlModuleSpec<'a> {

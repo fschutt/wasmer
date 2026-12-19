@@ -217,7 +217,8 @@ impl WasiModuleTreeHandles {
     }
 
     /// Helper function to get the instance handles of a static module, or fail otherwise.
-    /// See comments on ensure_static_module for more details.
+    /// We only support a subset of WASIX functionality for dynamically linked modules:
+    /// anything that requires asyncify is not supported for them.
     pub(crate) fn static_module_instance_handles(&self) -> Option<&WasiModuleInstanceHandles> {
         match self {
             WasiModuleTreeHandles::Static(handles) => Some(handles),
@@ -233,16 +234,6 @@ impl WasiModuleTreeHandles {
         match self {
             WasiModuleTreeHandles::Static(handles) => Some(handles),
             WasiModuleTreeHandles::Dynamic { .. } => None,
-        }
-    }
-
-    /// Helper function to ensure the module isn't dynamically linked, needed since
-    /// we only support a subset of WASIX functionality for dynamically linked modules.
-    /// Specifically, anything that requires asyncify is not supported right now.
-    pub(crate) fn ensure_static_module(&self) -> Result<(), ()> {
-        match self {
-            WasiModuleTreeHandles::Static(_) => Ok(()),
-            _ => Err(()),
         }
     }
 
