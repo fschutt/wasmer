@@ -10,34 +10,67 @@ pub fn host_statfs(path: &Path) -> io::Result<FsStats> {
     imp::statfs(path)
 }
 
+/// Statistics of the host file system that holds an open file, also after
+/// the file was unlinked (`fstatfs`). `Unsupported` where the host has no
+/// such call wired up here (only Linux has).
+pub fn host_fstatfs(file: &std::fs::File) -> io::Result<FsStats> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        imp::fstatfs(file)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = file;
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
     use super::*;
     use std::ffi::CString;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
 
     pub fn statfs(path: &Path) -> io::Result<FsStats> {
         let c = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: c is a valid C string; s is written by statfs before it is read.
-        let s = unsafe {
+        // SAFETY: c is a valid C string; s and v are written before they are read.
+        let (s, v) = unsafe {
             let mut s: libc::statfs = std::mem::zeroed();
             if libc::statfs(c.as_ptr(), &mut s) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            s
-        };
-        // statfs(2) has the mount flags too, but libc's struct statfs does not
-        // name that field on every target; statvfs(3) carries them as f_flag.
-        // SAFETY: c is a valid C string; v is written by statvfs before it is read.
-        let f = unsafe {
+            // statfs(2) has the mount flags too, but libc's struct statfs does not
+            // name that field on every target; statvfs(3) carries them as f_flag.
             let mut v: libc::statvfs = std::mem::zeroed();
             if libc::statvfs(c.as_ptr(), &mut v) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            v.f_flag as u64
+            (s, v)
         };
+        Ok(build(&s, v.f_flag as u64, std::fs::metadata(path)?.dev()))
+    }
+
+    pub fn fstatfs(file: &std::fs::File) -> io::Result<FsStats> {
+        let fd = file.as_raw_fd();
+        // SAFETY: fd is open for the life of `file`; s and v are written before they are read.
+        let (s, v) = unsafe {
+            let mut s: libc::statfs = std::mem::zeroed();
+            if libc::fstatfs(fd, &mut s) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut v: libc::statvfs = std::mem::zeroed();
+            if libc::fstatvfs(fd, &mut v) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            (s, v)
+        };
+        Ok(build(&s, v.f_flag as u64, file.metadata()?.dev()))
+    }
+
+    fn build(s: &libc::statfs, f: u64, fsid: u64) -> FsStats {
         let mut st_flags = 0;
         for (linux, ours) in [
             (libc::ST_RDONLY, flags::RDONLY),
@@ -50,7 +83,7 @@ mod imp {
                 st_flags |= ours;
             }
         }
-        Ok(FsStats {
+        FsStats {
             fs_type: s.f_type as u64,
             bsize: s.f_bsize as u64,
             frsize: if s.f_frsize > 0 {
@@ -63,14 +96,14 @@ mod imp {
             bavail: s.f_bavail as u64,
             files: s.f_files as u64,
             ffree: s.f_ffree as u64,
-            fsid: std::fs::metadata(path)?.dev(),
+            fsid,
             namemax: if s.f_namelen > 0 {
                 s.f_namelen as u64
             } else {
                 DEFAULT_NAMEMAX
             },
             flags: st_flags,
-        })
+        }
     }
 }
 

@@ -445,6 +445,10 @@ impl VirtualFile for File {
         fs::File::set_len(&self.inner_std, new_size).map_err(Into::into)
     }
 
+    fn fs_stats(&self) -> crate::Result<crate::FsStats> {
+        crate::host_statfs::host_fstatfs(&self.inner_std).map_err(Into::into)
+    }
+
     fn unlink(&mut self) -> Result<()> {
         fs::remove_file(&self.host_path).map_err(Into::into)
     }

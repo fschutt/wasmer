@@ -84,6 +84,24 @@ int main(void) {
   CHECK(r == 0 && b.fs_type == PROC_MAGIC && (b.flags & ST_RDONLY), "fd_statfs(/proc) = %d type 0x%llx",
         r, (unsigned long long)b.fs_type);
 
+  // An open file answers after it is unlinked, on the host and in /tmp, and
+  // reports the same file system as its directory (and a stable tmpfs id).
+  const char *gone[] = {"/hostdir/statfs-gone", "/tmp/statfs-gone"};
+  int dirs[] = {host, tmp};
+  for (int i = 0; i < 2; i++) {
+    fsstat_t dir, file;
+    int fd = open(gone[i], O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0, "open %s: %s", gone[i], strerror(errno));
+    if (fd < 0) continue;
+    CHECK(unlink(gone[i]) == 0, "unlink %s", gone[i]);
+    r = __wasix_fd_statfs(fd, &file);
+    CHECK(r == 0, "fd_statfs(%s after unlink) = %d", gone[i], r);
+    r = __wasix_fd_statfs(dirs[i], &dir);
+    CHECK(r == 0 && dir.fsid == file.fsid && dir.fs_type == file.fs_type,
+          "%s: the unlinked file and its directory differ", gone[i]);
+    close(fd);
+  }
+
   // A pipe reports pipefs.
   int p[2];
   if (pipe(p) != 0) return 1;
