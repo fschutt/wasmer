@@ -424,7 +424,11 @@ impl MappedDirectory {
     /// The same mapping as a mount that only reads: the guest can list and read the files of the host directory and every call that
     /// would change it fails with a permission error.
     pub fn into_read_only_mount(self) -> MountedDirectory {
-        MountedDirectory::from(self)
+        let MountedDirectory { guest, fs } = MountedDirectory::from(self);
+        MountedDirectory {
+            guest,
+            fs: Arc::new(virtual_fs::ReadOnlyFileSystem::new(fs)),
+        }
     }
 }
 

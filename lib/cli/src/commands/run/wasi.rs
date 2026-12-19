@@ -76,6 +76,14 @@ pub struct Wasi {
     )]
     pub(crate) volumes: Vec<MappedDirectory>,
 
+    /// Map a host directory to a location for the Wasm module that the module can read but not change
+    #[clap(
+        long = "volume-ro",
+        name = "[HOST_DIR:]GUEST_DIR_RO",
+        value_parser = parse_volume,
+    )]
+    pub(crate) read_only_volumes: Vec<MappedDirectory>,
+
     // Legacy option
     #[clap(long = "dir", group = "wasi", hide = true)]
     pub(crate) pre_opened_directories: Vec<PathBuf>,
@@ -558,6 +566,27 @@ impl Wasi {
         }
 
         Ok((have_current_dir, mapped_dirs))
+    }
+
+    /// The directories of `--volume-ro` as mounts that only read.
+    pub fn build_read_only_mounts(&self) -> Result<Vec<MountedDirectory>, anyhow::Error> {
+        self.read_only_volumes
+            .iter()
+            .map(|MappedDirectory { host, guest }| {
+                let resolved_host = host.canonicalize().with_context(|| {
+                    format!(
+                        "could not canonicalize path for argument '--volume-ro {}:{}'",
+                        host.display(),
+                        guest,
+                    )
+                })?;
+                Ok(MappedDirectory {
+                    host: resolved_host,
+                    guest: guest.clone(),
+                }
+                .into_read_only_mount())
+            })
+            .collect()
     }
 
     pub fn build_mapped_commands(&self) -> Result<Vec<MappedCommand>, anyhow::Error> {
