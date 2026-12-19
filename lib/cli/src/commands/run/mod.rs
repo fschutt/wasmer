@@ -16,7 +16,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -206,13 +209,15 @@ impl Run {
     }
 
     pub fn execute(self, output: Output) -> ! {
-        watch_for_host_panics();
-        let result = self.execute_inner(output);
-        exit_with_wasi_exit_code(result);
+        // One watch per run: the hook records into it, the exit code reads it.
+        let watch = HostPanicWatch::default();
+        watch_for_host_panics(watch.clone());
+        let result = self.execute_inner(output, &watch);
+        exit_with_wasi_exit_code(result, &watch);
     }
 
     #[tracing::instrument(level = "debug", name = "wasmer_run", skip_all)]
-    fn execute_inner(mut self, output: Output) -> Result<(), Error> {
+    fn execute_inner(mut self, output: Output, watch: &HostPanicWatch) -> Result<(), Error> {
         self.print_option_warnings();
 
         let pb = ProgressBar::new_spinner();
@@ -419,7 +424,12 @@ impl Run {
                                     pb.clone(),
                                     output.is_quiet_or_no_tty(),
                                 ));
-                                return self.execute_webc(&pkg, new_runtime);
+                                // Keep the runtime until the run is over: its
+                                // shutdown must not count as part of the run.
+                                let result = self.execute_webc(&pkg, new_runtime.clone());
+                                watch.finish_run();
+                                drop(new_runtime);
+                                return result;
                             }
                         }
                     }
@@ -427,6 +437,10 @@ impl Run {
                 }
             }
         };
+        // The guest's exit code is decided. The runtime still lives (`runtime`
+        // above) and shuts down when this function returns: a panic from then
+        // on is printed but leaves the exit code alone.
+        watch.finish_run();
 
         // restore the TTY state as the execution may have changed it
         if let Some(state) = tty
@@ -806,29 +820,59 @@ fn generate_coredump(err: &Error, source_name: String, coredump_path: &Path) -> 
 /// that aborts (128 + SIGABRT).
 const HOST_PANIC_EXIT_CODE: i32 = 134;
 
-/// Set by the hook of [`watch_for_host_panics`] when any thread of the
-/// runtime panics.
-static HOST_PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the panic hook records for one run: whether a host thread panicked
+/// while the run was going, and whether the run is over. A panic after the
+/// run is over (the runtime shutting down) leaves the exit code alone.
+#[derive(Debug, Clone, Default)]
+struct HostPanicWatch {
+    panicked: Arc<AtomicBool>,
+    run_finished: Arc<AtomicBool>,
+}
 
-// HOST_PANIC_TAG_VAR is the variable by which a runner gives the engine a tag
-// for its host panics. The guest shares the engine's stderr and can print any
-// panic message of its own; it cannot print this tag, which only the engine's
-// environment holds: `wasmer run` passes a guest only the variables named with
-// `--env` and, with `--forward-host-env`, the host's variables without this one.
+impl HostPanicWatch {
+    /// Records a host panic, unless the run is over.
+    fn record_panic(&self) {
+        if !self.run_finished.load(Ordering::SeqCst) {
+            self.panicked.store(true, Ordering::SeqCst);
+        }
+    }
 
-/// Records every panic of a host thread during the run. The task managers
-/// catch the panics of their worker threads (tokio, thread pools), and a
-/// guest thread whose host side panicked used to finish with success: the
-/// run then ended with exit code 0 after a host panic. The default hook still
-/// prints the panic; with a tag in [`HOST_PANIC_TAG_VAR`] a line that carries
-/// it follows ([`host_panic_line`]).
-fn watch_for_host_panics() {
+    /// Marks the run as over: the guest's exit code is decided.
+    fn finish_run(&self) {
+        self.run_finished.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a host thread panicked before the run was over.
+    fn host_panicked(&self) -> bool {
+        self.panicked.load(Ordering::SeqCst)
+    }
+}
+
+/// Records every panic of a host thread during the run into `watch`. The task
+/// managers catch the panics of their worker threads (tokio, thread pools),
+/// and a guest thread whose host side panicked used to finish with success:
+/// the run then ended with exit code 0 after a host panic.
+///
+/// A runner may give the engine a tag in [`HOST_PANIC_TAG_VAR`]. The guest
+/// shares the engine's stderr and can print any panic message of its own; it
+/// cannot print this tag, which only the engine's environment holds: `wasmer
+/// run` passes a guest only the variables named with `--env` and, with
+/// `--forward-host-env`, the host's variables without this one.
+fn watch_for_host_panics(watch: HostPanicWatch) {
     let tag = std::env::var(HOST_PANIC_TAG_VAR)
         .ok()
         .filter(|tag| !tag.trim().is_empty());
+    install_host_panic_hook(watch, tag);
+}
+
+/// Chains a panic hook to the one installed before. The previous hook still
+/// prints the panic; with a `tag` the line of [`host_panic_line`] follows, for
+/// every panic, also one after the run is over. Only the exit code is limited
+/// to the run ([`HostPanicWatch::record_panic`]).
+fn install_host_panic_hook(watch: HostPanicWatch, tag: Option<String>) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        HOST_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        watch.record_panic();
         previous(info);
         if let Some(tag) = &tag {
             eprintln!("{}", host_panic_line(tag, &info.to_string()));
@@ -854,8 +898,8 @@ fn run_exit_code(exit_code: i32, host_panicked: bool) -> i32 {
 }
 
 /// Exit the current process, using the WASI exit code if the error contains
-/// one.
-fn exit_with_wasi_exit_code(result: Result<(), Error>) -> ! {
+/// one, or [`HOST_PANIC_EXIT_CODE`] if a host thread panicked during the run.
+fn exit_with_wasi_exit_code(result: Result<(), Error>, watch: &HostPanicWatch) -> ! {
     let exit_code = match result {
         Ok(_) => 0,
         Err(error) => {
@@ -869,7 +913,7 @@ fn exit_with_wasi_exit_code(result: Result<(), Error>) -> ! {
             }
         }
     };
-    let host_panicked = HOST_PANICKED.load(std::sync::atomic::Ordering::SeqCst);
+    let host_panicked = watch.host_panicked();
     if host_panicked {
         eprintln!(
             "error: a host thread of the runtime panicked during the run (see above); \
@@ -899,7 +943,42 @@ fn get_exit_code(
 
 #[cfg(test)]
 mod exit_code_tests {
-    use super::{HOST_PANIC_EXIT_CODE, host_panic_line, run_exit_code};
+    use super::{
+        HOST_PANIC_EXIT_CODE, HostPanicWatch, host_panic_line, install_host_panic_hook,
+        run_exit_code,
+    };
+
+    /// A panic on a host thread during the run reaches the exit code through
+    /// the chained hook and the run's own watch, and the run fails with 134.
+    /// A panic after the run is over (the runtime shutting down) leaves the
+    /// guest's exit code alone. Other tests may panic in parallel while the
+    /// hooks are installed: they can only set a watch of a run not yet over,
+    /// so each assertion reads only its own watch.
+    #[test]
+    fn a_host_thread_panic_fails_only_the_run_it_happens_in() {
+        let saved = std::panic::take_hook();
+
+        let run = HostPanicWatch::default();
+        install_host_panic_hook(run.clone(), None);
+        let joined =
+            std::thread::spawn(|| -> u8 { panic!("injected host panic in the run") }).join();
+        assert!(joined.is_err());
+        run.finish_run();
+        assert!(run.host_panicked());
+        assert_eq!(run_exit_code(0, run.host_panicked()), HOST_PANIC_EXIT_CODE);
+
+        let over = HostPanicWatch::default();
+        over.finish_run();
+        install_host_panic_hook(over.clone(), None);
+        let joined =
+            std::thread::spawn(|| -> u8 { panic!("injected host panic after the run") }).join();
+        assert!(joined.is_err());
+        assert!(!over.host_panicked());
+        assert_eq!(run_exit_code(3, over.host_panicked()), 3);
+
+        drop(std::panic::take_hook());
+        std::panic::set_hook(saved);
+    }
 
     /// The tagged line is one line, starts with the tag and keeps the
     /// panic's location and message.
