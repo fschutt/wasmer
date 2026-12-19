@@ -35,8 +35,11 @@ pub mod combine_file;
 pub mod cow_file;
 pub mod dual_write_file;
 pub mod empty_fs;
+pub mod fs_stats;
 #[cfg(feature = "host-fs")]
 pub mod host_fs;
+#[cfg(feature = "host-fs")]
+pub mod host_statfs;
 pub mod mem_fs;
 pub mod mount_fs;
 pub mod null_file;
@@ -67,6 +70,7 @@ pub use cow_file::*;
 pub use dual_write_file::*;
 pub use empty_fs::*;
 pub use filesystems::FileSystems;
+pub use fs_stats::FsStats;
 pub use mount_fs::*;
 pub use null_file::*;
 pub use overlay_fs::OverlayFileSystem;
@@ -112,6 +116,13 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn remove_file(&self, path: &Path) -> Result<()>;
 
     fn new_open_options(&self) -> OpenOptions<'_>;
+
+    /// Statistics of the file system that holds `path` (`statfs(2)`).
+    /// File systems that cannot report them return [`FsError::Unsupported`].
+    fn statfs(&self, path: &Path) -> Result<FsStats> {
+        let _ = path;
+        Err(FsError::Unsupported)
+    }
 }
 
 impl dyn FileSystem + 'static {
@@ -169,6 +180,10 @@ where
 
     fn new_open_options(&self) -> OpenOptions<'_> {
         (**self).new_open_options()
+    }
+
+    fn statfs(&self, path: &Path) -> Result<FsStats> {
+        (**self).statfs(path)
     }
 }
 
@@ -366,6 +381,13 @@ pub trait VirtualFile:
     /// Change the size of the file, if the `new_size` is greater than the current size
     /// the extra bytes will be allocated and zeroed
     fn set_len(&mut self, new_size: u64) -> Result<()>;
+
+    /// `fstatfs`: the statistics of the file system that holds this open
+    /// file, also after the file was unlinked. The default says the file
+    /// cannot tell; a caller then asks the file system by path.
+    fn fs_stats(&self) -> Result<FsStats> {
+        Err(FsError::Unsupported)
+    }
 
     /// Remove the file from the filesystem namespace.
     ///

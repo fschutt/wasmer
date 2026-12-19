@@ -250,6 +250,12 @@ impl crate::FileSystem for FileSystem {
             .and_then(TryInto::try_into)
             .map_err(Into::into)
     }
+
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        let path = self.prepare_path(path)?;
+
+        crate::host_statfs::host_statfs(&path).map_err(Into::into)
+    }
 }
 
 impl TryInto<Metadata> for std::fs::Metadata {
@@ -437,6 +443,10 @@ impl VirtualFile for File {
 
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         fs::File::set_len(&self.inner_std, new_size).map_err(Into::into)
+    }
+
+    fn fs_stats(&self) -> crate::Result<crate::FsStats> {
+        crate::host_statfs::host_fstatfs(&self.inner_std).map_err(Into::into)
     }
 
     fn unlink(&mut self) -> Result<()> {

@@ -68,6 +68,10 @@ impl FileSystem for PassthruFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.fs.new_open_options()
     }
+
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        self.fs.statfs(path)
+    }
 }
 
 #[cfg(test)]
