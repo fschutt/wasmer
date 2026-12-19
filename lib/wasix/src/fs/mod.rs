@@ -557,6 +557,10 @@ impl FileSystem for WasiFsRoot {
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.root.new_open_options()
     }
+
+    fn sync_dir(&self, path: &Path) -> virtual_fs::Result<()> {
+        self.root.sync_dir(path)
+    }
 }
 
 /// Warning, modifying these fields directly may cause invariants to break and

@@ -68,6 +68,10 @@ impl FileSystem for PassthruFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.fs.new_open_options()
     }
+
+    fn sync_dir(&self, path: &Path) -> Result<()> {
+        self.fs.sync_dir(path)
+    }
 }
 
 #[cfg(test)]
