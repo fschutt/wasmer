@@ -1984,7 +1984,15 @@ impl WasiFs {
     }
 
     pub fn fdstat(&self, fd: WasiFd) -> Result<Fdstat, Errno> {
+        // fds 0 to 2 answer as the character devices of stdio only while they still hold the
+        // stdio of the process. A guest may replace them (dup2 of a pipe or a file onto fd 0,
+        // as a shell does for `cmd <<EOF` and `cmd < file`); then they answer like any other fd.
+        // Otherwise isatty(0) stays true on a pipe, and bash's `read` takes a here-document for
+        // a terminal, reads ahead and cannot seek back.
+        let replaced_stdio = fd <= __WASI_STDERR_FILENO
+            && self.get_fd(fd).map(|entry| !entry.is_stdio).unwrap_or(false);
         match fd {
+            _ if replaced_stdio => (),
             __WASI_STDIN_FILENO => {
                 return Ok(Fdstat {
                     fs_filetype: Filetype::CharacterDevice,
