@@ -136,40 +136,9 @@ pub const DEFAULT_NAMEMAX: u64 = 255;
 /// The block size the in-memory file systems report.
 pub const MEMORY_BLOCK_SIZE: u64 = 4096;
 
-/// The host's physical memory in bytes; 0 when the host does not say.
-pub fn host_memory_bytes() -> u64 {
-    #[cfg(all(unix, feature = "host-fs"))]
-    {
-        // SAFETY: sysconf only reads configuration values.
-        let (pages, page_size) = unsafe {
-            (
-                libc::sysconf(libc::_SC_PHYS_PAGES),
-                libc::sysconf(libc::_SC_PAGESIZE),
-            )
-        };
-        if pages > 0 && page_size > 0 {
-            return pages as u64 * page_size as u64;
-        }
-        0
-    }
-    #[cfg(all(windows, feature = "host-fs"))]
-    {
-        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-        // SAFETY: the struct is plain data; dwLength is set as the API requires.
-        unsafe {
-            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
-            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            if GlobalMemoryStatusEx(&mut status) != 0 {
-                return status.ullTotalPhys;
-            }
-        }
-        0
-    }
-    #[cfg(not(all(any(unix, windows), feature = "host-fs")))]
-    {
-        0
-    }
-}
+/// The size an in-memory file system without a memory limit reports, so its
+/// numbers say nothing about the host's memory.
+pub const TMPFS_DEFAULT_SIZE: u64 = 2 << 30;
 
 impl FsStats {
     /// Statistics of an in-memory file system: `used` bytes taken, `total` bytes

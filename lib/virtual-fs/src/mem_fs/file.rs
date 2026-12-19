@@ -209,6 +209,11 @@ impl VirtualFile for FileHandle {
         }
     }
 
+    fn fs_stats(&self) -> Result<crate::FsStats> {
+        let fs = self.filesystem.inner.read().map_err(|_| FsError::Lock)?;
+        Ok(fs.stats())
+    }
+
     fn set_len(&mut self, new_size: u64) -> Result<()> {
         let mut fs = self.filesystem.inner.write().map_err(|_| FsError::Lock)?;
 
