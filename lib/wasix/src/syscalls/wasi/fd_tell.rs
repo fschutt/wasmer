@@ -23,6 +23,12 @@ pub fn fd_tell<M: MemorySize>(
 
     let fd_entry = wasi_try_ok!(state.fs.get_fd(fd));
 
+    // wasix-libc answers lseek(fd, 0, SEEK_CUR) with fd_tell; on a pipe that is ESPIPE, which
+    // is how bash's `read` tells a pipe from a file (see fd_seek).
+    if super::fd_seek::has_no_offset(&fd_entry.inode.read()) {
+        return Ok(Errno::Spipe);
+    }
+
     if !fd_entry.inner.rights.contains(Rights::FD_TELL) {
         return Ok(Errno::Access);
     }
