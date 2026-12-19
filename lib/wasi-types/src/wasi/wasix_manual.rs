@@ -592,7 +592,13 @@ mod join_status_tests {
 
     #[test]
     fn a_process_a_signal_ended_reaches_the_parent_as_exit_signal() {
-        for sig in [Signal::Sigint, Signal::Sigkill, Signal::Sigterm, Signal::Sigabrt, Signal::Sigpipe] {
+        for sig in [
+            Signal::Sigint,
+            Signal::Sigkill,
+            Signal::Sigterm,
+            Signal::Sigabrt,
+            Signal::Sigpipe,
+        ] {
             let code = ExitCode::signaled(sig);
             assert_eq!(code.signal(), Some(sig));
             assert_eq!(code.raw(), 128 + sig as i32, "host exit status for {sig:?}");
@@ -611,9 +617,15 @@ mod join_status_tests {
         for raw in [0x109i32, 0x10f, 265, -1, 384] {
             let code = ExitCode::from(raw);
             assert_eq!(code.signal(), None, "{raw:#x}");
-            assert!(matches!(JoinStatus::exited(code).tag, JoinStatusType::ExitNormal));
+            assert!(matches!(
+                JoinStatus::exited(code).tag,
+                JoinStatusType::ExitNormal
+            ));
         }
         assert_eq!(ExitCode::from(0x109u16).signal(), None);
-        assert!(matches!(JoinStatus::exited(ExitCode::from(7i32)).tag, JoinStatusType::ExitNormal));
+        assert!(matches!(
+            JoinStatus::exited(ExitCode::from(7i32)).tag,
+            JoinStatusType::ExitNormal
+        ));
     }
 }
