@@ -226,6 +226,16 @@ impl From<wasmer_journal::SocketOptTimeType> for TimeType {
 #[derive(Debug)]
 pub(crate) struct InodeSocketProtected {
     pub kind: InodeSocketKind,
+    /// Set for AF_UNIX sockets once they are bound, connected or accepted.
+    pub unix: Option<UnixNames>,
+}
+
+/// The names of an AF_UNIX socket: a guest path or an abstract name (leading
+/// NUL). `None` is an unnamed end, as Linux reports for a client that did not bind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnixNames {
+    pub local: Option<Vec<u8>>,
+    pub peer: Option<Vec<u8>>,
 }
 
 #[derive(Debug)]
@@ -240,12 +250,125 @@ pub struct InodeSocket {
 
 impl InodeSocket {
     pub fn new(kind: InodeSocketKind) -> Self {
-        let protected = InodeSocketProtected { kind };
+        Self::with_unix(kind, None)
+    }
+
+    fn with_unix(kind: InodeSocketKind, unix: Option<UnixNames>) -> Self {
+        let protected = InodeSocketProtected { kind, unix };
         Self {
             inner: Arc::new(InodeSocketInner {
                 protected: RwLock::new(protected),
             }),
         }
+    }
+
+    /// Whether this is an AF_UNIX socket.
+    pub fn is_unix(&self) -> bool {
+        let inner = self.inner.protected.read().unwrap();
+        inner.unix.is_some()
+            || matches!(&inner.kind, InodeSocketKind::PreSocket { props, .. } if props.family == Addressfamily::Unix)
+    }
+
+    /// The names of an AF_UNIX socket; `None` for other families.
+    pub fn unix_names(&self) -> Option<UnixNames> {
+        if !self.is_unix() {
+            return None;
+        }
+        let inner = self.inner.protected.read().unwrap();
+        Some(inner.unix.clone().unwrap_or_default())
+    }
+
+    /// Binds an unbound AF_UNIX socket to `name` (`bind(2)`). The caller has
+    /// already created the socket node for a path name.
+    pub fn unix_bind(&self, name: Vec<u8>) -> Result<(), Errno> {
+        let mut inner = self.inner.protected.write().unwrap();
+        match &inner.kind {
+            InodeSocketKind::PreSocket { props, .. } if props.family == Addressfamily::Unix => {}
+            InodeSocketKind::PreSocket { .. } => return Err(Errno::Afnosupport),
+            _ => return Err(Errno::Inval),
+        }
+        let names = inner.unix.get_or_insert_with(UnixNames::default);
+        if names.local.is_some() {
+            return Err(Errno::Inval);
+        }
+        names.local = Some(name);
+        Ok(())
+    }
+
+    /// Listens on the name this AF_UNIX socket is bound to (`listen(2)`).
+    pub fn unix_listen(
+        &self,
+        registry: &Arc<virtual_net::unix::UnixSocketRegistry>,
+    ) -> Result<Option<InodeSocket>, Errno> {
+        let inner = self.inner.protected.read().unwrap();
+        let (props, names) = match (&inner.kind, &inner.unix) {
+            (InodeSocketKind::PreSocket { props, .. }, Some(names)) => (props, names.clone()),
+            (InodeSocketKind::PreSocket { .. }, None) => return Err(Errno::Inval),
+            (InodeSocketKind::TcpListener { .. }, _) => return Ok(None),
+            _ => return Err(Errno::Inval),
+        };
+        if props.ty != Socktype::Stream {
+            return Err(Errno::Notsup);
+        }
+        let name = names.local.clone().ok_or(Errno::Inval)?;
+        let accept_timeout = props.accept_timeout;
+        drop(inner);
+        let listener = registry.listen(name).map_err(net_error_into_wasi_err)?;
+        Ok(Some(Self::with_unix(
+            InodeSocketKind::TcpListener {
+                socket: Box::new(listener),
+                accept_timeout,
+            },
+            Some(names),
+        )))
+    }
+
+    /// Connects an AF_UNIX stream socket to the listener on `name` (`connect(2)`).
+    pub fn unix_connect(
+        &self,
+        registry: &virtual_net::unix::UnixSocketRegistry,
+        name: Vec<u8>,
+    ) -> Result<Option<InodeSocket>, Errno> {
+        let inner = self.inner.protected.read().unwrap();
+        let props = match &inner.kind {
+            InodeSocketKind::PreSocket { props, .. } if props.family == Addressfamily::Unix => props,
+            InodeSocketKind::TcpStream { .. } => return Err(Errno::Isconn),
+            _ => return Err(Errno::Inval),
+        };
+        if props.ty != Socktype::Stream {
+            return Err(Errno::Notsup);
+        }
+        let (write_timeout, read_timeout) = (props.write_timeout, props.read_timeout);
+        let mut names = inner.unix.clone().unwrap_or_default();
+        drop(inner);
+        let socket = registry.connect(&name).map_err(net_error_into_wasi_err)?;
+        names.peer = Some(name);
+        Ok(Some(Self::with_unix(
+            InodeSocketKind::TcpStream {
+                socket: Box::new(socket),
+                write_timeout,
+                read_timeout,
+            },
+            Some(names),
+        )))
+    }
+
+    /// Whether this is a connected stream socket.
+    pub fn is_connected_stream(&self) -> bool {
+        let inner = self.inner.protected.read().unwrap();
+        matches!(inner.kind, InodeSocketKind::TcpStream { .. })
+    }
+
+    /// A connected AF_UNIX stream socket with the given names.
+    pub fn unix_stream(socket: Box<dyn VirtualTcpSocket + Sync>, names: UnixNames) -> InodeSocket {
+        Self::with_unix(
+            InodeSocketKind::TcpStream {
+                socket,
+                write_timeout: None,
+                read_timeout: None,
+            },
+            Some(names),
+        )
     }
 
     pub fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
