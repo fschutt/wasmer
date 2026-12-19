@@ -489,6 +489,11 @@ impl Mmap {
             return Err(io::Error::last_os_error().to_string());
         }
         assert_eq!(got, want, "MAP_FIXED returned another address");
+        if fd >= 0 {
+            // Object pages get huge pages where the host allows them for
+            // shmem (shmem_enabled=advise); a hint only.
+            advise_huge_pages(got, len);
+        }
         Ok(())
     }
 }

@@ -5,6 +5,8 @@
 //!
 //! `Memory` is to WebAssembly linear memories what `Table` is to WebAssembly tables.
 
+#[cfg(unix)]
+use crate::cow;
 use crate::threadconditions::ThreadConditions;
 pub use crate::threadconditions::{NotifyLocation, WaiterError};
 use crate::trap::Trap;
@@ -22,7 +24,7 @@ use std::ptr::NonNull;
 use std::slice;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use wasmer_types::{Bytes, MemoryError, MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
+use wasmer_types::{Bytes, DirtyScan, MemoryError, MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
 
 // The memory mapped area
 #[derive(Debug)]
@@ -36,14 +38,48 @@ struct WasmMmap {
     /// The bytes of the reservation that guest offsets can reach (the
     /// reservation without the offset guard).
     bound: usize,
-    /// With [`MemoryBacking::Object`]: the object behind every guest byte
-    /// that no segment covers, mapped `MAP_SHARED` at the same offset over
-    /// `[0, bound)`. No other memory maps it.
-    base: Option<Arc<MemObject>>,
+    /// What holds the bytes that no segment covers.
+    private: Private,
     /// Objects mapped over parts of the memory (sorted by start, disjoint,
     /// inside the current size).
     segments: Vec<Segment>,
+    /// Whether pagemap finds the written pages on this host: probed at the
+    /// first fork that wants it, then kept (and inherited by copies).
+    scan: Option<bool>,
 }
+
+/// What holds the private bytes of a memory (the bytes no segment covers).
+#[derive(Debug)]
+enum Private {
+    /// Anonymous pages of the reservation (the default).
+    Anonymous,
+    /// The reservation maps a host file (`new_with_file`); copied eagerly
+    /// on fork, as before.
+    HostFile,
+    /// One object of this memory alone, mapped `MAP_SHARED` over
+    /// `[0, bound)` ([`MemoryBacking::Object`]).
+    Object(Arc<MemObject>),
+    /// After a copy-on-write fork: runs covering `[0, bound)` that map
+    /// frozen objects `MAP_PRIVATE` (other memories may map them too), or
+    /// anonymous zero pages. The pages this memory wrote since are its own
+    /// anonymous copies; the next fork moves them into a new object.
+    Layered(Vec<Run>),
+}
+
+/// A piece of a layered memory: `[start, start + len)` maps `source` (an
+/// object and the offset of `start` in it) `MAP_PRIVATE`, or anonymous zero
+/// pages for `None`.
+#[derive(Debug, Clone)]
+struct Run {
+    start: usize,
+    len: usize,
+    source: Option<(Arc<MemObject>, usize)>,
+}
+
+/// A layered memory flattens into one new object before it would map more
+/// than this many objects or runs (each run is at least one host mapping).
+pub(crate) const MAX_LAYERS: usize = 4;
+pub(crate) const MAX_RUNS: usize = 4096;
 
 /// # SAFETY: Not safe by rust standards, since guest code may do weird things
 /// with its memory. However, this is still safe to send across threads as
@@ -121,15 +157,33 @@ impl WasmMmap {
                     .map_err(MemoryError::Region)?;
 
             let copy_len = self.alloc.len() - conf.offset_guard_size;
-            match &self.base {
+            if matches!(self.private, Private::Layered(_)) {
+                // Move the pages written since the last fork into a layer,
+                // then map the layers again, with zero pages past the end.
+                self.checkpoint()?;
+                if let Private::Layered(runs) = &mut self.private {
+                    runs.push(Run {
+                        start: self.bound,
+                        len: new_bytes - self.bound,
+                        source: None,
+                    });
+                }
+            }
+            match &self.private {
                 // The bytes live in the object: map it again, nothing to copy.
-                Some(base) => {
+                Private::Object(base) => {
                     if base.len() < new_bytes {
                         base.set_len(new_bytes).map_err(MemoryError::Region)?;
                     }
                     Self::map_base(&mut new_mmap, base, new_bytes, new_bytes)?;
                 }
-                None => copy_gaps(
+                Private::Layered(runs) => {
+                    map_runs(&mut new_mmap, runs, &gaps_of(&self.segments, 0, new_bytes))?;
+                    new_mmap
+                        .make_accessible(0, new_bytes)
+                        .map_err(MemoryError::Region)?;
+                }
+                Private::Anonymous | Private::HostFile => copy_gaps(
                     &self.alloc.as_slice()[..copy_len],
                     &mut new_mmap.as_mut_slice()[..copy_len],
                     &self.segment_spans(),
@@ -209,13 +263,13 @@ impl WasmMmap {
             .reserve_like(Some(mem_length))
             .map_err(MemoryError::Generic)?;
         let accessible = alloc.as_slice_accessible().len();
-        let base = match &self.base {
-            Some(own) => {
+        let private = match &self.private {
+            Private::Object(own) => {
                 let object = Arc::new(MemObject::new(own.len()).map_err(MemoryError::Region)?);
                 Self::map_base(&mut alloc, &object, self.bound, accessible)?;
-                Some(object)
+                Private::Object(object)
             }
-            None => None,
+            _ => Private::Anonymous,
         };
         let shared: Vec<Segment> = self
             .segments
@@ -243,16 +297,16 @@ impl WasmMmap {
             alloc,
             size: self.size,
             bound: self.bound,
-            base,
+            private,
             segments: shared,
+            scan: self.scan,
         })
     }
 
     fn backing(&self) -> MemoryBacking {
-        if self.base.is_some() {
-            MemoryBacking::Object
-        } else {
-            MemoryBacking::Anonymous
+        match self.private {
+            Private::Object(_) | Private::Layered(_) => MemoryBacking::Object,
+            Private::Anonymous | Private::HostFile => MemoryBacking::Anonymous,
         }
     }
 
@@ -433,8 +487,8 @@ impl WasmMmap {
     fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         let (start, len) = self.check_page_range(start, len)?;
         for (cut_start, cut_len) in self.cut_segments(start, start + len) {
-            match &self.base {
-                Some(base) => {
+            match &mut self.private {
+                Private::Object(base) => {
                     base.zero(cut_start, cut_len).map_err(MemoryError::Region)?;
                     self.alloc
                         .map_object_fixed(
@@ -447,7 +501,13 @@ impl WasmMmap {
                         )
                         .map_err(MemoryError::Region)?;
                 }
-                None => self
+                Private::Layered(runs) => {
+                    self.alloc
+                        .map_anon_fixed(cut_start, cut_len, true)
+                        .map_err(MemoryError::Region)?;
+                    overlay(runs, cut_start, cut_len, None);
+                }
+                Private::Anonymous | Private::HostFile => self
                     .alloc
                     .map_anon_fixed(cut_start, cut_len, true)
                     .map_err(MemoryError::Region)?,
@@ -474,9 +534,328 @@ impl WasmMmap {
                 s.sharing,
             ));
         }
-        let base = self.base.as_ref().filter(|_| offset < self.bound)?;
-        Some((base.clone(), offset as u64, Sharing::Private))
+        if offset >= self.bound {
+            return None;
+        }
+        match &self.private {
+            Private::Object(base) => Some((base.clone(), offset as u64, Sharing::Private)),
+            Private::Layered(runs) => {
+                let at = runs.partition_point(|r| r.start + r.len <= offset);
+                let (object, object_offset) = runs.get(at)?.source.clone()?;
+                Some((
+                    object,
+                    (object_offset + offset - runs[at].start) as u64,
+                    Sharing::Private,
+                ))
+            }
+            Private::Anonymous | Private::HostFile => None,
+        }
     }
+
+    /// Copies the memory for a fork, sharing pages copy-on-write where the
+    /// host can (Unix): parent and copy map the same frozen objects
+    /// `MAP_PRIVATE`, and a page is copied only when one side writes it.
+    ///
+    /// The first such copy of an anonymous memory writes its pages into a
+    /// new object once (that is what an eager copy costs too); later ones
+    /// move only the pages written since into a new layer. Shared segments
+    /// stay shared, copy-on-write segments are copied.
+    ///
+    /// The parent's own mappings are replaced, so no other thread may write
+    /// this memory meanwhile: the caller must hold the only running thread
+    /// that can. A memory backed by a host file is copied eagerly.
+    #[cfg(unix)]
+    pub fn cow_copy(&mut self, scan: DirtyScan) -> Result<Self, MemoryError> {
+        if matches!(self.private, Private::HostFile) {
+            return self.copy();
+        }
+        let use_scan =
+            scan == DirtyScan::Auto && *self.scan.get_or_insert_with(cow::pagemap_usable);
+        enum Step {
+            Freeze(Arc<MemObject>),
+            Flatten(bool),
+            LayerDirty,
+        }
+        let step = match &self.private {
+            Private::Object(base) => Step::Freeze(base.clone()),
+            Private::Anonymous => Step::Flatten(use_scan),
+            Private::Layered(_) if use_scan => Step::LayerDirty,
+            Private::Layered(_) | Private::HostFile => Step::Flatten(false),
+        };
+        match step {
+            // Freeze the object: from now on both sides map it privately.
+            Step::Freeze(base) => self.remap_private(vec![Run {
+                start: 0,
+                len: self.bound,
+                source: Some((base, 0)),
+            }])?,
+            Step::Flatten(resident_only) => self.flatten(resident_only)?,
+            Step::LayerDirty => self.layer_dirty()?,
+        }
+        let Private::Layered(runs) = &self.private else {
+            unreachable!("a copy-on-write fork leaves the memory layered")
+        };
+        let runs = runs.clone();
+        let mem_length = self.size.bytes().0;
+        let mut alloc = self
+            .alloc
+            .reserve_like(Some(mem_length))
+            .map_err(MemoryError::Generic)?;
+        let accessible = alloc.as_slice_accessible().len();
+        map_runs(&mut alloc, &runs, &gaps_of(&self.segments, 0, self.bound))?;
+        if accessible > 0 {
+            alloc
+                .make_accessible(0, accessible)
+                .map_err(MemoryError::Region)?;
+        }
+        for s in &self.segments {
+            Self::map_segment(&mut alloc, s)?;
+            if s.sharing == Sharing::Private {
+                alloc.as_mut_slice()[s.start..s.end()]
+                    .copy_from_slice(&self.alloc.as_slice()[s.start..s.end()]);
+            }
+        }
+        let base_ptr = alloc.as_mut_ptr();
+        Ok(Self {
+            vm_memory_definition: MaybeInstanceOwned::Host(Box::new(UnsafeCell::new(
+                VMMemoryDefinition {
+                    base: base_ptr,
+                    current_length: mem_length,
+                },
+            ))),
+            alloc,
+            size: self.size,
+            bound: self.bound,
+            private: Private::Layered(runs),
+            segments: self.segments.clone(),
+            scan: self.scan,
+        })
+    }
+
+    /// No copy-on-write off Unix: an eager copy.
+    #[cfg(not(unix))]
+    pub fn cow_copy(&mut self, _scan: DirtyScan) -> Result<Self, MemoryError> {
+        self.copy()
+    }
+
+    /// Move the pages a layered memory wrote since its last fork into a
+    /// new object (used before its base moves).
+    #[cfg(unix)]
+    fn checkpoint(&mut self) -> Result<(), MemoryError> {
+        if self.scan == Some(true) {
+            self.layer_dirty()
+        } else {
+            self.flatten(false)
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn checkpoint(&mut self) -> Result<(), MemoryError> {
+        unreachable!("layered memory needs a Unix host")
+    }
+
+    /// Write this memory's private bytes into one new object and map it
+    /// `MAP_PRIVATE` under the segments. `resident_only`: anonymous memory
+    /// with pagemap, where only pages in memory or swap can hold data;
+    /// otherwise every page that is not all zero is written.
+    #[cfg(unix)]
+    fn flatten(&mut self, resident_only: bool) -> Result<(), MemoryError> {
+        let size = self.size.bytes().0;
+        let spans = gaps_of(&self.segments, 0, size);
+        let data = if resident_only {
+            cow::page_runs(self.alloc.as_ptr(), &spans, cow::is_own)
+                .map_err(|e| MemoryError::Region(format!("cannot read pagemap: {e}")))?
+        } else {
+            cow::nonzero_runs(self.alloc.as_slice(), &spans, region::page::size())
+        };
+        let object = Arc::new(MemObject::new(self.bound).map_err(MemoryError::Region)?);
+        let mem = self.alloc.as_slice();
+        for &(start, len) in &data {
+            object
+                .write_at(start, &mem[start..start + len])
+                .map_err(MemoryError::Region)?;
+        }
+        self.remap_private(vec![Run {
+            start: 0,
+            len: self.bound,
+            source: Some((object, 0)),
+        }])
+    }
+
+    /// Map `runs` (covering `[0, bound)`) privately under the segments of
+    /// this memory and make it layered. The bytes do not change: the runs
+    /// hold what the memory held.
+    #[cfg(unix)]
+    fn remap_private(&mut self, runs: Vec<Run>) -> Result<(), MemoryError> {
+        map_runs(
+            &mut self.alloc,
+            &runs,
+            &gaps_of(&self.segments, 0, self.bound),
+        )?;
+        let size = self.size.bytes().0;
+        if size > 0 {
+            self.alloc
+                .make_accessible(0, size)
+                .map_err(MemoryError::Region)?;
+        }
+        self.private = Private::Layered(runs);
+        Ok(())
+    }
+
+    /// The layered case of a fork with pagemap: the pages this memory
+    /// wrote since its last fork go into a new object, mapped privately
+    /// over them in this memory. Flattens instead when the layers or runs
+    /// would pass their limits.
+    #[cfg(unix)]
+    fn layer_dirty(&mut self) -> Result<(), MemoryError> {
+        let size = self.size.bytes().0;
+        let spans = gaps_of(&self.segments, 0, size);
+        let dirty = cow::page_runs(self.alloc.as_ptr(), &spans, cow::is_own)
+            .map_err(|e| MemoryError::Region(format!("cannot read pagemap: {e}")))?;
+        if dirty.is_empty() {
+            return Ok(());
+        }
+        let Private::Layered(runs) = &self.private else {
+            unreachable!("layer_dirty on a layered memory only")
+        };
+        if runs.len() + 2 * dirty.len() > MAX_RUNS || layer_count(runs) >= MAX_LAYERS {
+            return self.flatten(false);
+        }
+        let object = Arc::new(MemObject::new(self.bound).map_err(MemoryError::Region)?);
+        let mem = self.alloc.as_slice();
+        for &(start, len) in &dirty {
+            object
+                .write_at(start, &mem[start..start + len])
+                .map_err(MemoryError::Region)?;
+        }
+        for &(start, len) in &dirty {
+            self.alloc
+                .map_object_fixed(start, len, &object, start, Sharing::Private, true)
+                .map_err(MemoryError::Region)?;
+        }
+        if let Private::Layered(runs) = &mut self.private {
+            for &(start, len) in &dirty {
+                overlay(runs, start, len, Some((object.clone(), start)));
+            }
+        }
+        Ok(())
+    }
+
+    /// How the private bytes are held, for tests: the number of runs and
+    /// of distinct objects of a layered memory, `None` otherwise.
+    #[cfg(all(test, unix))]
+    pub(crate) fn layers(&self) -> Option<(usize, usize)> {
+        match &self.private {
+            Private::Layered(runs) => Some((runs.len(), layer_count(runs))),
+            _ => None,
+        }
+    }
+}
+
+/// The spans of `[start, end)` that no segment covers.
+fn gaps_of(segments: &[Segment], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut gaps = Vec::new();
+    let mut at = start;
+    for s in segments {
+        if s.end() <= at {
+            continue;
+        }
+        if s.start >= end {
+            break;
+        }
+        if s.start > at {
+            gaps.push((at, s.start - at));
+        }
+        at = s.end();
+    }
+    if at < end {
+        gaps.push((at, end - at));
+    }
+    gaps
+}
+
+/// Map the parts of `runs` that lie in `spans` into `alloc`, `PROT_NONE`
+/// (the caller makes the used part accessible).
+#[cfg(unix)]
+fn map_runs(alloc: &mut Mmap, runs: &[Run], spans: &[(usize, usize)]) -> Result<(), MemoryError> {
+    for &(start, len) in spans {
+        let end = start + len;
+        let mut at = runs.partition_point(|r| r.start + r.len <= start);
+        while at < runs.len() && runs[at].start < end {
+            let r = &runs[at];
+            let (from, to) = (r.start.max(start), (r.start + r.len).min(end));
+            match &r.source {
+                Some((object, offset)) => alloc.map_object_fixed(
+                    from,
+                    to - from,
+                    object,
+                    offset + (from - r.start),
+                    Sharing::Private,
+                    false,
+                ),
+                None => alloc.map_anon_fixed(from, to - from, false),
+            }
+            .map_err(MemoryError::Region)?;
+            at += 1;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn map_runs(
+    _alloc: &mut Mmap,
+    _runs: &[Run],
+    _spans: &[(usize, usize)],
+) -> Result<(), MemoryError> {
+    unreachable!("layered memory needs a Unix host")
+}
+
+/// Put `source` over `[start, start + len)` of `runs` (sorted, covering),
+/// splitting the runs it cuts.
+#[cfg(unix)]
+fn overlay(runs: &mut Vec<Run>, start: usize, len: usize, source: Option<(Arc<MemObject>, usize)>) {
+    let end = start + len;
+    let mut at = runs.partition_point(|r| r.start + r.len <= start);
+    let mut tail = None;
+    while at < runs.len() && runs[at].start < end {
+        let r = runs.remove(at);
+        let r_end = r.start + r.len;
+        if r.start < start {
+            runs.insert(
+                at,
+                Run {
+                    start: r.start,
+                    len: start - r.start,
+                    source: r.source.clone(),
+                },
+            );
+            at += 1;
+        }
+        if r_end > end {
+            tail = Some(Run {
+                start: end,
+                len: r_end - end,
+                source: r.source.map(|(o, off)| (o, off + (end - r.start))),
+            });
+        }
+    }
+    runs.insert(at, Run { start, len, source });
+    if let Some(t) = tail {
+        runs.insert(at + 1, t);
+    }
+}
+
+/// The number of distinct objects the runs map.
+#[cfg(unix)]
+fn layer_count(runs: &[Run]) -> usize {
+    let mut seen: Vec<*const MemObject> = runs
+        .iter()
+        .filter_map(|r| r.source.as_ref().map(|(o, _)| Arc::as_ptr(o)))
+        .collect();
+    seen.sort();
+    seen.dedup();
+    seen.len()
 }
 
 /// A linear memory instance.
@@ -703,6 +1082,7 @@ impl VMOwnedMemory {
             let mapped_pages = memory.minimum;
             let mapped_bytes = mapped_pages.bytes();
 
+            let file_backed = backing_file.is_some();
             let mut alloc = Mmap::accessible_reserved(
                 mapped_bytes.0,
                 request_bytes,
@@ -717,8 +1097,9 @@ impl VMOwnedMemory {
                 .bytes()
                 .0
                 .max(alloc.as_slice_accessible().len());
-            let base = match backing {
-                MemoryBacking::Anonymous => None,
+            let private = match backing {
+                MemoryBacking::Anonymous if file_backed => Private::HostFile,
+                MemoryBacking::Anonymous => Private::Anonymous,
                 MemoryBacking::Object => {
                     // Size the object for the largest the memory can get, so
                     // a moving grow need not resize it (macOS resizes a
@@ -732,7 +1113,7 @@ impl VMOwnedMemory {
                         .max(minimum_bytes);
                     let object = Arc::new(MemObject::new(most).map_err(MemoryError::Region)?);
                     WasmMmap::map_base(&mut alloc, &object, minimum_bytes, mem_length)?;
-                    Some(object)
+                    Private::Object(object)
                 }
             };
             let base_ptr = alloc.as_mut_ptr();
@@ -754,8 +1135,9 @@ impl VMOwnedMemory {
                 alloc,
                 size: Bytes::from(mem_length).try_into().unwrap(),
                 bound: minimum_bytes,
-                base,
+                private,
                 segments: Vec::new(),
+                scan: None,
             };
 
             Ok(Self {
@@ -785,6 +1167,21 @@ impl VMOwnedMemory {
             mmap: self.mmap.copy()?,
             config: self.config.clone(),
         })
+    }
+
+    /// Copies this memory for a fork, sharing pages copy-on-write where the
+    /// host can (see [`LinearMemory::copy_on_write`]).
+    pub fn cow_copy(&mut self, scan: DirtyScan) -> Result<Self, MemoryError> {
+        Ok(Self {
+            mmap: self.mmap.cow_copy(scan)?,
+            config: self.config.clone(),
+        })
+    }
+
+    /// The runs and distinct objects of a layered memory, for tests.
+    #[cfg(all(test, unix))]
+    pub(crate) fn layers(&self) -> Option<(usize, usize)> {
+        self.mmap.layers()
     }
 }
 
@@ -1086,6 +1483,18 @@ impl LinearMemory for VMSharedMemory {
         self.mmap.read().unwrap().backing()
     }
 
+    fn copy_on_write(
+        &self,
+        scan: DirtyScan,
+    ) -> Result<Box<dyn LinearMemory + Send + Sync + 'static>, MemoryError> {
+        let copied = self.mmap.write().unwrap().cow_copy(scan)?;
+        Ok(Box::new(Self {
+            mmap: Arc::new(RwLock::new(copied)),
+            config: self.config.clone(),
+            conditions: ThreadConditions::new(),
+        }))
+    }
+
     fn map_object(
         &mut self,
         start: u64,
@@ -1212,6 +1621,13 @@ impl LinearMemory for VMMemory {
 
     fn backing(&self) -> MemoryBacking {
         self.0.backing()
+    }
+
+    fn copy_on_write(
+        &self,
+        scan: DirtyScan,
+    ) -> Result<Box<dyn LinearMemory + Send + Sync + 'static>, MemoryError> {
+        self.0.copy_on_write(scan)
     }
 
     fn map_object(
@@ -1461,6 +1877,20 @@ where
     /// What backs the bytes of this memory.
     fn backing(&self) -> MemoryBacking {
         MemoryBacking::Anonymous
+    }
+
+    /// Copies this memory for a fork. Where the host can, parent and copy
+    /// then share their pages copy-on-write (see `WasmMmap::cow_copy`);
+    /// otherwise, and by default, this is [`LinearMemory::copy`].
+    ///
+    /// The parent's mappings change, so no other thread may write this
+    /// memory during the call: a caller with more than one running thread
+    /// uses `copy`.
+    fn copy_on_write(
+        &self,
+        _scan: DirtyScan,
+    ) -> Result<Box<dyn LinearMemory + Send + Sync + 'static>, MemoryError> {
+        self.copy()
     }
 
     /// Map `len` bytes of `object`, from `object_offset` on, over the guest

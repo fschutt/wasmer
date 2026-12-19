@@ -175,6 +175,47 @@ impl MemObject {
         Err("memory objects need a Unix host".to_string())
     }
 
+    /// Write `bytes` into the object at `offset` (`pwrite`; the object's
+    /// mappings see them).
+    #[cfg(unix)]
+    pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
+        if offset
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > self.len())
+        {
+            return Err("the write is beyond the memory object".to_string());
+        }
+        let mut done = 0;
+        while done < bytes.len() {
+            let n = unsafe {
+                libc::pwrite(
+                    self.raw_fd(),
+                    bytes[done..].as_ptr() as *const libc::c_void,
+                    bytes.len() - done,
+                    (offset + done) as libc::off_t,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("cannot write to a memory object: {err}"));
+            }
+            if n == 0 {
+                return Err("a memory object took no bytes".to_string());
+            }
+            done += n as usize;
+        }
+        Ok(())
+    }
+
+    /// Memory objects need a Unix host.
+    #[cfg(not(unix))]
+    pub fn write_at(&self, _offset: usize, _bytes: &[u8]) -> Result<(), String> {
+        Err("memory objects need a Unix host".to_string())
+    }
+
     /// The host file descriptor of the object.
     #[cfg(unix)]
     pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
