@@ -58,6 +58,22 @@ pub(crate) fn fd_seek_internal(
     let (memory, _) = unsafe { env.get_memory_and_wasi_state(&ctx, 0) };
     let fd_entry = wasi_try_ok_ok!(state.fs.get_fd(fd));
 
+    // A pipe, socket or event descriptor has no file offset: lseek() on it fails with ESPIPE
+    // (POSIX). Programs test for a pipe that way: bash's `read` builtin reads one byte at a
+    // time only when lseek(fd, 0, SEEK_CUR) fails with ESPIPE, and otherwise reads ahead and
+    // seeks back, which leaves the read-ahead of one here-document for the next `read`.
+    if matches!(
+        *fd_entry.inode.read(),
+        Kind::Socket { .. }
+            | Kind::PipeRx { .. }
+            | Kind::PipeTx { .. }
+            | Kind::DuplexPipe { .. }
+            | Kind::EventNotifications { .. }
+            | Kind::Epoll { .. }
+    ) {
+        return Ok(Err(Errno::Spipe));
+    }
+
     if !fd_entry.inner.rights.contains(Rights::FD_SEEK) {
         return Ok(Err(Errno::Access));
     }
