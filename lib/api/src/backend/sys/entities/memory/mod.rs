@@ -292,7 +292,7 @@ pub(crate) struct MemoryBuffer<'a> {
     pub(crate) len: usize,
     /// The memory maps a file that may shrink, so its pages can fault:
     /// every access copies, guarded (`wasmer_vm::guarded_copy`), and a
-    /// fault is a `HeapOutOfBounds` error of that access.
+    /// fault is a `Fault` error of that access.
     pub(crate) guarded: bool,
     pub(crate) marker: PhantomData<&'a MemoryView<'a>>,
 }
@@ -300,7 +300,7 @@ pub(crate) struct MemoryBuffer<'a> {
 /// Copy `len` bytes with the guarded copy; a fault is an access error.
 unsafe fn guarded(dst: *mut u8, src: *const u8, len: usize) -> Result<(), MemoryAccessError> {
     unsafe { wasmer_vm::guarded_copy::guarded_copy(dst, src, len) }
-        .map_err(|_| MemoryAccessError::HeapOutOfBounds)
+        .map_err(|_| MemoryAccessError::Fault)
 }
 
 impl MemoryBuffer<'_> {
@@ -318,13 +318,7 @@ impl MemoryBuffer<'_> {
             return Err(MemoryAccessError::HeapOutOfBounds);
         }
         if self.guarded {
-            return unsafe {
-                guarded(
-                    buf.as_mut_ptr(),
-                    self.base.add(offset as usize),
-                    buf.len(),
-                )
-            };
+            return unsafe { guarded(buf.as_mut_ptr(), self.base.add(offset as usize), buf.len()) };
         }
         unsafe {
             volatile_memcpy_read(self.base.add(offset as usize), buf.as_mut_ptr(), buf.len());
@@ -375,13 +369,7 @@ impl MemoryBuffer<'_> {
             return Err(MemoryAccessError::HeapOutOfBounds);
         }
         if self.guarded {
-            return unsafe {
-                guarded(
-                    self.base.add(offset as usize),
-                    data.as_ptr(),
-                    data.len(),
-                )
-            };
+            return unsafe { guarded(self.base.add(offset as usize), data.as_ptr(), data.len()) };
         }
         unsafe {
             volatile_memcpy_write(data.as_ptr(), self.base.add(offset as usize), data.len());

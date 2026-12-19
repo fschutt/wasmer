@@ -31,6 +31,10 @@ pub enum MemoryAccessError {
     /// Pointer to memory is unaligned.
     #[error("unaligned pointer read")]
     UnalignedPointerRead,
+    /// A page of the range faulted: the memory maps a file that no longer
+    /// reaches it.
+    #[error("memory access faulted")]
+    Fault,
 }
 
 impl From<MemoryAccessError> for RuntimeError {

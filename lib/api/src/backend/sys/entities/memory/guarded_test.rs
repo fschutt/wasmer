@@ -35,14 +35,13 @@ fn accesses_past_the_end_of_a_truncated_file_fail() {
 
     file.set_len(PAGE).unwrap();
     let view = memory.view(&store);
-    let oob =
-        |r: Result<(), MemoryAccessError>| matches!(r, Err(MemoryAccessError::HeapOutOfBounds));
+    let oob = |r: Result<(), MemoryAccessError>| matches!(r, Err(MemoryAccessError::Fault));
     assert!(oob(view.read(2 * PAGE + 4, &mut b)));
     assert!(oob(view.write(2 * PAGE + 8, &[1])));
     let p = WasmPtr::<u32, Memory32>::new((2 * PAGE) as u32);
     assert!(matches!(
         p.deref(&view).read(),
-        Err(MemoryAccessError::HeapOutOfBounds)
+        Err(MemoryAccessError::Fault)
     ));
     assert!(oob(p.deref(&view).write(7)));
     let s = WasmPtr::<u8, Memory32>::new((2 * PAGE) as u32)
