@@ -10,6 +10,7 @@
 // stack, and the result reached another syscall: the host panicked with
 // "failed to deserialize the rewind result", or the guest trapped.
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,28 +32,38 @@ int main(void) {
   sa.sa_handler = on_alarm;
   sa.sa_flags = SA_RESTART;
   if (sigaction(SIGALRM, &sa, NULL) != 0) {
-    perror("sigaction");
+    printf("sigaction: %s\n", strerror(errno));
     return EXIT_FAILURE;
   }
   struct itimerval every_ms = {{0, 1000}, {0, 1000}};
   if (setitimer(ITIMER_REAL, &every_ms, NULL) != 0) {
-    perror("setitimer");
+    printf("setitimer: %s\n", strerror(errno));
     return EXIT_FAILURE;
   }
 
+  // A syscall the alarm interrupts may return EINTR: it is retried, as a
+  // program must when SA_RESTART does not restart it.
   for (int i = 0; i < 200; i++) {
-    pid_t child = fork();
+    pid_t child;
+    do {
+      child = fork();
+    } while (child < 0 && errno == EINTR);
     if (child < 0) {
-      perror("fork");
+      printf("fork %d: %s\n", i, strerror(errno));
       return EXIT_FAILURE;
     }
     if (child == 0) {
       _exit(i & 0x7f);
     }
     int status = 0;
-    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+    pid_t reaped;
+    do {
+      reaped = waitpid(child, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    if (reaped != child || !WIFEXITED(status) ||
         WEXITSTATUS(status) != (i & 0x7f)) {
-      printf("fork %d: wrong status %d\n", i, status);
+      printf("fork %d: waitpid returned %d (%s), status %d\n", i, (int)reaped,
+             reaped < 0 ? strerror(errno) : "-", status);
       return EXIT_FAILURE;
     }
   }
