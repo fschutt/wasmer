@@ -109,9 +109,27 @@ impl Memory {
     }
 
     pub(crate) fn copy(&self, store: &impl AsStoreRef) -> Result<SharedMemory, MemoryError> {
+        self.copy_with(store, |mem| mem.copy())
+    }
+
+    pub(crate) fn copy_on_write(
+        &self,
+        store: &impl AsStoreRef,
+        scan: wasmer_vm::DirtyScan,
+    ) -> Result<SharedMemory, MemoryError> {
+        self.copy_with(store, |mem| mem.copy_on_write(scan))
+    }
+
+    fn copy_with(
+        &self,
+        store: &impl AsStoreRef,
+        how: impl FnOnce(
+            &SysVMMemory,
+        ) -> Result<Box<dyn LinearMemory + Send + Sync + 'static>, MemoryError>,
+    ) -> Result<SharedMemory, MemoryError> {
         if self.ty(store).shared {
             let mem = self.handle.get(store.as_store_ref().objects().as_sys());
-            let copied = mem.copy()?;
+            let copied = how(mem)?;
             let ops: Option<Arc<dyn SharedMemoryOps + Send + Sync>> = copied
                 .thread_conditions()
                 .map(|conditions| Arc::new(conditions.downgrade()) as Arc<_>);
