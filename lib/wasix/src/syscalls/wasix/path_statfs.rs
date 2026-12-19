@@ -1,3 +1,5 @@
+use wasmer_wasix_types::wasi::Fsstat;
+
 use super::*;
 use crate::syscalls::*;
 
