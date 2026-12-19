@@ -796,6 +796,15 @@ impl WasiEnv {
         // If a signal handler has never been set then we need to handle signals
         // differently
         let env = ctx.data();
+        // A syscall that was re-entered to finish a rewind (fork, join, a deep
+        // sleep) gets here before it takes its saved result. Calling the guest's
+        // signal handler now would run it in asyncify rewind mode: it would
+        // consume the saved stack of the suspended call, and the result would
+        // reach another syscall ("failed to deserialize the rewind result").
+        // The signals stay queued for the next syscall.
+        if env.thread.has_rewind() {
+            return Ok(Ok(false));
+        }
         let env_inner = env
             .try_inner()
             .ok_or_else(|| WasiError::Exit(Errno::Fault.into()))?;

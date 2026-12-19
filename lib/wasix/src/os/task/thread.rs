@@ -119,6 +119,13 @@ impl WasiThread {
         self.rewind.take()
     }
 
+    /// True while a rewind is queued: the guest is rewinding its stack
+    /// (asyncify) down to the syscall that suspended it, and that syscall
+    /// has not taken its result yet.
+    pub(crate) fn has_rewind(&self) -> bool {
+        self.rewind.is_some()
+    }
+
     /// Gets the thread start type for this thread
     pub fn thread_start_type(&self) -> ThreadStartType {
         self.start
