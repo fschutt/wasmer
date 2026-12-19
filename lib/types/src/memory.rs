@@ -33,6 +33,20 @@ pub enum MemoryStyle {
     Static,
 }
 
+/// How a copy-on-write fork finds the pages a memory wrote since its last
+/// fork (see `wasmer_vm::LinearMemory::copy_on_write`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DirtyScan {
+    /// Read `/proc/self/pagemap` where the host has it and it gives the
+    /// answer the engine expects (checked once per memory); otherwise
+    /// `Flatten`.
+    #[default]
+    Auto,
+    /// Copy the whole private memory into a new object at each fork. No
+    /// pagemap needed; the pages are still shared until written.
+    Flatten,
+}
+
 impl MemoryStyle {
     /// Static memory reserves the wasm32 address space up front.
     pub const fn static_bound() -> Pages {

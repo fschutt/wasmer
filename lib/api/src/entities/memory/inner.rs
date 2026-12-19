@@ -224,6 +224,26 @@ impl BackendMemory {
         })
     }
 
+    /// Like [`Self::copy`], for a fork: on the sys backend parent and copy
+    /// share their pages copy-on-write where the host can. No other thread
+    /// may write the memory during the call.
+    #[inline]
+    pub fn copy_on_write(
+        &self,
+        store: &impl AsStoreRef,
+        scan: crate::DirtyScan,
+    ) -> Result<SharedMemory, MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.copy_on_write(store, scan),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = scan;
+                self.copy(store)
+            }
+        }
+    }
+
     /// Attempts to clone this memory (if its cloneable) in a new store
     /// (cloned memory will be shared between those that clone it)
     #[inline]

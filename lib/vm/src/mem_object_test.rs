@@ -1,7 +1,7 @@
 use super::*;
-use crate::memory::{LinearMemory, VMOwnedMemory, VMSharedMemory};
+use crate::memory::{LinearMemory, MAX_LAYERS, MAX_RUNS, VMOwnedMemory, VMSharedMemory};
 use std::time::Instant;
-use wasmer_types::{MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
+use wasmer_types::{DirtyScan, MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
 
 const WP: usize = WASM_PAGE_SIZE;
 
@@ -395,6 +395,288 @@ fn segment_count_is_capped() {
     m.unmap_object(0, page as u64).unwrap();
     m.map_object(at, page as u64, object, 0, Sharing::Shared)
         .unwrap();
+}
+
+/// Whether a fork finds the written pages with pagemap on this host.
+const SCANS_DIRTY: bool = cfg!(any(target_os = "linux", target_os = "android"));
+const SCANS: [DirtyScan; 2] = [DirtyScan::Auto, DirtyScan::Flatten];
+
+#[test]
+fn cow_fork_copies_and_isolates() {
+    let page = region::page::size();
+    for scan in SCANS {
+        for style in STYLES {
+            for backing in BACKINGS {
+                let what = format!("{scan:?} {style:?} {backing:?}");
+                let mut m = memory(4, 16, style, backing);
+                bytes(&m)[0] = 1;
+                bytes(&m)[page + 7] = 2;
+                bytes(&m)[4 * WP - 1] = 3;
+                let mut c = m.cow_copy(scan).unwrap();
+                assert_eq!(c.size(), Pages(4), "{what}");
+                let cb = bytes(&c);
+                assert_eq!((cb[0], cb[page + 7], cb[4 * WP - 1]), (1, 2, 3), "{what}");
+                assert!(cb[1..page].iter().all(|&x| x == 0), "{what}");
+                cb[0] = 10;
+                bytes(&m)[page + 7] = 20;
+                assert_eq!(bytes(&m)[0], 1, "{what}: the parent keeps its byte");
+                assert_eq!(bytes(&c)[page + 7], 2, "{what}: the child keeps its byte");
+                // A second fork sees the parent's writes, not the child's.
+                let d = m.cow_copy(scan).unwrap();
+                let db = bytes(&d);
+                assert_eq!((db[0], db[page + 7], db[4 * WP - 1]), (1, 20, 3), "{what}");
+                // The child forks too.
+                let e = c.cow_copy(scan).unwrap();
+                assert_eq!((bytes(&e)[0], bytes(&e)[page + 7]), (10, 2), "{what}");
+                bytes(&e)[0] = 11;
+                assert_eq!(
+                    (bytes(&m)[0], bytes(&c)[0], bytes(&d)[0]),
+                    (1, 10, 1),
+                    "{what}"
+                );
+                // Fork 1 makes one layer; fork 2 adds the written page as a
+                // second one with pagemap, or flattens again without.
+                let expected = if scan == DirtyScan::Auto && SCANS_DIRTY {
+                    (3, 2)
+                } else {
+                    (1, 1)
+                };
+                assert_eq!(m.layers(), Some(expected), "{what}");
+                assert_eq!(m.backing(), MemoryBacking::Object, "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cow_fork_keeps_shared_segments_and_copies_private_ones() {
+    for scan in SCANS {
+        for backing in BACKINGS {
+            let what = format!("{scan:?} {backing:?}");
+            let mut m = memory(4, 8, MemoryStyle::Static, backing);
+            let shared = Arc::new(MemObject::new(WP).unwrap());
+            let private = filled_object(WP, 3);
+            m.map_object(WP as u64, WP as u64, shared.clone(), 0, Sharing::Shared)
+                .unwrap();
+            m.map_object(
+                2 * WP as u64,
+                WP as u64,
+                private.clone(),
+                0,
+                Sharing::Private,
+            )
+            .unwrap();
+            bytes(&m)[7] = 1;
+            bytes(&m)[2 * WP] = 2;
+            let c = m.cow_copy(scan).unwrap();
+            let cb = bytes(&c);
+            assert_eq!((cb[7], cb[2 * WP], cb[2 * WP + 1]), (1, 2, 3), "{what}");
+            cb[WP] = 6;
+            assert_eq!(bytes(&m)[WP], 6, "{what}: the shared segment stays shared");
+            bytes(&m)[WP + 1] = 7;
+            assert_eq!(bytes(&c)[WP + 1], 7, "{what}: both ways");
+            cb[2 * WP] = 9;
+            assert_eq!(
+                bytes(&m)[2 * WP],
+                2,
+                "{what}: the private segment is copied"
+            );
+            assert_eq!(object_bytes(&private, 0, 1), [3], "{what}");
+            let (found, offset, sharing) = c.object_at(WP as u64 + 1).unwrap();
+            assert!(Arc::ptr_eq(&found, &shared), "{what}");
+            assert_eq!((offset, sharing), (1, Sharing::Shared), "{what}");
+        }
+    }
+}
+
+#[test]
+fn grow_after_cow_fork_keeps_the_bytes() {
+    for scan in SCANS {
+        for style in STYLES {
+            for backing in BACKINGS {
+                let what = format!("{scan:?} {style:?} {backing:?}");
+                let mut m = memory(2, 16, style, backing);
+                let shared = Arc::new(MemObject::new(WP).unwrap());
+                m.map_object(WP as u64, WP as u64, shared.clone(), 0, Sharing::Shared)
+                    .unwrap();
+                bytes(&m)[5] = 1;
+                let mut c = m.cow_copy(scan).unwrap();
+                bytes(&m)[6] = 2;
+                bytes(&c)[5] = 9;
+                m.grow(Pages(6)).unwrap();
+                let b = bytes(&m);
+                assert_eq!((b[5], b[6]), (1, 2), "{what}");
+                assert!(
+                    b[2 * WP..].iter().all(|&x| x == 0),
+                    "{what}: new pages are zero"
+                );
+                b[WP] = 7;
+                assert_eq!(object_bytes(&shared, 0, 1), [7], "{what}: still shared");
+                b[8 * WP - 1] = 4;
+                c.grow(Pages(2)).unwrap();
+                let cb = bytes(&c);
+                assert_eq!((cb[5], cb[6], cb[WP]), (9, 0, 7), "{what}");
+                assert!(cb[2 * WP..].iter().all(|&x| x == 0), "{what}");
+                let d = m.cow_copy(scan).unwrap();
+                let db = bytes(&d);
+                assert_eq!((db[5], db[6], db[8 * WP - 1]), (1, 2, 4), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unmap_after_cow_fork_gives_zero_pages() {
+    for backing in BACKINGS {
+        let mut m = memory(4, 8, MemoryStyle::Static, backing);
+        let object = filled_object(2 * WP, 7);
+        m.map_object(WP as u64, 2 * WP as u64, object.clone(), 0, Sharing::Shared)
+            .unwrap();
+        bytes(&m)[0] = 3;
+        let mut c = m.cow_copy(DirtyScan::Auto).unwrap();
+        c.unmap_object(WP as u64, WP as u64).unwrap();
+        let cb = bytes(&c);
+        assert!(cb[WP..2 * WP].iter().all(|&x| x == 0), "{backing:?}");
+        assert_eq!((cb[0], cb[2 * WP]), (3, 7), "{backing:?}");
+        assert!(c.object_at(WP as u64).is_none(), "{backing:?}");
+        cb[WP] = 5;
+        assert_eq!(
+            bytes(&m)[WP],
+            7,
+            "{backing:?}: the parent keeps its mapping"
+        );
+        assert_eq!(object_bytes(&object, 0, 1), [7]);
+        let d = c.cow_copy(DirtyScan::Auto).unwrap();
+        let db = bytes(&d);
+        assert_eq!((db[0], db[WP], db[2 * WP]), (3, 5, 7), "{backing:?}");
+    }
+}
+
+#[test]
+fn layers_stay_bounded_over_many_forks() {
+    let page = region::page::size();
+    let rounds = 3 * MAX_LAYERS;
+    let mut m = memory(16, 16, dynamic(), MemoryBacking::Anonymous);
+    let mut children = Vec::new();
+    for round in 0..rounds {
+        bytes(&m)[round * page] = round as u8 + 1;
+        children.push(m.cow_copy(DirtyScan::Auto).unwrap());
+        let (runs, objects) = m.layers().unwrap();
+        assert!(
+            objects <= MAX_LAYERS && runs <= MAX_RUNS,
+            "round {round}: {runs} runs, {objects} objects"
+        );
+    }
+    for (round, c) in children.iter().enumerate() {
+        for r in 0..rounds {
+            let expected = if r <= round { r as u8 + 1 } else { 0 };
+            assert_eq!(bytes(c)[r * page], expected, "child {round}, page {r}");
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn many_dirty_runs_flatten() {
+    let page = region::page::size();
+    let pages = MAX_RUNS + 2;
+    let wasm_pages = (2 * pages * page).div_ceil(WP) as u32;
+    let mut m = memory(wasm_pages, wasm_pages, dynamic(), MemoryBacking::Anonymous);
+    let _c = m.cow_copy(DirtyScan::Auto).unwrap();
+    assert_eq!(m.layers(), Some((1, 1)));
+    for i in 0..pages {
+        bytes(&m)[2 * i * page] = 1;
+    }
+    let d = m.cow_copy(DirtyScan::Auto).unwrap();
+    assert_eq!(m.layers(), Some((1, 1)), "too many runs: one object again");
+    assert_eq!(bytes(&d)[2 * (pages - 1) * page], 1);
+    assert_eq!(bytes(&d)[page], 0);
+}
+
+/// The gate for programs that never fork: their memory stays anonymous
+/// pages, with no object behind it.
+#[test]
+fn memory_stays_anonymous_until_a_cow_fork() {
+    for style in STYLES {
+        let mut m = memory(2, 16, style, MemoryBacking::Anonymous);
+        bytes(&m)[0] = 1;
+        m.grow(Pages(4)).unwrap();
+        let c = m.copy().unwrap();
+        for x in [&m, &c] {
+            assert_eq!(x.backing(), MemoryBacking::Anonymous, "{style:?}");
+            assert!(x.layers().is_none(), "{style:?}");
+            assert!(x.object_at(0).is_none(), "{style:?}");
+        }
+        let _child = m.cow_copy(DirtyScan::Auto).unwrap();
+        assert!(m.layers().is_some(), "{style:?}");
+        // An eager copy of a layered memory is anonymous again.
+        let e = m.copy().unwrap();
+        assert!(e.layers().is_none(), "{style:?}");
+        assert_eq!(bytes(&e)[0], 1, "{style:?}");
+    }
+}
+
+#[test]
+fn shared_memory_forks_copy_on_write() {
+    for backing in BACKINGS {
+        let m = VMSharedMemory::new_with_backing(
+            &MemoryType::new(2, Some(4), true),
+            &MemoryStyle::Static,
+            backing,
+        )
+        .unwrap();
+        let view = m.clone();
+        bytes(&m)[3] = 1;
+        let c = m.copy_on_write(DirtyScan::Auto).unwrap();
+        let c: &dyn LinearMemory = c.as_ref();
+        assert_eq!(bytes(c)[3], 1, "{backing:?}");
+        bytes(c)[3] = 2;
+        assert_eq!(bytes(&view)[3], 1, "{backing:?}: the parent keeps its byte");
+        bytes(&view)[4] = 5;
+        assert_eq!(
+            bytes(&m)[4],
+            5,
+            "{backing:?}: clones still share the parent"
+        );
+        assert_eq!(bytes(c)[4], 0, "{backing:?}");
+    }
+}
+
+/// Not a check: what a fork costs, eager and copy-on-write, and what the
+/// first write after it costs. Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)]
+fn bench_cow_fork() {
+    let page = region::page::size();
+    for pages in [4096u32, 16384] {
+        let mut m = memory(pages, pages, MemoryStyle::Static, MemoryBacking::Anonymous);
+        bytes(&m).iter_mut().step_by(page).for_each(|x| *x = 1);
+        let t = Instant::now();
+        let eager = m.copy().unwrap();
+        let eager_t = t.elapsed();
+        drop(eager);
+        let t = Instant::now();
+        let first = m.cow_copy(DirtyScan::Auto).unwrap();
+        let first_t = t.elapsed();
+        bytes(&m).iter_mut().step_by(64 * page).for_each(|x| *x = 2);
+        let t = Instant::now();
+        let second = m.cow_copy(DirtyScan::Auto).unwrap();
+        let second_t = t.elapsed();
+        let t = Instant::now();
+        bytes(&m).iter_mut().step_by(page).for_each(|x| *x = 3);
+        let write_t = t.elapsed();
+        drop((first, second));
+        println!(
+            "BENCH | cow | {} MiB | eager copy {:?} | cow fork 1 {:?} | cow fork 2 (1/64 dirty) {:?} | write every page after {:?} | layers {:?}",
+            pages as usize * WP / (1 << 20),
+            eager_t,
+            first_t,
+            second_t,
+            write_t,
+            m.layers()
+        );
+    }
 }
 
 /// Not a check: the cost of first touches and of a moving grow, per

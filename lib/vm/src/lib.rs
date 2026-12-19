@@ -14,6 +14,8 @@
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(unix)]
+mod cow;
 mod exception;
 mod export;
 mod extern_ref;
@@ -45,11 +47,11 @@ pub use crate::function_env::VMFunctionEnvironment;
 pub use crate::global::*;
 pub use crate::imports::Imports;
 pub use crate::instance::{InstanceAllocator, VMInstance};
+pub use crate::mem_object::{MAX_SEGMENTS, MemObject, MemoryBacking, Segment, Sharing};
 pub use crate::memory::{
     LinearMemory, NotifyLocation, VMMemory, VMOwnedMemory, VMSharedMemory,
     initialize_memory_with_data,
 };
-pub use crate::mem_object::{MAX_SEGMENTS, MemObject, MemoryBacking, Segment, Sharing};
 pub use crate::mmap::{Mmap, MmapType};
 pub use crate::probestack::PROBESTACK;
 pub use crate::sig_registry::SignatureRegistry;
@@ -67,6 +69,7 @@ pub use crate::vmcontext::{
     VMTrampoline,
 };
 pub use store::StoreObject;
+pub use wasmer_types::DirtyScan;
 pub use wasmer_types::LibCall;
 pub use wasmer_types::MemoryError;
 pub use wasmer_types::MemoryStyle;

@@ -195,6 +195,18 @@ impl Memory {
         self.0.copy(store)
     }
 
+    /// Like [`Self::copy`], for a fork: where the host can, the memory and
+    /// its copy share their pages copy-on-write until either writes them
+    /// (sys backend, Unix). No other thread may write the memory during the
+    /// call; with several threads running use [`Self::copy`].
+    pub fn copy_on_write(
+        &self,
+        store: &impl AsStoreRef,
+        scan: crate::DirtyScan,
+    ) -> Result<SharedMemory, MemoryError> {
+        self.0.copy_on_write(store, scan)
+    }
+
     /// Attempts to clone this memory (if its cloneable) in a new store
     /// (cloned memory will be shared between those that clone it)
     ///

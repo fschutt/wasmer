@@ -73,7 +73,7 @@ pub use value::{RawValue, ValueType};
 
 pub use crate::exception::CATCH_ALL_TAG_VALUE;
 pub use crate::libcalls::LibCall;
-pub use crate::memory::MemoryStyle;
+pub use crate::memory::{DirtyScan, MemoryStyle};
 pub use crate::stack::{FrameInfo, SourceLoc, TrapInformation};
 pub use crate::store_id::StoreId;
 pub use crate::table::TableStyle;
