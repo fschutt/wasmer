@@ -38,7 +38,7 @@ use crate::{
     state::{Stderr, Stdin, Stdout},
 };
 use futures::{Future, future::BoxFuture};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 use virtual_fs::{
     ArcFileSystem, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
     TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
@@ -114,7 +114,13 @@ impl Future for FlushPoller {
 /// This is especially important for fuse mounting journals which
 /// use the same syscalls as a normal WASI application but do not
 /// run the libc initialization logic
-pub const VIRTUAL_ROOT_FD: WasiFd = 3;
+///
+/// The value lies above [`MAX_FD`], outside the numbers a guest can
+/// allocate or `dup2` onto, so it always means the root. The guest's own
+/// fd 3 is the root preopen that `create_rootfd` makes; like every other
+/// fd it can be replaced with `dup2` (posix_spawn file actions in libuv
+/// park stdio fds at 3), and the engine's path lookups keep working.
+pub const VIRTUAL_ROOT_FD: WasiFd = WasiFd::MAX - 1;
 
 /// The root inode and stdio inodes are the first inodes in the
 /// file system tree
@@ -1969,7 +1975,7 @@ impl WasiFs {
         Ok(Fdstat {
             fs_filetype: match deref {
                 Kind::File { .. } => Filetype::RegularFile,
-                Kind::Dir { .. } => Filetype::Directory,
+                Kind::Dir { .. } | Kind::Root { .. } => Filetype::Directory,
                 Kind::Symlink { .. } => Filetype::SymbolicLink,
                 Kind::Socket { socket } => match &socket.inner.protected.read().unwrap().kind {
                     InodeSocketKind::TcpStream { .. } => Filetype::SocketStream,
@@ -2286,14 +2292,6 @@ impl WasiFs {
                         .set(Fdflagsext::CLOEXEC, false);
                 }
                 return Ok(None);
-            }
-
-            if let Some(target_fd) = fd_map.get(dst)
-                && !target_fd.is_stdio
-                && target_fd.inode.is_preopened
-            {
-                warn!("Refusing dup2({src}, {dst}) because FD {dst} is pre-opened");
-                return Err(Errno::Notsup);
             }
 
             let new_fd_entry = Fd {
@@ -3186,6 +3184,35 @@ mod tests {
         let parent_after = parent.get_fd(fd).unwrap();
         assert_same_fd_state(&parent_before, &parent_after);
         assert_eq!(parent_before.inner.fd_flags, parent_after.inner.fd_flags);
+    }
+
+    /// A guest's fd 3 is the root preopen, but the engine finds the root
+    /// through `VIRTUAL_ROOT_FD`, so a dup2 onto fd 3 is allowed and leaves
+    /// path lookups from the root working.
+    #[tokio::test]
+    async fn dup2_onto_the_root_preopen_keeps_the_virtual_root() {
+        let store = Store::default();
+        let env = WasiEnvBuilder::new("test")
+            .engine(store.engine().clone())
+            .build()
+            .unwrap();
+        let fs = &env.state.fs;
+        assert!(VIRTUAL_ROOT_FD > MAX_FD);
+        assert!(fs.get_fd(3).unwrap().inode.is_preopened);
+        assert_eq!(fs.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
+
+        let child = fs.fork();
+        assert!(child.dup2_for_spawn(__WASI_STDIN_FILENO, 3).is_ok());
+        assert!(child.get_fd(3).unwrap().is_stdio);
+        assert_eq!(child.prestat_fd(3).unwrap_err(), Errno::Badf);
+        assert!(child.get_fd(VIRTUAL_ROOT_FD).unwrap().inode.is_preopened);
+        child
+            .get_inode_at_path(&env.state.inodes, VIRTUAL_ROOT_FD, "/", true)
+            .unwrap();
+
+        assert!(fs.dup2_at(__WASI_STDOUT_FILENO, 3).is_ok());
+        assert!(fs.get_fd(3).unwrap().is_stdio);
+        assert!(fs.get_fd_inode(VIRTUAL_ROOT_FD).unwrap().is_preopened);
     }
 
     #[tokio::test]
