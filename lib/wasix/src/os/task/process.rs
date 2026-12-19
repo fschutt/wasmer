@@ -919,7 +919,7 @@ fn signal_process_internal(process: &LockableWasiProcessInner, signal: Signal) {
     }
 }
 
-fn wake_atomic_waiters(process: &WasiProcessInner, signal: Signal) {
+pub(super) fn wake_atomic_waiters(process: &WasiProcessInner, signal: Signal) {
     let Some(memory) = &process.memory else {
         return;
     };

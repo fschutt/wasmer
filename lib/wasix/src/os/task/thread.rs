@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     WasiRuntimeError,
-    os::task::process::{WasiProcessId, WasiProcessInner},
+    os::task::process::{WasiProcessId, WasiProcessInner, wake_atomic_waiters},
     state::LinkError,
     syscalls::HandleRewindType,
 };
@@ -356,6 +356,20 @@ impl WasiThread {
         guard.1.drain(..).for_each(|w| w.wake());
     }
 
+    /// [`WasiThread::signal`] for a host thread that unwinds from a panic: a
+    /// poisoned lock is taken as it is, since a second panic would abort.
+    fn signal_while_unwinding(&self, signal: Signal) {
+        let mut guard = self
+            .state
+            .signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.0.contains(&signal) {
+            guard.0.push(signal);
+        }
+        guard.1.drain(..).for_each(|w| w.wake());
+    }
+
     /// Returns all the signals that are waiting to be processed
     pub fn has_signal(&self, signals: &[Signal]) -> bool {
         let guard = self.state.signals.lock().unwrap();
@@ -595,13 +609,49 @@ impl Drop for WasiThreadHandleProtected {
     fn drop(&mut self) {
         let id = self.thread.tid();
         if let Some(inner) = Weak::upgrade(&self.inner) {
-            let mut inner = inner.0.lock().unwrap();
+            // Unwinding from a panic: a poisoned lock must not panic again (abort).
+            let mut inner = inner.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let panicking = std::thread::panicking();
             if let Some(ctrl) = inner.threads.remove(&id) {
-                ctrl.set_status_finished(Ok(Errno::Success.into()));
+                // A thread whose host side panicked did not finish: its status must
+                // not read as success, or the process ends with exit code 0.
+                let status = if panicking {
+                    Err(WasiRuntimeError::Anyhow(Arc::new(anyhow::anyhow!(
+                        "the host thread that ran WASIX thread {id} panicked"
+                    ))))
+                } else {
+                    Ok(Errno::Success.into())
+                };
+                ctrl.set_status_finished(status);
             }
             inner.thread_count -= 1;
+            if panicking {
+                // The other threads may wait forever for this one (a lock it
+                // held, a condition it would signal): end the whole process.
+                end_process_after_host_panic(&inner, id);
+            }
         }
     }
+}
+
+/// Ends every thread left in the process after the host thread that ran
+/// WASIX thread `id` panicked, the way a fatal signal does: each thread
+/// finishes with an error (the main thread's status is the process's, so the
+/// process ends with it), then gets SIGKILL, which wakes it from a blocked
+/// syscall, and atomic waits are woken and fail.
+///
+/// Runs under the process lock, as `signal_process` does, and takes only the
+/// locks that `signal_process` takes under it, in the same order. None of them
+/// panics when poisoned. The unwinding thread holds none of them: the guards
+/// of the frames it unwinds are dropped before the handle that owns this call.
+fn end_process_after_host_panic(process: &WasiProcessInner, id: WasiThreadId) {
+    for thread in process.threads.values() {
+        thread.set_status_finished(Err(WasiRuntimeError::Anyhow(Arc::new(anyhow::anyhow!(
+            "the process ended because the host thread that ran WASIX thread {id} panicked"
+        )))));
+        thread.signal_while_unwinding(Signal::Sigkill);
+    }
+    wake_atomic_waiters(process, Signal::Sigkill);
 }
 
 impl std::ops::Deref for WasiThreadHandle {
