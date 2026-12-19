@@ -172,9 +172,24 @@ impl VMBuiltinFunctionIndex {
         Self(35)
     }
 
+    /// Returns an index for the `unwind_push` builtin function.
+    ///
+    /// Instrumented code calls it to save one frame while the stack unwinds.
+    pub const fn get_imported_unwind_push_index() -> Self {
+        Self(36)
+    }
+
+    /// Returns an index for the `rewind_pop` builtin function.
+    ///
+    /// Instrumented code calls it to take one frame back while the stack
+    /// rewinds.
+    pub const fn get_imported_rewind_pop_index() -> Self {
+        Self(37)
+    }
+
     /// Returns the total number of builtin functions.
     pub const fn builtin_functions_total_number() -> u32 {
-        36
+        38
     }
 
     /// Return the index as an u32 number.
@@ -240,6 +255,7 @@ pub struct VMOffsets {
     vmctx_gas_limiter_pointer: u32,
     vmctx_stack_limit_begin: u32,
     vmctx_stack_limit_initial_begin: u32,
+    vmctx_unwind_state_begin: u32,
     size_of_vmctx: u32,
 }
 
@@ -308,6 +324,7 @@ impl VMOffsets {
             vmctx_gas_limiter_pointer: 0,
             vmctx_stack_limit_begin: 0,
             vmctx_stack_limit_initial_begin: 0,
+            vmctx_unwind_state_begin: 0,
             size_of_vmctx: 0,
         };
         ret.precompute()?;
@@ -345,6 +362,7 @@ impl VMOffsets {
             vmctx_gas_limiter_pointer: 0,
             vmctx_stack_limit_begin: 0,
             vmctx_stack_limit_initial_begin: 0,
+            vmctx_unwind_state_begin: 0,
             size_of_vmctx: 0,
         }
     }
@@ -457,9 +475,17 @@ impl VMOffsets {
             .vmctx_stack_limit_begin
             .checked_add(4)
             .ok_or(ERR_MESSAGE)?;
+        // The pointer to the store's unwind state is the last field. It sits
+        // behind every field older code reads, so no older offset moves.
+        self.vmctx_unwind_state_begin = align(
+            self.vmctx_stack_limit_begin
+                .checked_add(8)
+                .ok_or(ERR_MESSAGE)?,
+            pointer_size,
+        );
         self.size_of_vmctx = self
-            .vmctx_stack_limit_begin
-            .checked_add(4)
+            .vmctx_unwind_state_begin
+            .checked_add(pointer_size)
             .ok_or(ERR_MESSAGE)?;
 
         Ok(())
@@ -768,6 +794,13 @@ impl VMOffsets {
     /// The offset of the builtin functions array.
     pub fn vmctx_builtin_functions_begin(&self) -> u32 {
         self.vmctx_builtin_functions_begin
+    }
+
+    /// The offset of the pointer to the store's unwind state.
+    ///
+    /// Code compiled with unwind support reads the state through it.
+    pub fn vmctx_unwind_state(&self) -> u32 {
+        self.vmctx_unwind_state_begin
     }
 
     /// Return the size of the `VMContext` allocation.

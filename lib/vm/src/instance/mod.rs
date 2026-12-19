@@ -1228,6 +1228,14 @@ impl VMInstance {
                 instance.builtin_functions_ptr(),
                 VMBuiltinFunctionsArray::initialized(),
             );
+            // Code compiled with unwind support reads the store's unwind
+            // state through this pointer.
+            ptr::write(
+                instance.vmctx_plus_offset::<*mut crate::VMUnwindState>(
+                    instance.offsets.vmctx_unwind_state(),
+                ),
+                (*instance.context).unwind_state_ptr(),
+            );
 
             // Perform infallible initialization in this constructor, while fallible
             // initialization is deferred to the `initialize` method.
