@@ -15,6 +15,45 @@ use crate::{VIRTUAL_ROOT_FD, WasiFs, syscalls::*};
     fields(name = field::Empty, full_path = field::Empty, pid = field::Empty, tid = field::Empty, %args_len),
     ret)]
 pub fn proc_spawn3<M: MemorySize>(
+    ctx: FunctionEnvMut<'_, WasiEnv>,
+    name: WasmPtr<u8, M>,
+    name_len: M::Offset,
+    args: WasmPtr<WasmPtr<u8, M>, M>,
+    args_len: M::Offset,
+    envs: WasmPtr<WasmPtr<u8, M>, M>,
+    envs_len: M::Offset,
+    fd_ops: WasmPtr<ProcSpawnFdOp<M>, M>,
+    fd_ops_len: M::Offset,
+    signal_actions: WasmPtr<SignalDisposition, M>,
+    signal_actions_len: M::Offset,
+    search_path: Bool,
+    path: WasmPtr<u8, M>,
+    path_len: M::Offset,
+    ret: WasmPtr<Pid, M>,
+) -> Result<Errno, WasiError> {
+    proc_spawn_syscall(
+        ctx,
+        name,
+        name_len,
+        args,
+        args_len,
+        envs,
+        envs_len,
+        fd_ops,
+        fd_ops_len,
+        signal_actions,
+        signal_actions_len,
+        search_path,
+        path,
+        path_len,
+        None,
+        ret,
+    )
+}
+
+/// `proc_spawn3`, and `proc_spawn4` with its attributes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proc_spawn_syscall<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     name: WasmPtr<u8, M>,
     name_len: M::Offset,
@@ -29,6 +68,7 @@ pub fn proc_spawn3<M: MemorySize>(
     search_path: Bool,
     path: WasmPtr<u8, M>,
     path_len: M::Offset,
+    attrs: Option<wasmer_wasix_types::wasi::ProcSpawnAttrs>,
     ret: WasmPtr<Pid, M>,
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
@@ -84,6 +124,7 @@ pub fn proc_spawn3<M: MemorySize>(
         signals,
         search_path,
         path.as_deref(),
+        attrs,
         ret,
     )
 }
@@ -97,8 +138,12 @@ pub(crate) fn proc_spawn3_impl<M: MemorySize>(
     signals: Option<Vec<SignalDisposition>>,
     search_path: Bool,
     path: Option<&str>,
+    attrs: Option<wasmer_wasix_types::wasi::ProcSpawnAttrs>,
     ret: WasmPtr<Pid, M>,
 ) -> Result<Errno, WasiError> {
+    if let Some(attrs) = &attrs {
+        wasi_try_ok!(check_spawn_attrs(ctx.data(), attrs));
+    }
     let memory = unsafe { ctx.data().memory_view(&ctx) };
 
     // A script is handed to its interpreter under the path the caller spelled.
@@ -166,6 +211,9 @@ pub(crate) fn proc_spawn3_impl<M: MemorySize>(
         .record("pid", pid.raw())
         .record("tid", tid.raw());
 
+    if let Some(attrs) = &attrs {
+        apply_spawn_attrs(&child_env, attrs);
+    }
     _prepare_wasi(&mut child_env, Some(args), envs, signals);
 
     for fd_op in fd_ops {
