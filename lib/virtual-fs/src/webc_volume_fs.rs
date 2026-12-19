@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     result::Result,
+    sync::Arc,
     task::Poll,
 };
 
@@ -15,18 +16,24 @@ use webc::{
 };
 
 use crate::{
-    DirEntry, EmptyFileSystem, FileOpener, FileSystem, FileType, FsError, Metadata,
+    DirEntry, EmptyFileSystem, FileKey, FileOpener, FileSystem, FileType, FsError, Metadata,
     OpenOptionsConfig, OverlayFileSystem, ReadDir, VirtualFile,
 };
 
 #[derive(Debug, Clone)]
 pub struct WebcVolumeFileSystem {
     volume: Volume,
+    /// Identity of this filesystem for lock keys. Clones share it, and so
+    /// does every file opened from it.
+    identity: Arc<()>,
 }
 
 impl WebcVolumeFileSystem {
     pub fn new(volume: Volume) -> Self {
-        WebcVolumeFileSystem { volume }
+        WebcVolumeFileSystem {
+            volume,
+            identity: Arc::new(()),
+        }
     }
 
     pub fn volume(&self) -> &Volume {
@@ -274,6 +281,17 @@ impl FileSystem for WebcVolumeFileSystem {
     fn new_open_options(&self) -> crate::OpenOptions<'_> {
         crate::OpenOptions::new(self)
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        // Follow symlinks like open() does, so a file gets the same key
+        // from its path as from an open handle.
+        let (resolved, meta) = self.resolve_symlinks(path, true).ok()?;
+        meta?;
+        Some(FileKey::volume_file(
+            &self.identity,
+            resolved.to_string_lossy().as_ref(),
+        ))
+    }
 }
 
 impl FileOpener for WebcVolumeFileSystem {
@@ -307,6 +325,8 @@ impl FileOpener for WebcVolumeFileSystem {
             Some((bytes, _)) => Ok(Box::new(File {
                 timestamps,
                 content: Cursor::new(bytes),
+                identity: self.identity.clone(),
+                path: Arc::from(path.to_string_lossy().as_ref()),
             })),
             None => {
                 // The metadata() call should guarantee this, so something
@@ -321,6 +341,10 @@ impl FileOpener for WebcVolumeFileSystem {
 struct File {
     timestamps: Option<webc::Timestamps>,
     content: Cursor<SharedBytes>,
+    /// Identity of the filesystem this file was opened from.
+    identity: Arc<()>,
+    /// The resolved, normalized path of the file in the volume.
+    path: Arc<str>,
 }
 
 impl VirtualFile for File {
@@ -371,6 +395,10 @@ impl VirtualFile for File {
 
     fn as_owned_buffer(&self) -> Option<SharedBytes> {
         Some(self.content.get_ref().clone())
+    }
+
+    fn lock_key(&self) -> Option<FileKey> {
+        Some(FileKey::volume_file(&self.identity, self.path.clone()))
     }
 }
 
@@ -1028,3 +1056,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "webc_volume_fs_test.rs"]
+mod lock_key_tests;
