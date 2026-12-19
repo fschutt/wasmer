@@ -3810,6 +3810,75 @@ mod tests {
         );
     }
 
+    /// A package whose only mount is a `/bin` folder that holds the one file `name`.
+    fn package_with_bin(id: &str, name: &str) -> BinaryPackage {
+        let bin = TmpFileSystem::new();
+        bin.new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new(&format!("/{name}")))
+            .unwrap();
+        BinaryPackage {
+            id: PackageId::new_named(id, "0.1.0".parse().unwrap()),
+            package_ids: vec![],
+            webc_version: webc::Version::V3,
+            when_cached: None,
+            entrypoint_cmd: None,
+            hash: OnceCell::new(),
+            package_mounts: Some(Arc::new(BinaryPackageMounts {
+                root_layer: None,
+                mounts: vec![BinaryPackageMount {
+                    guest_path: PathBuf::from("/bin"),
+                    fs: Arc::new(bin),
+                    source_path: PathBuf::from("/"),
+                }],
+            })),
+            commands: vec![],
+            uses: vec![],
+            additional_host_mapped_directories: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn packages_that_mount_bin_stack_and_the_files_of_the_root_and_of_both_stay_visible() {
+        let inodes = WasiInodes::new();
+        let fs_backing =
+            WasiFsRoot::from_filesystem(Arc::new(RootFileSystemBuilder::default().build_tmp()));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        // the file that the first package (bash) puts into the root layer
+        let _ = wasi_fs.root_fs.create_dir(Path::new("/bin"));
+        wasi_fs
+            .root_fs
+            .new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new("/bin/sh"))
+            .unwrap();
+
+        wasi_fs
+            .conditional_union(&package_with_bin("ns/gawk", "gawk"))
+            .await
+            .unwrap();
+        wasi_fs
+            .conditional_union(&package_with_bin("ns/m4", "m4"))
+            .await
+            .unwrap();
+
+        for name in ["sh", "gawk", "m4"] {
+            let found = wasi_fs.root_fs.metadata(&Path::new("/bin").join(name));
+            assert!(found.is_ok_and(|m| m.is_file()), "/bin/{name} is missing");
+        }
+        let names: Vec<String> = wasi_fs
+            .root_fs
+            .read_dir(Path::new("/bin"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in ["sh", "gawk", "m4"] {
+            assert!(names.iter().any(|n| n == name), "{names:?}");
+        }
+    }
+
     #[tokio::test]
     async fn ephemeral_symlink_resolves_without_caching_a_directory_entry() {
         // An ephemeral symlink must resolve to a `Kind::Symlink` that is NOT cached in
