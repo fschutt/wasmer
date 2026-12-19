@@ -138,7 +138,7 @@ pub fn epoll_wait<M: MemorySize + 'static>(
 
     // If we are rewound then its time to process them
     if let Some(events) =
-        unsafe { handle_rewind::<M, Result<Vec<(EpollFd, EpollType)>, Errno>>(&mut ctx) }
+        unsafe { handle_rewind::<M, Result<Vec<(EpollFd, EpollType)>, Errno>>(&mut ctx) }?
     {
         return Ok(process_events(&ctx, events));
     }

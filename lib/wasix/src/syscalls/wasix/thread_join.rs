@@ -24,7 +24,7 @@ pub(super) fn thread_join_internal<M: MemorySize + 'static>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     join_tid: Tid,
 ) -> Result<Errno, WasiError> {
-    if let Some(_child_exit_code) = unsafe { handle_rewind::<M, i32>(&mut ctx) } {
+    if let Some(_child_exit_code) = unsafe { handle_rewind::<M, i32>(&mut ctx) }? {
         return Ok(Errno::Success);
     }
 

@@ -140,7 +140,7 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
     // and thus we repeat all the checks again, we do not immediately
     // exit here as it could be the case that we were woken but the
     // expected value does not match
-    if let Some(_woken) = unsafe { handle_rewind::<M, bool>(&mut ctx) } {
+    if let Some(_woken) = unsafe { handle_rewind::<M, bool>(&mut ctx) }? {
         // fall through so the normal checks kick in, this will
         // ensure that the expected value has changed before
         // this syscall returns even if it was woken
