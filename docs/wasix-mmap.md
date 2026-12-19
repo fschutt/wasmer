@@ -63,7 +63,8 @@ programs that align by hand get the same answer.
 
 ## mmap
 
-* `MAP_ANONYMOUS` is required for now. A file mapping returns `ENODEV`.
+* Without `MAP_ANONYMOUS`, `fd` and `offset` name a file; see
+  [File mappings](#file-mappings).
 * `MAP_SHARED` (or `MAP_SHARED_VALIDATE`) maps a new host memory object
   over the range. After `fork`, the child maps the same object at the
   same address, so a write in either process is seen by the other. A
@@ -90,11 +91,39 @@ Errors:
 | Errno     | When                                                                  |
 |-----------|-----------------------------------------------------------------------|
 | `EINVAL`  | `len` is 0, unknown `prot` bits, no mapping type, unaligned fixed `addr` |
-| `ENODEV`  | not `MAP_ANONYMOUS`                                                   |
+| `ENODEV`  | `fd` is not a file, or a shared writable mapping of an engine file    |
+| `EBADF`   | no such `fd`                                                          |
+| `EACCES`  | `fd` not readable, or not writable for a shared writable mapping      |
 | `ENOTSUP` | unknown flag with `MAP_SHARED_VALIDATE`, or the host cannot map objects |
 | `ENOMEM`  | the memory cannot grow, or a fixed range ends beyond the memory       |
 | `EEXIST`  | `MAP_FIXED_NOREPLACE` over a mapping                                  |
 | `EOVERFLOW` | the address does not fit `ptr`                                      |
+
+## File mappings
+
+`offset` must be a multiple of 64 KiB (`EINVAL` otherwise).
+
+* **Host files** (a mapped directory or volume) are mapped themselves.
+  With `MAP_SHARED`, writes reach the file and other mappings of it, and
+  a fork child maps the same file. With `MAP_PRIVATE`, writes stay in the
+  process and a fork child gets a copy. A shared mapping of a descriptor
+  opened read-only is readable only. The mapping may reach past the end of
+  the file.
+* **A file that shrinks under a mapping.** Pages past the new end of the
+  file fault. Wasm code that touches one traps, which ends that process
+  only. A syscall that reads or writes one (a `write` from such a buffer,
+  a `read` into it) fails with `EFAULT`. The engine itself never crashes
+  on it.
+* **Files that live only in the engine** (`/tmp`, packages, overlays) are
+  copied when they are mapped. `MAP_PRIVATE` and `MAP_SHARED` without
+  `PROT_WRITE` work. Later writes to the file are not seen through the
+  mapping, and a shared mapping cannot be made writable with `mprotect`
+  (`EACCES`). `MAP_SHARED` with `PROT_WRITE` returns `ENODEV`.
+* `msync` writes shared host file mappings back; `MS_SYNC` waits.
+* Hosts without the engine's guarded copy (other than Linux, FreeBSD and
+  macOS on x86_64 and aarch64) copy host files like engine files.
+* A memory with a file mapping copies the guest buffers of every syscall
+  instead of lending them, so that a fault is `EFAULT` and nothing else.
 
 ## munmap
 
@@ -111,9 +140,9 @@ Nothing is enforced yet.
 
 ## msync
 
-Anonymous mappings have nothing to write back, so `msync` only checks its
-arguments. It returns `EINVAL` for unknown flags or for `MS_ASYNC`
-together with `MS_SYNC`.
+`msync` writes shared host file mappings in the range back to their files.
+Other mappings have nothing to write back. It returns `EINVAL` for
+unknown flags or for `MS_ASYNC` together with `MS_SYNC`.
 
 ## madvise
 
