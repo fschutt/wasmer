@@ -96,10 +96,17 @@ struct ThreadSnapshot {
 /// has returned, and is dropped. A snapshot at the same depth or shallower is kept,
 /// whatever its bytes are: an outer `setjmp` stays usable after deeper calls have
 /// checkpointed and returned.
+///
+/// Stale snapshots at or above the depth of a live one are not dropped by that rule (a
+/// loop that calls `setjmp` at the same depth takes a new one each round, because the
+/// hash covers the memory stack). Past [`Self::MAX_SNAPSHOTS`] or [`Self::MAX_BYTES`]
+/// the snapshots that a newer one shadows go first, oldest first; see [`Self::shadowed`].
 #[derive(Debug, Clone, Default)]
 pub struct ThreadStack {
     snapshots: HashMap<u128, ThreadSnapshot>,
     taken: u64,
+    /// The bytes of all call stacks and store data held
+    bytes: usize,
 }
 
 impl ThreadStack {
@@ -107,18 +114,82 @@ impl ThreadStack {
     /// the caller of setjmp and the syscall (setjmp, sigsetjmp) differ in size.
     const SETJMP_FRAMES: usize = 4096;
 
-    /// The most snapshots a thread keeps; past it the deepest (and then the oldest) go first
+    /// The most snapshots a thread keeps
     const MAX_SNAPSHOTS: usize = 1024;
+
+    /// The most bytes of snapshots a thread keeps; the guest's memory limit does not
+    /// count them
+    const MAX_BYTES: usize = 32 * 1024 * 1024;
+
+    /// Once over a limit, shadowed snapshots go until this share of both limits is left,
+    /// so that a loop does not sort the snapshots on every checkpoint
+    const LOW_WATER_PERCENT: usize = 75;
+
+    fn size(call_stack: &[u8], store_data: &[u8]) -> usize {
+        call_stack.len() + store_data.len()
+    }
+
+    fn over(&self, percent: usize) -> bool {
+        self.snapshots.len() * 100 > Self::MAX_SNAPSHOTS * percent
+            || self.bytes.saturating_mul(100) > Self::MAX_BYTES.saturating_mul(percent)
+    }
+
+    fn remove(&mut self, hash: u128) -> bool {
+        match self.snapshots.remove(&hash) {
+            Some(s) => {
+                self.bytes -= Self::size(&s.call_stack, &s.store_data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The snapshots for which a newer one exists at the same depth or shallower,
+    /// oldest first, never `keep`
+    ///
+    /// The stack pointer came back up to that newer checkpoint after the older one was
+    /// taken, so the function that took the older one has most likely returned. Live
+    /// snapshots form a chain that gets deeper the newer it is, so none of them is in
+    /// this list, except an older `setjmp` of the same function as a newer one; oldest
+    /// first puts those last.
+    fn shadowed(&self, keep: u128) -> Vec<u128> {
+        let mut by_age: Vec<(u64, usize, u128)> = self
+            .snapshots
+            .iter()
+            .map(|(h, s)| (s.taken, s.depth, *h))
+            .collect();
+        by_age.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut shallowest_newer = usize::MAX;
+        let mut shadowed = Vec::new();
+        for (taken, depth, hash) in by_age {
+            if hash != keep && shallowest_newer <= depth {
+                shadowed.push((taken, hash));
+            }
+            shallowest_newer = shallowest_newer.min(depth);
+        }
+        shadowed.sort_unstable();
+        shadowed.into_iter().map(|(_, h)| h).collect()
+    }
 
     /// Adds a snapshot and drops the ones of functions that have returned. Returns how
     /// many were dropped.
     fn add(&mut self, depth: usize, hash: u128, call_stack: &[u8], store_data: &[u8]) -> usize {
         let before = self.snapshots.len();
         let limit = depth.saturating_add(Self::SETJMP_FRAMES);
-        self.snapshots.retain(|_, s| s.depth <= limit);
+        let mut freed = 0;
+        self.snapshots.retain(|_, s| {
+            let live = s.depth <= limit;
+            if !live {
+                freed += Self::size(&s.call_stack, &s.store_data);
+            }
+            live
+        });
+        self.bytes -= freed;
         let mut dropped = before - self.snapshots.len();
 
         self.taken += 1;
+        self.remove(hash);
+        self.bytes += Self::size(call_stack, store_data);
         self.snapshots.insert(
             hash,
             ThreadSnapshot {
@@ -129,7 +200,18 @@ impl ThreadStack {
             },
         );
 
-        while self.snapshots.len() > Self::MAX_SNAPSHOTS {
+        if self.over(100) {
+            for victim in self.shadowed(hash) {
+                if !self.over(Self::LOW_WATER_PERCENT) {
+                    break;
+                }
+                self.remove(victim);
+                dropped += 1;
+            }
+        }
+        // Nothing shadowed is left: every snapshot may be live. Drop the deepest (and
+        // then the oldest) one; the new one never goes.
+        while self.over(100) {
             let victim = self
                 .snapshots
                 .iter()
@@ -138,7 +220,7 @@ impl ThreadStack {
                 .map(|(h, _)| *h);
             match victim {
                 Some(h) => {
-                    self.snapshots.remove(&h);
+                    self.remove(h);
                     dropped += 1;
                 }
                 None => break,
@@ -743,26 +825,84 @@ mod stack_snapshot_tests {
         add(&mut stack, 1_000, 7);
         add(&mut stack, 1_000, 7);
         assert_eq!(stack.snapshots.len(), 1);
+        assert_eq!(stack.bytes, 16 + b"store".len());
     }
 
     #[test]
-    fn past_the_cap_the_deepest_and_then_the_oldest_go_first() {
+    fn past_the_cap_a_live_outer_setjmp_survives_a_loop_of_nested_ones() {
+        // for (i..) { if (setjmp(top) == 0) mid(i); }, where mid does setjmp(outer),
+        // calls leaf (setjmp(inner)) and then longjmp(outer). Every round takes three
+        // new snapshots at the same three depths.
         let mut stack = ThreadStack::default();
-        add(&mut stack, 100, 0);
-        for hash in 1..=ThreadStack::MAX_SNAPSHOTS as u128 {
-            add(&mut stack, 200, hash);
+        let mut hash = 0u128;
+        for round in 0..5_000 {
+            let mut take = |stack: &mut ThreadStack, depth| {
+                hash += 1;
+                add(stack, depth, hash);
+                hash
+            };
+            let top = take(&mut stack, 1_000);
+            let outer = take(&mut stack, 1_100);
+            take(&mut stack, 1_200);
+            assert!(stack.get(outer).is_some(), "outer, round {round}");
+            assert!(stack.get(top).is_some(), "top, round {round}");
+            assert!(stack.snapshots.len() <= ThreadStack::MAX_SNAPSHOTS);
+        }
+    }
+
+    #[test]
+    fn past_the_cap_a_top_taken_once_and_three_live_levels_survive() {
+        let mut stack = ThreadStack::default();
+        add(&mut stack, 1_000, 0);
+        let mut hash = 0u128;
+        for round in 0..5_000 {
+            let mut live = Vec::new();
+            for depth in [1_100, 1_200, 1_300] {
+                hash += 1;
+                add(&mut stack, depth, hash);
+                live.push(hash);
+            }
+            assert!(stack.get(0).is_some(), "top, round {round}");
+            for h in live {
+                assert!(stack.get(h).is_some(), "{h}, round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn past_the_cap_with_nothing_shadowed_the_deepest_goes_and_never_the_new_one() {
+        // A chain that gets deeper with every snapshot: each one may be live
+        let mut stack = ThreadStack::default();
+        for hash in 0..=ThreadStack::MAX_SNAPSHOTS as u128 {
+            add(&mut stack, 1_000 + hash as usize, hash);
         }
         assert_eq!(stack.snapshots.len(), ThreadStack::MAX_SNAPSHOTS);
-        assert!(stack.get(0).is_some(), "the shallow one stays");
-        assert!(stack.get(1).is_none(), "the oldest of the deepest went");
-        assert!(stack.get(ThreadStack::MAX_SNAPSHOTS as u128).is_some());
-        add(&mut stack, 300, 5_000);
+        let last = ThreadStack::MAX_SNAPSHOTS as u128;
         assert!(
-            stack.get(5_000).is_some(),
+            stack.get(last).is_some(),
             "the new one is never the one to go"
         );
-        assert!(stack.get(2).is_none());
-        assert_eq!(stack.snapshots.len(), ThreadStack::MAX_SNAPSHOTS);
+        assert!(stack.get(last - 1).is_none(), "the deepest other one went");
+        assert!(stack.get(0).is_some());
+    }
+
+    #[test]
+    fn the_bytes_of_the_snapshots_stay_under_the_budget() {
+        let big = vec![7u8; 256 * 1024];
+        let mut stack = ThreadStack::default();
+        stack.add(1_000, 0, &big, b"store");
+        for hash in 1..1_000u128 {
+            stack.add(1_100, hash, &big, b"store");
+            assert!(stack.bytes <= ThreadStack::MAX_BYTES, "{hash}");
+            assert!(stack.get(0).is_some(), "the outer one stays, {hash}");
+            assert!(stack.get(hash).is_some());
+        }
+        let held: usize = stack
+            .snapshots
+            .values()
+            .map(|s| s.call_stack.len() + s.store_data.len())
+            .sum();
+        assert_eq!(held, stack.bytes);
     }
 
     #[test]
