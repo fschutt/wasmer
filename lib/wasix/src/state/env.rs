@@ -842,6 +842,12 @@ impl WasiEnv {
         mut signals: Vec<Signal>,
     ) -> Result<HandlerRun, WasiError> {
         let env = ctx.data();
+        // SIGKILL never reaches the guest callback, also when it was queued after the
+        // check at the entry of process_signals_and_exit: the process ends by the signal.
+        if signals.contains(&Signal::Sigkill) {
+            let exit_code = env.thread.set_or_get_exit_code_for_signal(Signal::Sigkill);
+            return Err(WasiError::Exit(exit_code));
+        }
         let env_inner = env
             .try_inner()
             .ok_or_else(|| WasiError::Exit(Errno::Fault.into()))?;
@@ -914,6 +920,16 @@ impl WasiEnv {
                                 return Err(wasi_err);
                             }
                             Err(runtime_err) => {
+                                // A SIGKILL that came while the callback ran (its memory
+                                // has atomics disabled, so the guest can trap): the
+                                // process ends by the signal, not with EINTR.
+                                if ctx.data().thread.has_signal(&[Signal::Sigkill]) {
+                                    let exit_code = ctx
+                                        .data()
+                                        .thread
+                                        .set_or_get_exit_code_for_signal(Signal::Sigkill);
+                                    return Err(WasiError::Exit(exit_code));
+                                }
                                 // anything other than a kill command should report
                                 // the error, killed things may not gracefully close properly
                                 if signal != Signal::Sigkill {
