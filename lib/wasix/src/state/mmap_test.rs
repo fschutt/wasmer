@@ -129,3 +129,33 @@ fn merge_into_joins_touching_spans() {
     merge_into(&mut spans, 2, 2);
     assert_eq!(spans.into_iter().collect::<Vec<_>>(), vec![(0, 6)]);
 }
+
+#[test]
+fn an_attachment_lives_while_any_of_its_range_is_mapped() {
+    use super::super::sysv_shm::{Caller, IPC_PRIVATE, SysvShm};
+    let who = Caller {
+        pid: 1,
+        uid: 0,
+        gid: 0,
+        now: 0,
+    };
+    let shm = SysvShm::new(Default::default());
+    let id = shm.get(IPC_PRIVATE, 2 * P, 0, who).unwrap();
+    let nattch = || shm.segment(id).unwrap().meta().nattch;
+    let mut t = MmapTable::default();
+    t.insert_attached(
+        region(4 * P, 2 * P, MapKind::Shared),
+        shm.attach(id, who).unwrap(),
+    );
+    assert_eq!(t.attachment_at(4 * P).map(|(len, _)| len), Some(2 * P));
+    assert_eq!(nattch(), 1);
+    let fork = t.clone();
+    assert_eq!(nattch(), 2, "a clone of the table attaches again");
+    t.remove(4 * P, P);
+    assert_eq!(nattch(), 2, "half of it is still mapped");
+    t.remove(5 * P, P);
+    assert_eq!(nattch(), 1);
+    assert!(t.attachment_at(4 * P).is_none());
+    drop(fork);
+    assert_eq!(nattch(), 0);
+}
