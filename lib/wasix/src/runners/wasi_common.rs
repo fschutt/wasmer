@@ -420,6 +420,18 @@ impl From<MappedDirectory> for MountedDirectory {
     }
 }
 
+impl MappedDirectory {
+    /// The same mapping as a mount that only reads: the guest can list and read the files of the host directory and every call that
+    /// would change it fails with a permission error.
+    pub fn into_read_only_mount(self) -> MountedDirectory {
+        let MountedDirectory { guest, fs } = MountedDirectory::from(self);
+        MountedDirectory {
+            guest,
+            fs: Arc::new(virtual_fs::ReadOnlyFileSystem::new(fs)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -435,6 +447,58 @@ mod tests {
     use virtual_fs::{DirEntry, FileType, FsError, Metadata, limiter::FsMemoryLimiter};
 
     use super::*;
+
+    #[cfg(feature = "host-fs")]
+    #[tokio::test]
+    async fn a_read_only_mapped_directory_reads_the_host_files_and_refuses_changes() {
+        let host = TempDir::new().unwrap();
+        std::fs::write(host.path().join("seed.txt"), b"seed").unwrap();
+        let mount = MappedDirectory {
+            host: host.path().to_path_buf(),
+            guest: "/seed".to_string(),
+        }
+        .into_read_only_mount();
+        assert_eq!(mount.guest, "/seed");
+        assert!(
+            mount
+                .fs
+                .metadata(std::path::Path::new("/seed.txt"))
+                .unwrap()
+                .is_file()
+        );
+        assert!(
+            mount
+                .fs
+                .new_open_options()
+                .read(true)
+                .open("/seed.txt")
+                .is_ok()
+        );
+        assert_eq!(
+            mount.fs.remove_file(std::path::Path::new("/seed.txt")),
+            Err(FsError::PermissionDenied)
+        );
+        assert_eq!(
+            mount.fs.create_dir(std::path::Path::new("/new")),
+            Err(FsError::PermissionDenied)
+        );
+        assert!(
+            mount
+                .fs
+                .new_open_options()
+                .write(true)
+                .create(true)
+                .open("/other.txt")
+                .is_err()
+        );
+        // the host directory is as it was
+        assert_eq!(
+            std::fs::read(host.path().join("seed.txt")).unwrap(),
+            b"seed"
+        );
+        assert!(!host.path().join("new").exists());
+        assert!(!host.path().join("other.txt").exists());
+    }
 
     /// See <https://github.com/wasmerio/wasmer/issues/6835>.
     #[cfg(unix)]
