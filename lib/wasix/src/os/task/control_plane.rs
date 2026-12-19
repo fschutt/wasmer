@@ -217,6 +217,76 @@ mod tests {
 
     use super::*;
 
+    /// A child's exit sends SIGCHLD to its parent's main thread. libuv waits
+    /// for that signal in poll() before it reaps a child with waitpid.
+    #[test]
+    fn child_exit_sends_sigchld_to_the_parent() {
+        use std::sync::Arc;
+        use wasmer_wasix_types::types::Signal;
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let layout = WasiMemoryLayout::default();
+        let parent = p.new_process(ModuleHash::random()).unwrap();
+        let parent_main = parent
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+        let mut child = p.new_process(ModuleHash::random()).unwrap();
+        child.parent = Some(Arc::downgrade(&parent.inner));
+        let child_main = child
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+        assert_eq!(child.ppid(), parent.pid());
+
+        // The parent's libc exports the marker (callback_signal saw it).
+        parent.set_signal_defaults_safe(true);
+        child.signal_parent_child_exited();
+        assert!(parent_main.as_thread().has_signal(&[Signal::Sigchld]));
+        assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
+
+        // A process the runtime started has no parent to tell.
+        parent.signal_parent_child_exited();
+        assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
+    }
+
+    /// A parent whose libc does not export the marker is not sent SIGCHLD:
+    /// a stock wasix-libc calls a NULL default handler for it and traps
+    /// (FORKCHLD1, FORKCHLD2). After an exec the new program starts without
+    /// the marker until its own libc registers.
+    #[test]
+    fn child_exit_to_a_parent_without_the_marker_sends_nothing() {
+        use std::sync::Arc;
+        use wasmer_wasix_types::types::Signal;
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let layout = WasiMemoryLayout::default();
+        let parent = p.new_process(ModuleHash::random()).unwrap();
+        let parent_main = parent
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+        let mut child = p.new_process(ModuleHash::random()).unwrap();
+        child.parent = Some(Arc::downgrade(&parent.inner));
+        let _child_main = child
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+
+        child.signal_parent_child_exited();
+        assert!(!parent_main.as_thread().has_signal(&[Signal::Sigchld]));
+
+        // set, then cleared as spawn_exec_module does for a new program
+        parent.set_signal_defaults_safe(true);
+        parent.set_signal_defaults_safe(false);
+        child.signal_parent_child_exited();
+        assert!(!parent_main.as_thread().has_signal(&[Signal::Sigchld]));
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {

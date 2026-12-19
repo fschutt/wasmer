@@ -299,7 +299,8 @@ impl WasiEnv {
 
     /// Forking the WasiState is used when either fork or vfork is called
     pub fn fork(&self) -> Result<(Self, WasiThreadHandle), ControlPlaneError> {
-        let process = self.control_plane.new_process(self.process.module_hash)?;
+        let mut process = self.control_plane.new_process(self.process.module_hash)?;
+        process.parent = Some(Arc::downgrade(&self.process.inner));
         let handle = process.new_thread(self.layout.clone(), ThreadStartType::MainThread)?;
 
         let thread = handle.as_thread();
@@ -1376,6 +1377,7 @@ impl WasiEnv {
                     // Otherwise a pending Sigquit can win the status race and
                     // make waiters observe a successful exit.
                     process.terminate(process_exit_code);
+                    process.signal_parent_child_exited();
                     process.signal_process(Signal::Sigquit);
                 }
             })

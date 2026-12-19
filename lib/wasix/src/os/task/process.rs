@@ -9,7 +9,7 @@ use std::{
     convert::TryInto,
     ops::Range,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicU32, Ordering},
     },
     task::Waker,
@@ -94,8 +94,9 @@ pub struct WasiProcess {
     pub(crate) pid: WasiProcessId,
     /// Hash of the module that this process is using
     pub(crate) module_hash: ModuleHash,
-    /// List of all the children spawned from this thread
-    pub(crate) parent: Option<Weak<RwLock<WasiProcessInner>>>,
+    /// The process that forked or spawned this one (for `getppid` and
+    /// SIGCHLD); `None` for a process the runtime started.
+    pub(crate) parent: Option<Weak<(Mutex<WasiProcessInner>, Condvar)>>,
     /// The inner protected region of the process with a conditional
     /// variable that is used for coordination such as snapshots.
     pub(crate) inner: LockableWasiProcessInner,
@@ -191,6 +192,13 @@ pub struct WasiProcessInner {
     /// which will be used to determine if the CPU should be
     /// throttled or not
     pub(super) backoff: WasiProcessCpuBackoff,
+    /// Whether the program's libc can take a signal whose disposition is
+    /// the default or ignore. Set when the program registers its signal
+    /// callback (`callback_signal`) and its module exports
+    /// [`SIGNAL_DEFAULTS_SAFE_EXPORT`](crate::syscalls::SIGNAL_DEFAULTS_SAFE_EXPORT);
+    /// cleared when the process execs another program. Only such a process
+    /// is sent SIGCHLD when a child exits.
+    pub signal_defaults_safe: bool,
 }
 
 pub enum MaybeCheckpointResult<'a> {
@@ -446,6 +454,7 @@ impl WasiProcess {
                 disable_journaling_after_checkpoint: false,
                 stop_running_after_checkpoint: false,
                 backoff: WasiProcessCpuBackoff::new(max_cpu_backoff_time, max_cpu_cool_off_time),
+                signal_defaults_safe: false,
             }),
             Condvar::new(),
         ));
@@ -492,6 +501,9 @@ impl WasiProcess {
 
     pub(super) fn set_pid(&mut self, pid: WasiProcessId) {
         self.pid = pid;
+        // The inner copy is what a child (ppid, SIGCHLD) and the signal
+        // tracing read; it was left at the placeholder 0.
+        self.inner.0.lock().unwrap().pid = pid;
     }
 
     /// Gets the process ID of this process
@@ -504,7 +516,7 @@ impl WasiProcess {
         self.parent
             .iter()
             .filter_map(|parent| parent.upgrade())
-            .map(|parent| parent.read().unwrap().pid)
+            .map(|parent| parent.0.lock().unwrap().pid)
             .next()
             .unwrap_or(WasiProcessId(0))
     }
@@ -615,6 +627,48 @@ impl WasiProcess {
     /// Signals all the threads in this process
     pub fn signal_process(&self, signal: Signal) {
         signal_process_internal(&self.inner, signal);
+    }
+
+    /// Tells the parent that this process has exited: SIGCHLD to the parent's
+    /// main thread. POSIX parents (libuv, shells) learn of a child's exit this
+    /// way and then reap it with `waitpid`; without it a parent that waits in
+    /// `poll` for the signal never wakes. The signal goes to the parent's own
+    /// thread, not through `signal_process`, which would forward it to the
+    /// parent's children while the parent waits on them.
+    ///
+    /// Only a parent whose libc says it can take a signal at the default or
+    /// ignore disposition gets it (see
+    /// [`WasiProcessInner::signal_defaults_safe`]). wasix-libc up to
+    /// v2026-10-02.1 registers its signal callback at startup in every
+    /// program, but calls a NULL default handler for a signal the program
+    /// never gave a disposition: a parent that never called `sigaction`
+    /// trapped with "uninitialized element" when SIGCHLD was pending across
+    /// `fork` (tickets FORKCHLD1 and FORKCHLD2).
+    pub fn signal_parent_child_exited(&self) {
+        let Some(parent) = self.parent.as_ref().and_then(|parent| parent.upgrade()) else {
+            return;
+        };
+        let inner = parent.0.lock().unwrap();
+        if !inner.signal_defaults_safe {
+            trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld) skipped: the parent's libc does not export the signal defaults marker");
+            return;
+        }
+        let main_tid: WasiThreadId = inner.pid.raw().into();
+        trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld)");
+        wake_atomic_waiters(&inner, Signal::Sigchld);
+        if let Some(thread) = inner
+            .threads
+            .get(&main_tid)
+            .or_else(|| inner.threads.values().next())
+        {
+            thread.signal(Signal::Sigchld);
+        }
+    }
+
+    /// Records whether the program's libc can take a signal at the default
+    /// or ignore disposition (see [`WasiProcessInner::signal_defaults_safe`]).
+    pub fn set_signal_defaults_safe(&self, safe: bool) {
+        self.inner.0.lock().unwrap().signal_defaults_safe = safe;
     }
 
     /// Registers the shared memory used by this process.
