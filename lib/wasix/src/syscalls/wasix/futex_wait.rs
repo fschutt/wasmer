@@ -3,9 +3,50 @@ use std::task::Waker;
 use super::*;
 use crate::syscalls::*;
 
+/// The table that holds the waiters of one futex word.
+#[derive(Clone)]
+pub(crate) enum FutexTable {
+    /// A word in private memory: the process' own table, keyed by address.
+    Process(Arc<WasiState>),
+    /// A word in an object mapped shared (`mmap(MAP_SHARED)`): the table of the
+    /// host shared object, keyed by the offset in the object. Every
+    /// process that maps the object (a fork child, its parent) finds the
+    /// same table, so they wake each other.
+    Shared(Arc<Mutex<crate::state::WasiFutexState>>),
+}
+
+impl FutexTable {
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, crate::state::WasiFutexState> {
+        match self {
+            Self::Process(state) => state.futexs.lock().unwrap(),
+            Self::Shared(table) => table.lock().unwrap(),
+        }
+    }
+}
+
+/// The waiter table of a shared range's futex word and the word's key in
+/// it, if `addr` lies in an object mapped shared.
+pub(crate) fn shared_futex_table(
+    memory: &Memory,
+    store: &impl AsStoreRef,
+    addr: u64,
+) -> Option<(Arc<Mutex<crate::state::WasiFutexState>>, u64)> {
+    memory.shared_attachment::<Mutex<crate::state::WasiFutexState>>(store, addr)
+}
+
+/// The table and key for the futex word at `addr`.
+pub(crate) fn futex_table(env: &WasiEnv, store: &impl AsStoreRef, addr: u64) -> (FutexTable, u64) {
+    if let Some(memory) = env.try_memory()
+        && let Some((table, key)) = shared_futex_table(&memory, store, addr)
+    {
+        return (FutexTable::Shared(table), key);
+    }
+    (FutexTable::Process(env.state.clone()), addr)
+}
+
 /// Poller returns true if its triggered and false if it times out
 struct FutexPoller {
-    state: Arc<WasiState>,
+    table: FutexTable,
     poller_idx: u64,
     futex_idx: u64,
     expected: u32,
@@ -14,7 +55,8 @@ struct FutexPoller {
 impl Future for FutexPoller {
     type Output = bool;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
-        let mut guard = self.state.futexs.lock().unwrap();
+        let table = self.table.clone();
+        let mut guard = table.lock();
 
         // If the futex itself is no longer registered then it was likely
         // woken by a wake call
@@ -46,7 +88,8 @@ impl Future for FutexPoller {
 }
 impl Drop for FutexPoller {
     fn drop(&mut self) {
-        let mut guard = self.state.futexs.lock().unwrap();
+        let table = self.table.clone();
+        let mut guard = table.lock();
 
         let mut should_remove = false;
         if let Some(futex) = guard.futexes.get_mut(&self.futex_idx) {
@@ -115,8 +158,7 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
     };
     Span::current().record("timeout", format!("{timeout:?}"));
 
-    let state = env.state.clone();
-    let futex_idx: u64 = futex_ptr.offset().into();
+    let (table, futex_idx) = futex_table(env, &ctx, futex_ptr.offset().into());
     Span::current().record("futex_idx", futex_idx);
 
     // We generate a new poller which also registers in the
@@ -125,7 +167,7 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
     // removed whenever the wake call is invoked (which could
     // be before the poller is polled).
     let poller = {
-        let mut guard = env.state.futexs.lock().unwrap();
+        let mut guard = table.lock();
         guard.poller_seed += 1;
         let poller_idx = guard.poller_seed;
 
@@ -139,7 +181,7 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
 
         Span::current().record("poller_idx", poller_idx);
         FutexPoller {
-            state: env.state.clone(),
+            table: table.clone(),
             poller_idx,
             futex_idx,
             expected,
