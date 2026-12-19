@@ -59,12 +59,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                     };
                     pid_ptr.write(&view, option_pid).ok();
 
-                    JoinStatus {
-                        tag: JoinStatusType::ExitNormal,
-                        u: JoinStatusUnion {
-                            exit_normal: exit_code.into(),
-                        },
-                    }
+                    JoinStatus::exit_normal(exit_code)
                 }
                 JoinStatusResult::Err(err) => {
                     ret = err;
