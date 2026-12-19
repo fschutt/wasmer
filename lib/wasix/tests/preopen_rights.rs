@@ -890,3 +890,20 @@ fn fd_fdstat_get_on_stdin_replaced_by_a_pipe() {
         Errno::Spipe
     );
 }
+
+#[test]
+fn path_filestat_set_times_reaches_the_host_file() {
+    let mut guest = Guest::new();
+    let output = guest.preopen("output");
+    // one day after the epoch, as a WASI timestamp (nanoseconds); no fd holds the file open
+    assert_eq!(
+        guest.path_filestat_set_mtime(output, "mine.txt", 86_400 * 1_000_000_000),
+        Errno::Success
+    );
+    let modified = std::fs::metadata(guest.host("output/mine.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+    assert_eq!(since.as_secs(), 86_400);
+}

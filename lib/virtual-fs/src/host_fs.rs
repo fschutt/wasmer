@@ -491,8 +491,12 @@ impl VirtualFile for File {
     }
 
     fn set_times(&mut self, atime: Option<u64>, mtime: Option<u64>) -> crate::Result<()> {
-        let atime = atime.map(|t| filetime::FileTime::from_unix_time(t as i64, 0));
-        let mtime = mtime.map(|t| filetime::FileTime::from_unix_time(t as i64, 0));
+        // the times are WASI timestamps: nanoseconds since the epoch
+        let to_file_time = |t: u64| {
+            filetime::FileTime::from_unix_time((t / 1_000_000_000) as i64, (t % 1_000_000_000) as u32)
+        };
+        let atime = atime.map(to_file_time);
+        let mtime = mtime.map(to_file_time);
 
         filetime::set_file_handle_times(&self.inner_std, atime, mtime)
             .map_err(|_| crate::FsError::IOError)
@@ -1112,6 +1116,28 @@ mod tests {
             fs.list_dir(Path::new("/a.txt")).unwrap_err(),
             fs.read_dir(Path::new("/a.txt")).unwrap_err()
         );
+    }
+
+    #[tokio::test]
+    async fn set_times_reads_nanoseconds() {
+        use crate::VirtualFile;
+        let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("t.txt"), b"x").unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let mut file = fs
+            .new_open_options()
+            .write(true)
+            .open(Path::new("/t.txt"))
+            .unwrap();
+        // one day and 5 ns after the epoch, as a WASI timestamp
+        let t = 86_400 * 1_000_000_000 + 5;
+        file.set_times(Some(t), Some(t)).unwrap();
+        let modified = std::fs::metadata(temp.path().join("t.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let since = modified.duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(since.as_secs(), 86_400);
     }
 
     #[tokio::test]
