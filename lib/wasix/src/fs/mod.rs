@@ -41,7 +41,7 @@ use futures::{Future, future::BoxFuture};
 use tracing::{debug, trace, warn};
 use virtual_fs::{
     ArcFileSystem, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
-    TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
+    SubtreeFileSystem, TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
 };
 use wasmer_config::package::PackageId;
 use wasmer_wasix_types::{
@@ -808,14 +808,59 @@ impl WasiFs {
         }
 
         for mount in &package_mounts.mounts {
-            self.root_fs.root().mount_with_source(
-                &mount.guest_path,
-                &mount.source_path,
-                Self::writable_package_mount(mount.fs.clone(), self.root_fs.memory_limiter()),
-            )?;
+            let package =
+                Self::writable_package_mount(mount.fs.clone(), self.root_fs.memory_limiter());
+            match self.view_of_folder(&mount.guest_path) {
+                // the folder has files already (the `/bin` of another package, or of the root layer): the package stacks below them, so the
+                // files of both stay visible
+                Some(current) => {
+                    let lower: Arc<dyn FileSystem + Send + Sync> =
+                        if mount.source_path == Path::new("/") {
+                            package
+                        } else {
+                            Arc::new(SubtreeFileSystem::new(package, mount.source_path.clone()))
+                        };
+                    let stacked = OverlayFileSystem::new(
+                        ArcFileSystem::new(current),
+                        [ArcFileSystem::new(lower)],
+                    );
+                    self.root_fs
+                        .root()
+                        .set_mount(&mount.guest_path, Arc::new(stacked))?;
+                }
+                None => {
+                    self.root_fs.root().mount_with_source(
+                        &mount.guest_path,
+                        &mount.source_path,
+                        package,
+                    )?;
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// The folder `path` as the root file system shows it now, as a file system of its own: the deepest mount that holds the folder,
+    /// seen from the folder down. `None` when no file system has a folder there.
+    fn view_of_folder(&self, path: &Path) -> Option<Arc<dyn FileSystem + Send + Sync>> {
+        let wanted: PathBuf = Path::new("/").join(path.strip_prefix("/").unwrap_or(path));
+        let best = self
+            .root_fs
+            .root()
+            .mount_entries()
+            .into_iter()
+            .filter(|entry| wanted.starts_with(&entry.path))
+            .max_by_key(|entry| entry.path.components().count())?;
+        let inside = wanted.strip_prefix(&best.path).ok()?;
+        let view: Arc<dyn FileSystem + Send + Sync> = Arc::new(SubtreeFileSystem::new(
+            best.fs,
+            best.source_path.join(inside),
+        ));
+        view.metadata(Path::new("/"))
+            .ok()
+            .filter(|meta| meta.is_dir())
+            .map(|_| view)
     }
 
     /// Created for the builder API. like `new` but with more information
