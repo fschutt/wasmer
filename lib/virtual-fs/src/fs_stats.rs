@@ -141,8 +141,12 @@ pub fn host_memory_bytes() -> u64 {
     #[cfg(all(unix, feature = "host-fs"))]
     {
         // SAFETY: sysconf only reads configuration values.
-        let (pages, page_size) =
-            unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        let (pages, page_size) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
         if pages > 0 && page_size > 0 {
             return pages as u64 * page_size as u64;
         }
@@ -226,8 +230,19 @@ mod tests {
 
     #[test]
     fn type_names_round_trip() {
-        for t in [fs_type::EXT4, fs_type::TMPFS, fs_type::APFS, fs_type::NTFS, fs_type::WEBC] {
-            assert_eq!(fs_type::from_name(fs_type::name(t)), t, "{}", fs_type::name(t));
+        for t in [
+            fs_type::EXT4,
+            fs_type::TMPFS,
+            fs_type::APFS,
+            fs_type::NTFS,
+            fs_type::WEBC,
+        ] {
+            assert_eq!(
+                fs_type::from_name(fs_type::name(t)),
+                t,
+                "{}",
+                fs_type::name(t)
+            );
         }
         assert_eq!(fs_type::from_name("APFS"), fs_type::APFS);
         assert_eq!(fs_type::name(12345), "unknown");
