@@ -99,10 +99,11 @@ pub struct CapabilityThreadingV1 {
     /// of the asynchronous runtime based implementation
     pub enable_blocking_sleep: bool,
 
-    /// Lets `proc_fork` share the memory pages of parent and child
-    /// copy-on-write when the parent has a single thread (Unix hosts);
-    /// otherwise every fork copies the memory eagerly.
-    /// (default = true)
+    /// Experimental opt-in: lets `proc_fork` share the memory pages of
+    /// parent and child copy-on-write (memfd layers mapped `MAP_PRIVATE`)
+    /// when the parent has a single thread (Unix hosts). Off, every fork
+    /// copies the memory eagerly, which is the reviewed path.
+    /// (default = false)
     pub enable_cow_fork: bool,
 }
 
@@ -114,7 +115,7 @@ impl Default for CapabilityThreadingV1 {
             enable_deep_sleep: false,
             enable_exponential_cpu_backoff: None,
             enable_blocking_sleep: false,
-            enable_cow_fork: true,
+            enable_cow_fork: false,
         }
     }
 }
@@ -136,7 +137,6 @@ impl CapabilityThreadingV1 {
         }
         self.max_threads = max_threads.or(self.max_threads);
         self.enable_blocking_sleep |= enable_blocking_sleep;
-        // Turning it off wins.
-        self.enable_cow_fork &= enable_cow_fork;
+        self.enable_cow_fork |= enable_cow_fork;
     }
 }

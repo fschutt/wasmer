@@ -180,9 +180,10 @@ pub fn proc_fork<M: MemorySize>(
         let instance_handles = env_inner.static_module_instance_handles().unwrap();
         let module = instance_handles.module_clone();
         let memory = instance_handles.memory_clone();
-        // A copy-on-write fork remaps the parent's memory, so it is only
-        // taken while the forking thread is the only one that can write it;
-        // otherwise the copy is eager (see L-ENGINE-COW-FORK-MT).
+        // The eager copy is the default. A copy-on-write fork is an opt-in
+        // (`enable_cow_fork`); it remaps the parent's memory, so it is only
+        // taken while the forking thread is the only one that can write it
+        // (see L-ENGINE-COW-FORK-MT).
         let cow = cow_fork_allowed(
             ctx.data().capabilities.threading.enable_cow_fork,
             ctx.data().process.active_threads(),
@@ -380,6 +381,19 @@ fn cow_fork_allowed(enabled: bool, threads: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::cow_fork_allowed;
+    use crate::capabilities::CapabilityThreadingV1;
+
+    #[test]
+    fn cow_fork_is_opt_in() {
+        let mut caps = CapabilityThreadingV1::default();
+        assert!(!caps.enable_cow_fork, "the eager copy is the default");
+        assert!(!cow_fork_allowed(caps.enable_cow_fork, 1));
+        caps.update(CapabilityThreadingV1 {
+            enable_cow_fork: true,
+            ..Default::default()
+        });
+        assert!(caps.enable_cow_fork, "an opt-in survives a merge");
+    }
 
     #[test]
     fn cow_fork_only_with_one_thread() {

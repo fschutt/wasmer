@@ -157,10 +157,11 @@ pub struct Wasi {
     #[clap(long = "no-tty")]
     pub no_tty: bool,
 
-    /// Copies the whole memory at every fork instead of sharing pages
-    /// copy-on-write between parent and child.
-    #[clap(long = "no-cow-fork")]
-    pub no_cow_fork: bool,
+    /// Experimental: shares the memory pages of parent and child
+    /// copy-on-write at a fork (single-threaded processes, Linux and
+    /// macOS) instead of copying the whole memory.
+    #[clap(long = "cow-fork")]
+    pub cow_fork: bool,
 
     /// Enables or disables asynchronous threading.
     ///
@@ -606,7 +607,7 @@ impl Wasi {
         }
         caps.threading.enable_exponential_cpu_backoff =
             self.enable_cpu_backoff.map(Duration::from_millis);
-        caps.threading.enable_cow_fork = !self.no_cow_fork;
+        caps.threading.enable_cow_fork = self.cow_fork;
 
         caps
     }
