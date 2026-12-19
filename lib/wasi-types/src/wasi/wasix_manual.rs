@@ -212,7 +212,9 @@ unsafe impl ValueType for StackSnapshot {
 #[derive(Clone, Copy)]
 pub union JoinStatusUnion {
     pub nothing: u8,
-    pub exit_normal: Errno,
+    /// The exit code of the process, 0 to 255. The guest reads it as a `__wasi_errno_t` (a u16),
+    /// but it is an exit status, not an errno: a code that is no errno must pass unchanged.
+    pub exit_normal: u16,
     pub exit_signal: ErrnoSignal,
     pub stopped: Signal,
 }
@@ -240,6 +242,17 @@ impl core::fmt::Debug for JoinStatus {
 unsafe impl ValueType for JoinStatus {
     #[inline]
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
+}
+impl JoinStatus {
+    /// The status of a process that exited with `code`, as the parent's `proc_join` reads it.
+    pub fn exit_normal(code: ExitCode) -> Self {
+        JoinStatus {
+            tag: JoinStatusType::ExitNormal,
+            u: JoinStatusUnion {
+                exit_normal: code.raw() as u16,
+            },
+        }
+    }
 }
 
 #[doc = " Represents the thread start object"]
@@ -517,4 +530,19 @@ unsafe impl ValueType for SignalDisposition {
 unsafe impl<M: MemorySize> ValueType for ProcSpawnFdOp<M> {
     #[inline]
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
+}
+
+#[cfg(test)]
+mod join_status_tests {
+    use super::*;
+
+    #[test]
+    fn an_exit_code_that_is_no_errno_reaches_the_parent_unchanged() {
+        // 79 is the last errno (Unknown); a shell's 127 for "command not found" is above it
+        for code in [0u16, 1, 2, 79, 80, 100, 126, 127, 128, 200, 255] {
+            let status = JoinStatus::exit_normal(ExitCode::from(code));
+            assert!(matches!(status.tag, JoinStatusType::ExitNormal));
+            assert_eq!(unsafe { status.u.exit_normal }, code, "exit code {code}");
+        }
+    }
 }
