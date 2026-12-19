@@ -13,10 +13,10 @@ pub mod rx_tx;
 #[cfg(feature = "remote")]
 pub mod server;
 pub mod tcp_pair;
-pub mod unix;
 #[cfg(feature = "tokio")]
 #[cfg(test)]
 mod tests;
+pub mod unix;
 
 #[cfg(feature = "remote")]
 pub use client::{RemoteNetworkingClient, RemoteNetworkingClientDriver};

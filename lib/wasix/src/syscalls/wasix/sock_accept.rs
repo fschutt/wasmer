@@ -100,7 +100,9 @@ pub fn sock_accept_v2<M: MemorySize>(
     let env = ctx.data();
     let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
     wasi_try_mem_ok!(ro_fd.write(&memory, fd));
-    let is_unix = wasi_try_ok!(__sock_actor(&mut ctx, fd, Rights::empty(), |s, _| Ok(s.is_unix())));
+    let is_unix = wasi_try_ok!(__sock_actor(&mut ctx, fd, Rights::empty(), |s, _| Ok(
+        s.is_unix()
+    )));
     let env = ctx.data();
     let memory = unsafe { env.memory_view(&ctx) };
     if is_unix {

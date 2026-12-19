@@ -105,8 +105,12 @@ pub fn sock_bind_path<M: MemorySize>(
         }
     }
 
-    wasi_try_ok!(__sock_actor(&mut ctx, sock, Rights::SOCK_BIND, move |s, _| s
-        .unix_bind(name)));
+    wasi_try_ok!(__sock_actor(
+        &mut ctx,
+        sock,
+        Rights::SOCK_BIND,
+        move |s, _| s.unix_bind(name)
+    ));
     Ok(Errno::Success)
 }
 
