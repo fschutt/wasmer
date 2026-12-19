@@ -133,6 +133,9 @@ pub fn spawn_exec_module(
 
     // Create the signaler
     let pid = env.pid();
+    // A new program in this process (exec): its libc registers its own
+    // signal callback, or it has none.
+    env.process.set_signal_callback(false);
 
     let join_handle = env.thread.join_handle();
     {

@@ -192,6 +192,11 @@ pub struct WasiProcessInner {
     /// which will be used to determine if the CPU should be
     /// throttled or not
     pub(super) backoff: WasiProcessCpuBackoff,
+    /// Whether the program has registered its signal callback
+    /// (`callback_signal`). A libc registers it when the program first
+    /// installs a disposition, so a process without it has no handler for
+    /// SIGCHLD; it is cleared when the process execs another program.
+    pub signal_callback: bool,
 }
 
 pub enum MaybeCheckpointResult<'a> {
@@ -447,6 +452,7 @@ impl WasiProcess {
                 disable_journaling_after_checkpoint: false,
                 stop_running_after_checkpoint: false,
                 backoff: WasiProcessCpuBackoff::new(max_cpu_backoff_time, max_cpu_cool_off_time),
+                signal_callback: false,
             }),
             Condvar::new(),
         ));
@@ -627,11 +633,21 @@ impl WasiProcess {
     /// `poll` for the signal never wakes. The signal goes to the parent's own
     /// thread, not through `signal_process`, which would forward it to the
     /// parent's children while the parent waits on them.
+    ///
+    /// A parent that has not registered a signal callback gets nothing: its
+    /// SIGCHLD disposition is the default, ignore, and waking it out of a
+    /// wait for an ignored signal broke `waitpid` (ticket FORKCHLD1: a
+    /// program that never called `sigaction` printed nothing, and the host
+    /// panicked rewinding the wait).
     pub fn signal_parent_child_exited(&self) {
         let Some(parent) = self.parent.as_ref().and_then(|parent| parent.upgrade()) else {
             return;
         };
         let inner = parent.0.lock().unwrap();
+        if !inner.signal_callback {
+            trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld) skipped: no signal callback");
+            return;
+        }
         let main_tid: WasiThreadId = inner.pid.raw().into();
         trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld)");
         wake_atomic_waiters(&inner, Signal::Sigchld);
@@ -642,6 +658,12 @@ impl WasiProcess {
         {
             thread.signal(Signal::Sigchld);
         }
+    }
+
+    /// Records whether the program has registered its signal callback
+    /// (see [`WasiProcessInner::signal_callback`]).
+    pub fn set_signal_callback(&self, registered: bool) {
+        self.inner.0.lock().unwrap().signal_callback = registered;
     }
 
     /// Registers the shared memory used by this process.

@@ -241,6 +241,9 @@ mod tests {
             .unwrap();
         assert_eq!(child.ppid(), parent.pid());
 
+        // The parent installed a disposition, so its libc registered the
+        // signal callback.
+        parent.set_signal_callback(true);
         child.signal_parent_child_exited();
         assert!(parent_main.as_thread().has_signal(&[Signal::Sigchld]));
         assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
@@ -248,6 +251,41 @@ mod tests {
         // A process the runtime started has no parent to tell.
         parent.signal_parent_child_exited();
         assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
+    }
+
+    /// A parent without a signal callback has SIGCHLD at its default,
+    /// ignore: a child's exit does not signal it (a program that never
+    /// called `sigaction` lost its `waitpid` to that signal, FORKCHLD1).
+    /// After an exec the new program starts without one.
+    #[test]
+    fn child_exit_without_a_parent_signal_callback_sends_nothing() {
+        use std::sync::Arc;
+        use wasmer_wasix_types::types::Signal;
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let layout = WasiMemoryLayout::default();
+        let parent = p.new_process(ModuleHash::random()).unwrap();
+        let parent_main = parent
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+        let mut child = p.new_process(ModuleHash::random()).unwrap();
+        child.parent = Some(Arc::downgrade(&parent.inner));
+        let _child_main = child
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+
+        child.signal_parent_child_exited();
+        assert!(!parent_main.as_thread().has_signal(&[Signal::Sigchld]));
+
+        // registered, then cleared as spawn_exec_module does for a new program
+        parent.set_signal_callback(true);
+        parent.set_signal_callback(false);
+        child.signal_parent_child_exited();
+        assert!(!parent_main.as_thread().has_signal(&[Signal::Sigchld]));
     }
 
     /// Simple test to ensure task limits are respected.

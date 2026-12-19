@@ -49,6 +49,8 @@ pub fn callback_signal<M: MemorySize>(
         .state
         .signal_handler_registered
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    // and for its parent: SIGCHLD is sent only to a process that has one
+    ctx.data().process.set_signal_callback(true);
 
     WasiEnv::do_pending_operations(&mut ctx)?;
 
