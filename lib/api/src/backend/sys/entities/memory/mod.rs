@@ -120,6 +120,72 @@ impl Memory {
         self.copy_with(store, |mem| mem.copy_on_write(scan))
     }
 
+    pub(crate) fn map_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+        object: Arc<wasmer_vm::MemObject>,
+        object_offset: u64,
+        sharing: wasmer_vm::Sharing,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .map_object(start, len, object, object_offset, sharing)
+    }
+
+    pub(crate) fn map_new_shared(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        let size = usize::try_from(len).map_err(|_| MemoryError::InvalidMemory {
+            reason: "the length does not fit the host".to_string(),
+        })?;
+        // Without a Unix host there are no objects to share.
+        let object = Arc::new(wasmer_vm::MemObject::new(size).map_err(|message| {
+            if cfg!(unix) {
+                MemoryError::Region(message)
+            } else {
+                MemoryError::UnsupportedOperation { message }
+            }
+        })?);
+        self.map_object(store, start, len, object, 0, wasmer_vm::Sharing::Shared)
+    }
+
+    pub(crate) fn unmap_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .unmap_object(start, len)
+    }
+
+    pub(crate) fn discard(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .discard(start, len)
+    }
+
+    pub(crate) fn object_at(
+        &self,
+        store: &impl AsStoreRef,
+        offset: u64,
+    ) -> Option<(Arc<wasmer_vm::MemObject>, u64, wasmer_vm::Sharing)> {
+        self.handle
+            .get(store.as_store_ref().objects().as_sys())
+            .object_at(offset)
+    }
+
     fn copy_with(
         &self,
         store: &impl AsStoreRef,
