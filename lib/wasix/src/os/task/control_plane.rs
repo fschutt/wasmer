@@ -73,6 +73,9 @@ struct State {
     /// Total number of active tasks (threads) across all processes.
     task_count: Arc<AtomicUsize>,
 
+    /// The listening AF_UNIX sockets of every process of this engine, by name.
+    unix_sockets: Arc<virtual_net::unix::UnixSocketRegistry>,
+
     /// Mutable state.
     mutable: RwLock<MutableState>,
 }
@@ -92,6 +95,7 @@ impl WasiControlPlane {
             state: Arc::new(State {
                 config,
                 task_count: Arc::new(AtomicUsize::new(0)),
+                unix_sockets: virtual_net::unix::UnixSocketRegistry::new(),
                 mutable: RwLock::new(MutableState {
                     process_seed: 0,
                     processes: Default::default(),
@@ -112,6 +116,11 @@ impl WasiControlPlane {
     /// Returns the configuration for this control plane
     pub(crate) fn config(&self) -> &ControlPlaneConfig {
         &self.state.config
+    }
+
+    /// The AF_UNIX listeners shared by the processes of this engine.
+    pub(crate) fn unix_sockets(&self) -> &Arc<virtual_net::unix::UnixSocketRegistry> {
+        &self.state.unix_sockets
     }
 
     /// Register a new task.
