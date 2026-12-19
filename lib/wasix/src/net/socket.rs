@@ -331,7 +331,9 @@ impl InodeSocket {
     ) -> Result<Option<InodeSocket>, Errno> {
         let inner = self.inner.protected.read().unwrap();
         let props = match &inner.kind {
-            InodeSocketKind::PreSocket { props, .. } if props.family == Addressfamily::Unix => props,
+            InodeSocketKind::PreSocket { props, .. } if props.family == Addressfamily::Unix => {
+                props
+            }
             InodeSocketKind::TcpStream { .. } => return Err(Errno::Isconn),
             _ => return Err(Errno::Inval),
         };

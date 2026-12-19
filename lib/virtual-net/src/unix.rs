@@ -13,9 +13,7 @@ use std::task::{Context, Poll};
 
 use crate::loopback::LoopbackTcpListener;
 use crate::tcp_pair::TcpSocketHalf;
-use crate::{
-    InterestHandler, NetworkError, VirtualIoSource, VirtualTcpListener, VirtualTcpSocket,
-};
+use crate::{InterestHandler, NetworkError, VirtualIoSource, VirtualTcpListener, VirtualTcpSocket};
 
 /// The IP address the in-memory halves carry; AF_UNIX sockets have none, and
 /// the engine reports their paths instead.
@@ -125,7 +123,10 @@ impl VirtualTcpListener for UnixListener {
         self.inner.try_accept()
     }
 
-    fn set_handler(&mut self, handler: Box<dyn InterestHandler + Send + Sync>) -> crate::Result<()> {
+    fn set_handler(
+        &mut self,
+        handler: Box<dyn InterestHandler + Send + Sync>,
+    ) -> crate::Result<()> {
         self.inner.set_handler(handler)
     }
 
@@ -151,7 +152,10 @@ mod tests {
     fn a_name_has_one_listener_until_it_closes() {
         let reg = UnixSocketRegistry::new();
         let l = reg.listen(b"/run/a.sock".to_vec()).unwrap();
-        assert!(matches!(reg.listen(b"/run/a.sock".to_vec()), Err(NetworkError::AddressInUse)));
+        assert!(matches!(
+            reg.listen(b"/run/a.sock".to_vec()),
+            Err(NetworkError::AddressInUse)
+        ));
         assert!(reg.is_listening(b"/run/a.sock"));
         drop(l);
         assert!(!reg.is_listening(b"/run/a.sock"));
@@ -161,7 +165,10 @@ mod tests {
     #[test]
     fn connecting_without_a_listener_is_refused() {
         let reg = UnixSocketRegistry::new();
-        assert!(matches!(reg.connect(b"/nowhere"), Err(NetworkError::ConnectionRefused)));
+        assert!(matches!(
+            reg.connect(b"/nowhere"),
+            Err(NetworkError::ConnectionRefused)
+        ));
     }
 
     #[test]
