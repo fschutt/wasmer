@@ -23,7 +23,7 @@ pub(crate) fn thread_sleep_internal<M: MemorySize + 'static>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     duration: Timestamp,
 ) -> Result<Errno, WasiError> {
-    if let Some(()) = unsafe { handle_rewind::<M, _>(&mut ctx) } {
+    if let Some(()) = unsafe { handle_rewind::<M, _>(&mut ctx) }? {
         return Ok(Errno::Success);
     }
 
