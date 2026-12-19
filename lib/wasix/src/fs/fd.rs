@@ -64,7 +64,7 @@ struct OfdFlock {
 impl OfdFlock {
     fn release(&self) {
         if let Some(table) = self.table.upgrade() {
-            table.flock_unlock(self.key, self.id);
+            table.flock_unlock(&self.key, self.id);
         }
     }
 }
@@ -73,10 +73,10 @@ impl OpenFileDescription {
     /// The owner id of this description for flock locks on `key` in
     /// `table`, made on first use. The id lives as long as the description,
     /// so the table never sees a stale owner.
-    pub(crate) fn flock_owner(&self, table: &Arc<FileLockTable>, key: FileKey) -> u64 {
+    pub(crate) fn flock_owner(&self, table: &Arc<FileLockTable>, key: &FileKey) -> u64 {
         let mut binding = self.flock.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(current) = binding.as_ref()
-            && current.key == key
+            && current.key == *key
             && std::ptr::eq(current.table.as_ptr(), Arc::as_ptr(table))
         {
             return current.id;
@@ -89,7 +89,7 @@ impl OpenFileDescription {
         let id = table.new_ofd_id();
         *binding = Some(OfdFlock {
             table: Arc::downgrade(table),
-            key,
+            key: key.clone(),
             id,
         });
         id

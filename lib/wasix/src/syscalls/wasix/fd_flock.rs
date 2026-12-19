@@ -58,9 +58,9 @@ pub fn fd_flock(
         ofd.flock_unlock();
         return Ok(Errno::Success);
     };
-    let owner = ofd.flock_owner(&table, key);
+    let owner = ofd.flock_owner(&table, &key);
 
-    match table.flock_try(key, owner, kind) {
+    match table.flock_try(&key, owner, kind) {
         Ok(()) => return Ok(Errno::Success),
         Err(Errno::Again) if !nonblocking => {}
         Err(errno) => return Ok(errno),
@@ -68,7 +68,7 @@ pub fn fd_flock(
 
     // Wait until the conflicting locks go away. A signal ends the wait with
     // EINTR and drops the request, which takes it out of the table.
-    let res = __asyncify(&mut ctx, None, table.flock_wait(key, owner, kind))?;
+    let res = __asyncify(&mut ctx, None, table.flock_wait(&key, owner, kind))?;
     drop(fd_entry);
     Ok(match res {
         Ok(()) => Errno::Success,
