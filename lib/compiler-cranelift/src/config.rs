@@ -18,7 +18,7 @@ use wasmer_compiler::{
     misc::{CompiledKind, function_kind_to_filename, save_assembly_to_file},
 };
 use wasmer_types::{
-    Features,
+    Features, UnwindImport,
     target::{Architecture, CpuFeature, Target},
 };
 
@@ -125,6 +125,8 @@ pub struct Cranelift {
     /// The middleware chain.
     pub(crate) middlewares: Vec<Arc<dyn ModuleMiddleware>>,
     pub(crate) callbacks: Option<CraneliftCallbacks>,
+    /// The imported functions that may start an unwind of the wasm stack.
+    pub(crate) unwind_imports: Vec<UnwindImport>,
 }
 
 impl Cranelift {
@@ -144,6 +146,7 @@ impl Cranelift {
             enable_perfmap: false,
             debugger: None,
             callbacks: None,
+            unwind_imports: vec![],
         }
     }
 
@@ -326,6 +329,37 @@ impl Cranelift {
         self.callbacks = callbacks;
         self
     }
+
+    /// Name the imported functions that may unwind the wasm stack.
+    ///
+    /// Cranelift adds code to the functions that can be on the stack when
+    /// one of these imports is called. The host can then take the frames of
+    /// these functions off the stack and put them back later. A module that
+    /// imports none of them is compiled as before.
+    pub fn unwind_imports(&mut self, mut imports: Vec<UnwindImport>) -> &mut Self {
+        // The order does not matter, so it must not change the compiler's id.
+        imports.sort();
+        imports.dedup();
+        self.unwind_imports = imports;
+        self
+    }
+
+    /// A hash of the unwind imports, the same for the same set of imports.
+    pub(crate) fn unwind_imports_hash(&self) -> u64 {
+        // FNV-1a.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut add = |bytes: &[u8]| {
+            for byte in bytes.iter().chain(&[0u8]) {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        for import in &self.unwind_imports {
+            add(import.module.as_bytes());
+            add(import.name.as_bytes());
+        }
+        hash
+    }
 }
 
 impl CompilerConfig for Cranelift {
@@ -359,6 +393,10 @@ impl CompilerConfig for Cranelift {
 
     fn canonicalize_nans(&mut self, enable: bool) {
         self.enable_nan_canonicalization = enable;
+    }
+
+    fn unwind_imports(&mut self, imports: Vec<UnwindImport>) {
+        Self::unwind_imports(self, imports);
     }
 
     /// Transform it into the compiler
