@@ -1214,6 +1214,10 @@ impl WasiEnv {
                     package: package.clone(),
                     entrypoint_cmd: Some(command.name().to_string()),
                 };
+                // By name first: a spawn of /bin/<name> finds it even when
+                // no file below can be written.
+                self.bin_factory
+                    .register_named_command(command.name(), binary.clone());
 
                 for directory in ["/bin", "/usr/bin"] {
                     let path = format!("{directory}/{}", command.name());

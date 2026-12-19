@@ -10,11 +10,13 @@ use std::{
 
 use anyhow::Context;
 use shared_buffer::OwnedBuffer;
-use virtual_fs::{AsyncReadExt, FileSystem};
+use virtual_fs::{AsyncReadExt, FileSystem, FsError};
 use wasmer::FunctionEnvMut;
 use wasmer_package::utils::from_bytes;
 
 mod binary_package;
+#[cfg(test)]
+mod command_fallback_test;
 mod exec;
 
 pub use self::{
@@ -39,6 +41,11 @@ pub struct BinFactory {
     pub(crate) commands: Commands,
     runtime: Arc<dyn Runtime + Send + Sync + 'static>,
     pub(crate) local: Arc<RwLock<HashMap<String, Option<CommandBinaryPackage>>>>,
+    /// The commands of every package in use, by command name. They are
+    /// registered whether or not their files in `/bin` and `/usr/bin` could be
+    /// written (a package mount at `/bin` hides them), so that a spawn of
+    /// `/bin/<name>` or `/usr/bin/<name>` with no file there still runs them.
+    named_commands: Arc<RwLock<HashMap<String, CommandBinaryPackage>>>,
 }
 
 impl BinFactory {
@@ -47,6 +54,7 @@ impl BinFactory {
             commands: Commands::new_with_builtins(runtime.clone()),
             runtime,
             local: Arc::new(RwLock::new(HashMap::new())),
+            named_commands: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -91,6 +99,39 @@ impl BinFactory {
     pub fn set_binary(&self, name: &str, binary: CommandBinaryPackage) {
         let mut cache = self.local.write().unwrap();
         cache.insert(name.to_string(), Some(binary));
+    }
+
+    /// Registers a package command under its name. A later package's command
+    /// of the same name replaces it, as its files in `/bin` would.
+    pub fn register_named_command(&self, name: &str, binary: CommandBinaryPackage) {
+        let mut commands = self.named_commands.write().unwrap();
+        commands.insert(name.to_string(), binary);
+    }
+
+    /// The package command registered under `name`.
+    pub fn named_command(&self, name: &str) -> Option<CommandBinaryPackage> {
+        self.named_commands.read().unwrap().get(name).cloned()
+    }
+
+    /// The registered command for `path` when it is `/bin/<name>` or
+    /// `/usr/bin/<name>` and the guest file system has no entry there. An
+    /// entry that exists but does not load is an error of its own, not a
+    /// reason to run something else.
+    fn named_command_for_missing_path(
+        &self,
+        path: &str,
+        env: &WasiEnv,
+    ) -> Option<CommandBinaryPackage> {
+        let name = path
+            .strip_prefix("/bin/")
+            .or_else(|| path.strip_prefix("/usr/bin/"))?;
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+            return None;
+        }
+        match env.state.fs.root_fs.metadata(Path::new(path)) {
+            Err(FsError::EntryNotFound) => self.named_command(name),
+            _ => None,
+        }
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -316,6 +357,10 @@ impl BinFactory {
                 })
             }
             Err(error) => {
+                if let Some(binary) = self.named_command_for_missing_path(path, env) {
+                    tracing::debug!(path, "No file; running the registered command");
+                    return Ok(Some(Executable::BinaryPackage(binary)));
+                }
                 tracing::debug!(path, error = &*error, "Unable to load executable");
                 Ok(None)
             }
