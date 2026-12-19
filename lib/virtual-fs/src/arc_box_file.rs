@@ -123,6 +123,10 @@ impl VirtualFile for ArcBoxFile {
         let inner = self.inner.lock().unwrap();
         inner.get_special_fd()
     }
+    #[cfg(unix)]
+    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        self.inner.lock().unwrap().host_fd()
+    }
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut inner = self.inner.lock().unwrap();
         let inner = Pin::new(inner.as_mut());
