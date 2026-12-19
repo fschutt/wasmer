@@ -68,6 +68,10 @@ impl FileSystem for PassthruFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.fs.new_open_options()
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        self.fs.lock_key_at(path)
+    }
 }
 
 #[cfg(test)]

@@ -131,6 +131,10 @@ where
         let mut inner = self.inner.lock().unwrap();
         inner.unlink()
     }
+    fn lock_key(&self) -> Option<crate::FileKey> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.lock_key()
+    }
     fn is_open(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.is_open()

@@ -84,4 +84,8 @@ impl FileSystem for TmpFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.fs.new_open_options()
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<crate::FileKey> {
+        self.fs.lock_key_at(path)
+    }
 }

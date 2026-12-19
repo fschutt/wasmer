@@ -774,6 +774,17 @@ impl FileSystem for MountFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
+
+    /// The key from the mounted filesystem that `metadata` asks. Synthetic
+    /// directories (a mount point's parents) have no key.
+    fn lock_key_at(&self, path: &Path) -> Option<crate::FileKey> {
+        let path = self.prepare_path(path).ok()?;
+        if let Some(node) = self.exact_node(&path) {
+            return node.fs.and_then(|fs| fs.lock_key_at(&node.source_path));
+        }
+        let resolved = self.resolve_mount(path)?;
+        resolved.fs.lock_key_at(&resolved.delegated_path)
+    }
 }
 
 #[derive(Debug)]

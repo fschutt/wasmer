@@ -664,6 +664,19 @@ impl crate::FileSystem for FileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<crate::FileKey> {
+        let guard = self.inner.read().ok()?;
+        match guard.inode_of(path).ok()? {
+            InodeResolution::Found(inode) => {
+                Some(crate::FileKey::virtual_file(&self.inner, inode as u64))
+            }
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.lock_key_at(path.as_path())
+            }
+        }
+    }
 }
 
 impl fmt::Debug for FileSystem {

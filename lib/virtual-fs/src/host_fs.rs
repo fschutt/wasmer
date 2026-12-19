@@ -1,6 +1,6 @@
 use crate::{
-    DirEntry, FileType, FsError, Metadata, OpenOptions, OpenOptionsConfig, ReadDir, Result,
-    VirtualFile,
+    DirEntry, FileKey, FileType, FsError, Metadata, OpenOptions, OpenOptionsConfig, ReadDir,
+    Result, VirtualFile,
 };
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
@@ -123,6 +123,19 @@ impl FileSystem {
     }
 }
 
+/// `(st_dev, st_ino)` of a host file. Other hosts have no stable pair in
+/// the standard library, so their files give no key.
+#[cfg(unix)]
+fn host_lock_key(metadata: &fs::Metadata) -> Option<FileKey> {
+    use std::os::unix::fs::MetadataExt;
+    Some(FileKey::host(metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn host_lock_key(_metadata: &fs::Metadata) -> Option<FileKey> {
+    None
+}
+
 impl crate::FileSystem for FileSystem {
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
         let path = self.prepare_path(path)?;
@@ -233,6 +246,11 @@ impl crate::FileSystem for FileSystem {
 
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
+    }
+
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        let path = self.prepare_path(path).ok()?;
+        host_lock_key(&fs::metadata(path).ok()?)
     }
 
     fn metadata(&self, path: &Path) -> Result<Metadata> {
@@ -445,6 +463,12 @@ impl VirtualFile for File {
 
     fn get_special_fd(&self) -> Option<u32> {
         None
+    }
+
+    /// fstat of the open file, never of the path: a renamed or unlinked
+    /// file that is still open keeps its key.
+    fn lock_key(&self) -> Option<FileKey> {
+        host_lock_key(&self.inner_std.metadata().ok()?)
     }
 
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
