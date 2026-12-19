@@ -801,9 +801,20 @@ impl WasiFs {
     }
 
     /// Sets the guest path of the program this process runs. It should be
-    /// absolute: `/proc/self/exe` points at it as given.
+    /// absolute. `.` and `..` are taken out (a spawn of `./main.wasm` in `/home`
+    /// arrives as `/home/./main.wasm`), so `/proc/self/exe` holds `/home/main.wasm`
+    /// as on Linux.
     pub fn set_exe_path(&self, path: impl Into<String>) {
-        *self.exe_path.write().unwrap() = Some(path.into());
+        let path = path.into();
+        let path = if path.starts_with('/') {
+            PosixPath::new(&path)
+                .normalize_virtual_symlink_key()
+                .as_str()
+                .to_string()
+        } else {
+            path
+        };
+        *self.exe_path.write().unwrap() = Some(path);
     }
 
     /// Replaces the program path, `None` included.
@@ -4353,6 +4364,10 @@ mod tests {
             program.stat.read().unwrap().st_filetype,
             Filetype::RegularFile
         );
+
+        // A path with `.` and `..` in it is stored without them.
+        wasi_fs.set_exe_path("/bin/./x/../sh");
+        assert_eq!(wasi_fs.exe_path().as_deref(), Some("/bin/sh"));
 
         // A fork keeps the path, and the program it loads next is its own.
         let child = wasi_fs.fork();
