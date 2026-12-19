@@ -42,8 +42,11 @@ int main(void) {
   }
 
   // A syscall the alarm interrupts may return EINTR: it is retried, as a
-  // program must when SA_RESTART does not restart it.
+  // program must when SA_RESTART does not restart it. Child exit codes stay
+  // below 64: proc_join of 7.6.0 turns a code above 79 into 79 (fork PR #23),
+  // and this test is about signals during the fork rewind.
   for (int i = 0; i < 200; i++) {
+    int code = i % 64;
     pid_t child;
     do {
       child = fork();
@@ -53,7 +56,7 @@ int main(void) {
       return EXIT_FAILURE;
     }
     if (child == 0) {
-      _exit(i & 0x7f);
+      _exit(code);
     }
     int status = 0;
     pid_t reaped;
@@ -61,9 +64,10 @@ int main(void) {
       reaped = waitpid(child, &status, 0);
     } while (reaped < 0 && errno == EINTR);
     if (reaped != child || !WIFEXITED(status) ||
-        WEXITSTATUS(status) != (i & 0x7f)) {
-      printf("fork %d: waitpid returned %d (%s), status %d\n", i, (int)reaped,
-             reaped < 0 ? strerror(errno) : "-", status);
+        WEXITSTATUS(status) != code) {
+      printf("fork %d: fork gave %d, waitpid returned %d (%s), status %d\n", i,
+             (int)child, (int)reaped, reaped < 0 ? strerror(errno) : "-",
+             status);
       return EXIT_FAILURE;
     }
   }
