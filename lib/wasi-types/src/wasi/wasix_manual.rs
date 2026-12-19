@@ -710,7 +710,8 @@ unsafe impl ValueType for Filestat2Ext {
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
 }
 
-/// The user and group a process runs as (`proc_credentials_get`).
+/// The user and group a process runs as: real, effective and saved ids, as
+/// `getresuid`/`getresgid` report them (`proc_credentials_get`).
 #[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
 #[repr(C)]
 pub struct Credentials {
@@ -718,6 +719,8 @@ pub struct Credentials {
     pub gid: u32,
     pub euid: u32,
     pub egid: u32,
+    pub suid: u32,
+    pub sgid: u32,
 }
 
 unsafe impl ValueType for Credentials {
@@ -768,12 +771,14 @@ mod identity_layout_tests {
     }
 
     #[test]
-    fn credentials_are_four_u32s() {
-        assert_eq!(size_of::<Credentials>(), 16);
+    fn credentials_are_six_u32s() {
+        assert_eq!(size_of::<Credentials>(), 24);
         assert_eq!(align_of::<Credentials>(), 4);
         assert_eq!(offset_of!(Credentials, uid), 0);
         assert_eq!(offset_of!(Credentials, gid), 4);
         assert_eq!(offset_of!(Credentials, euid), 8);
         assert_eq!(offset_of!(Credentials, egid), 12);
+        assert_eq!(offset_of!(Credentials, suid), 16);
+        assert_eq!(offset_of!(Credentials, sgid), 20);
     }
 }

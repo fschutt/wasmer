@@ -140,6 +140,8 @@ pub fn credentials_for(uid: u32, gid: u32) -> wasmer_wasix_types::wasi::Credenti
         gid,
         euid: uid,
         egid: gid,
+        suid: uid,
+        sgid: gid,
     }
 }
 
@@ -167,8 +169,15 @@ pub(crate) struct WasiState {
     /// Which signals the guest handles and which handlers have SA_RESTART, as its libc
     /// reported them through `proc_sigaction`.
     pub sigactions: Mutex<crate::os::task::signal::SigactionTable>,
-    /// The user and group the process runs as. Children inherit them.
-    pub credentials: wasmer_wasix_types::wasi::Credentials,
+    /// The real, effective and saved user and group ids of the process.
+    /// Children inherit them; `proc_credentials_set` changes them. Read them
+    /// with [`Self::credentials`].
+    pub credentials: Mutex<wasmer_wasix_types::wasi::Credentials>,
+    /// The user and group the instance started as. A host file of the
+    /// engine's own user shows these ids, as a Linux user namespace maps one
+    /// outside id to one inside; a later `proc_credentials_set` does not move
+    /// the mapping.
+    pub instance_ids: (u32, u32),
 
     // TODO: should not be here, since this requires active work to resolve.
     // State should only hold active runtime state that can be reproducibly re-created.
@@ -204,10 +213,38 @@ impl WasiState {
     }
 
     pub(crate) fn fs_create_dir<P: AsRef<Path>>(&self, path: P) -> Result<(), Errno> {
-        self.fs
-            .root_fs
-            .create_dir(path.as_ref())
-            .map_err(fs_error_into_wasi_err)
+        self.fs_create_dir_mode(path, None)
+    }
+
+    /// Creates a directory, with the permission bits `mode` when given, and
+    /// records the process's effective ids as its owner.
+    pub(crate) fn fs_create_dir_mode<P: AsRef<Path>>(
+        &self,
+        path: P,
+        mode: Option<u32>,
+    ) -> Result<(), Errno> {
+        let path = path.as_ref();
+        match mode {
+            Some(mode) => self.fs.root_fs.create_dir_mode(path, mode),
+            None => self.fs.root_fs.create_dir(path),
+        }
+        .map_err(fs_error_into_wasi_err)?;
+        self.record_creator(path);
+        Ok(())
+    }
+
+    /// Records the process's effective uid and gid as the owner of `path`,
+    /// which it has just created: what `stat` shows for it from then on, also
+    /// after a later `proc_credentials_set`. A file system that keeps no
+    /// owners shows the instance's ids instead.
+    pub(crate) fn record_creator(&self, path: &Path) {
+        let creds = self.credentials();
+        match self.fs.root_fs.set_owner(path, creds.euid, creds.egid) {
+            Ok(()) | Err(virtual_fs::FsError::Unsupported) => {}
+            Err(err) => {
+                tracing::debug!(path = %path.display(), %err, "the owner of a new file was not recorded")
+            }
+        }
     }
 
     pub(crate) fn fs_remove_dir<P: AsRef<Path>>(&self, path: P) -> Result<(), Errno> {
@@ -269,6 +306,19 @@ impl WasiState {
         Ok(ret)
     }
 
+    /// The real, effective and saved ids the process runs with now.
+    pub fn credentials(&self) -> wasmer_wasix_types::wasi::Credentials {
+        *self.credentials.lock().unwrap()
+    }
+
+    /// What `execve` does to the ids: the saved ids become the effective
+    /// ones.
+    pub(crate) fn exec_credentials(&self) {
+        let mut creds = self.credentials.lock().unwrap();
+        creds.suid = creds.euid;
+        creds.sgid = creds.egid;
+    }
+
     /// Forking the WasiState is used when either fork or vfork is called
     pub fn fork(&self) -> Self {
         WasiState {
@@ -284,7 +334,8 @@ impl WasiState {
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
             // A fork keeps its parent's handlers.
             sigactions: Mutex::new(*self.sigactions.lock().unwrap()),
-            credentials: self.credentials,
+            credentials: Mutex::new(self.credentials()),
+            instance_ids: self.instance_ids,
             preopen: self.preopen.clone(),
         }
     }

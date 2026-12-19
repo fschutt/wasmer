@@ -36,7 +36,7 @@ pub fn fd_filestat_get2<M: MemorySize>(
         let guard = fd_entry.inode.read();
         state
             .fs
-            .filestat_ext_for_kind(guard.deref(), &state.credentials)
+            .filestat_ext_for_kind(guard.deref(), state.instance_ids)
     };
     Span::current().record("ext", field::debug(&extra));
 
@@ -122,6 +122,6 @@ fn path_filestat_get2_internal(
     stat.st_ino = st_ino;
     let extra = state
         .fs
-        .filestat_ext_for_kind(guard.deref(), &state.credentials);
+        .filestat_ext_for_kind(guard.deref(), state.instance_ids);
     Ok((stat, extra))
 }

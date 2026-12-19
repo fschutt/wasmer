@@ -93,8 +93,8 @@ pub fn path_chmod<M: MemorySize>(
 /// Applies `mode` to the file behind `kind`, if the instance may: its owner,
 /// as the filestat shows it, is the effective user, or that user is root.
 fn chmod_kind(state: &WasiState, kind: &Kind, mode: u32) -> Result<(), Errno> {
-    let owner = state.fs.filestat_ext_for_kind(kind, &state.credentials).uid;
-    if !may_change_mode(owner, state.credentials.euid) {
+    let owner = state.fs.filestat_ext_for_kind(kind, state.instance_ids).uid;
+    if !may_change_mode(owner, state.credentials().euid) {
         return Err(Errno::Perm);
     }
     let result = match kind {

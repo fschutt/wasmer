@@ -1050,6 +1050,9 @@ impl WasiEnvBuilder {
             wasi_fs.has_unioned.lock().unwrap().insert(id.clone());
         }
 
+        let instance_ids = self
+            .identity
+            .unwrap_or((crate::state::DEFAULT_UID, crate::state::DEFAULT_GID));
         let state = WasiState {
             fs: wasi_fs,
             secret: rand::rng().random::<[u8; 32]>(),
@@ -1062,12 +1065,11 @@ impl WasiEnvBuilder {
             signals: std::sync::Mutex::new(self.signals.iter().map(|s| (s.sig, s.disp)).collect()),
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
             sigactions: Default::default(),
-            credentials: {
-                let (uid, gid) = self
-                    .identity
-                    .unwrap_or((crate::state::DEFAULT_UID, crate::state::DEFAULT_GID));
-                crate::state::credentials_for(uid, gid)
-            },
+            credentials: std::sync::Mutex::new(crate::state::credentials_for(
+                instance_ids.0,
+                instance_ids.1,
+            )),
+            instance_ids,
         };
 
         let runtime = self.runtime.unwrap_or_else(|| {
