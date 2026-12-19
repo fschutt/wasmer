@@ -21,6 +21,7 @@ pub mod wasm;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub(crate) mod engine_unwind;
 pub mod journal;
 pub mod wasi;
 pub mod wasix;

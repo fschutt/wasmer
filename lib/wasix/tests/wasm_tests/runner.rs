@@ -283,6 +283,8 @@ fn create_engine_for_wasm(wasm_bytes: &[u8], engine: Engine) -> wasmer::Engine {
             let mut config = wasmer::sys::Cranelift::default();
             config.experimental_artifact(cfg!(target_os = "linux"));
             config.num_threads(std::num::NonZero::new(1).unwrap());
+            // A module without asyncify forks with the engine's unwind support.
+            config.unwind_imports(wasmer_wasix::engine_unwind_imports());
             EngineBuilder::new(config)
         }
         #[cfg(feature = "llvm")]
