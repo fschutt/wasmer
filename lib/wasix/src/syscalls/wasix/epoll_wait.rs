@@ -146,11 +146,13 @@ pub fn epoll_wait<M: MemorySize + 'static>(
     // We use asyncify with a deep sleep to wait on new IO events
     let res = __asyncify_with_deep_sleep::<M, Result<Vec<(EpollFd, EpollType)>, Errno>, _>(
         ctx,
+        AfterHandler::Interrupt,
         Box::pin(trigger),
     )?;
-    if let AsyncifyAction::Finish(mut ctx, events) = res {
-        Ok(process_events(&ctx, events))
-    } else {
-        Ok(Errno::Success)
+    match res {
+        AsyncifyAction::Finish(ctx, events) => Ok(process_events(&ctx, events)),
+        // A signal handler ran before any event: epoll_wait gives EINTR.
+        AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
+        AsyncifyAction::Unwind => Ok(Errno::Success),
     }
 }

@@ -162,15 +162,24 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
 
     // We use asyncify on the poller and potentially go into deep sleep
     tracing::trace!("wait on {futex_idx}");
-    let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, Box::pin(poller))?;
-    if let AsyncifyAction::Finish(ctx, res) = res {
-        let mut env = ctx.data();
-        let memory = unsafe { env.memory_view(&ctx) };
-        if res {
-            wasi_try_mem_ok!(ret_woken.write(&memory, Bool::True));
-        } else {
-            wasi_try_mem_ok!(ret_woken.write(&memory, Bool::False));
+    let res = __asyncify_with_deep_sleep::<M, _, _>(
+        ctx,
+        AfterHandler::InterruptUnlessRestart,
+        Box::pin(poller),
+    )?;
+    match res {
+        AsyncifyAction::Finish(ctx, res) => {
+            let mut env = ctx.data();
+            let memory = unsafe { env.memory_view(&ctx) };
+            if res {
+                wasi_try_mem_ok!(ret_woken.write(&memory, Bool::True));
+            } else {
+                wasi_try_mem_ok!(ret_woken.write(&memory, Bool::False));
+            }
+            Ok(Errno::Success)
         }
+        // A signal handler ran: Linux's FUTEX_WAIT gives EINTR (ret_woken stays false).
+        AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
+        AsyncifyAction::Unwind => Ok(Errno::Success),
     }
-    Ok(Errno::Success)
 }

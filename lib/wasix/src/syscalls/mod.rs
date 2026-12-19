@@ -111,6 +111,7 @@ use self::{
 };
 pub(crate) use crate::os::task::{
     process::{WasiProcessId, WasiProcessWait},
+    signal::{AfterHandler, HandlerRun},
     thread::{WasiThread, WasiThreadId},
 };
 use crate::{
@@ -398,6 +399,14 @@ where
     block_on_with_timeout(&tasks, timeout, poller)
 }
 
+/// How a wait under [`AsyncifyPoller`] ended.
+enum Waited<T> {
+    /// The work finished with this value.
+    Done(T),
+    /// A guest signal handler ran first; the call returns EINTR.
+    Interrupted,
+}
+
 /// Future that will be polled by asyncify methods
 /// (the return value is what will be returned in rewind
 ///  or in the instant response)
@@ -410,16 +419,18 @@ where
 {
     ctx: &'b mut FunctionEnvMut<'c, WasiEnv>,
     work: &'a mut Pin<Box<Fut>>,
+    /// Whether a guest handler that ran ends the wait.
+    after: AfterHandler,
 }
 impl<T, Fut> Future for AsyncifyPoller<'_, '_, '_, T, Fut>
 where
     Fut: Future<Output = T> + Send + Sync + 'static,
 {
-    type Output = Result<T, WasiError>;
+    type Output = Result<Waited<T>, WasiError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Poll::Ready(res) = self.work.as_mut().poll(cx) {
-            return Poll::Ready(Ok(res));
+            return Poll::Ready(Ok(Waited::Done(res)));
         }
 
         if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
@@ -434,38 +445,20 @@ where
             }))));
         }
         if env.thread.has_signals_or_subscribe(cx.waker()) {
-            let has_exit = {
-                let signals = env.thread.signals().lock().unwrap();
-                signals
-                    .0
-                    .iter()
-                    .filter_map(|sig| {
-                        if *sig == Signal::Sigint
-                            || *sig == Signal::Sigquit
-                            || *sig == Signal::Sigkill
-                            || *sig == Signal::Sigabrt
-                        {
-                            Some(env.thread.set_or_get_exit_code_for_signal(*sig))
-                        } else {
-                            None
-                        }
-                    })
-                    .next()
-            };
-
+            // SIGKILL and a terminating signal without a handler end the process inside
+            // process_signals_and_exit. After a guest handler, the wait ends with EINTR or
+            // goes on by Linux's rule for the call (`after`); an ignored signal or a
+            // host-only wake-up keeps it waiting.
             return match WasiEnv::process_signals_and_exit(self.ctx) {
+                Ok(Ok(run)) if self.after.interrupts(run) => Poll::Ready(Ok(Waited::Interrupted)),
                 Ok(Ok(_)) => {
-                    if let Some(exit_code) = has_exit {
-                        Poll::Ready(Err(WasiError::Exit(exit_code)))
-                    } else {
-                        // Re-subscribe so we get woken up for further signals as well
-                        self.ctx.data().thread.signals_subscribe(cx.waker());
-                        // Retry after Sigwakeup drain: dl ops may have started after the check above.
-                        if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
-                            return Poll::Ready(Err(err));
-                        }
-                        Poll::Pending
+                    // Re-subscribe so we get woken up for further signals as well
+                    self.ctx.data().thread.signals_subscribe(cx.waker());
+                    // Retry after Sigwakeup drain: dl ops may have started after the check above.
+                    if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
+                        return Poll::Ready(Err(err));
                     }
+                    Poll::Pending
                 }
                 Ok(Err(err)) => Poll::Ready(Err(WasiError::Exit(ExitCode::from(err)))),
                 Err(err) => Poll::Ready(Err(err)),
@@ -482,6 +475,9 @@ pub enum AsyncifyAction<'a, R> {
     /// Indicates that asyncify should unwind by immediately exiting
     /// the current function
     Unwind,
+    /// A guest signal handler ran before the work finished. The caller has the ctx
+    /// again and returns EINTR (or waits again where POSIX restarts the call).
+    Interrupted(FunctionEnvMut<'a, WasiEnv>),
 }
 
 /// Exponentially increasing backoff of CPU usage
@@ -508,12 +504,10 @@ pub(crate) fn maybe_backoff<M: MemorySize>(
     // Determine if we need to do a backoff, if so lets do one
     if let Some(backoff) = env.process.acquire_cpu_backoff_token(env.tasks()) {
         tracing::trace!("exponential CPU backoff {:?}", backoff.backoff_time());
-        if let AsyncifyAction::Finish(mut ctx, _) =
-            __asyncify_with_deep_sleep::<M, _, _>(ctx, backoff)?
-        {
-            Ok(Ok(ctx))
-        } else {
-            Ok(Err(Errno::Success))
+        match __asyncify_with_deep_sleep::<M, _, _>(ctx, AfterHandler::Restart, backoff)? {
+            // A handler that ran during the backoff does not concern the call itself.
+            AsyncifyAction::Finish(ctx, _) | AsyncifyAction::Interrupted(ctx) => Ok(Ok(ctx)),
+            AsyncifyAction::Unwind => Ok(Err(Errno::Success)),
         }
     } else {
         Ok(Ok(ctx))
@@ -531,6 +525,7 @@ pub(crate) fn maybe_backoff<M: MemorySize>(
 ///
 pub(crate) fn __asyncify_with_deep_sleep<M: MemorySize, T, Fut>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
+    after: AfterHandler,
     work: Fut,
 ) -> Result<AsyncifyAction<'_, T>, WasiError>
 where
@@ -573,9 +568,12 @@ where
             res = AsyncifyPoller {
                 ctx: &mut ctx,
                 work: &mut trigger,
+                after,
             } => {
-                let result = res?;
-                AsyncifyAction::Finish(ctx, result)
+                match res? {
+                    Waited::Done(result) => AsyncifyAction::Finish(ctx, result),
+                    Waited::Interrupted => AsyncifyAction::Interrupted(ctx),
+                }
             },
             // Determines when and if we should go into a deep sleep
             _ = deep_sleep_wait => {
@@ -627,6 +625,85 @@ where
     Ok(block_on(work))
 }
 
+/// Like [`__asyncify_light`], for a blocking read, recv or accept that a signal may
+/// interrupt (on a pipe, socket or terminal; never on a regular file). A queued signal
+/// ends the wait with `Errno::Intr` and stays queued; the syscall then calls
+/// [`rerun_after_signals`], which runs it and tells whether the call goes on.
+///
+/// The work must not have consumed anything when it waits (a readv reads the iovecs
+/// after the first without blocking), so dropping it loses no data.
+pub(crate) fn __asyncify_light_until_signal<T, Fut>(env: &WasiEnv, work: Fut) -> WasiResult<T>
+where
+    Fut: Future<Output = Result<T, Errno>>,
+{
+    Ok(block_on_until_signal(env, work))
+}
+
+/// Blocks on `work` until it finishes or a signal is queued for this thread
+/// (`Errno::Intr`, the signal stays queued).
+fn block_on_until_signal<T, Fut>(env: &WasiEnv, work: Fut) -> Result<T, Errno>
+where
+    Fut: Future<Output = Result<T, Errno>>,
+{
+    struct UntilSignal<'a, Fut> {
+        env: &'a WasiEnv,
+        work: Pin<Box<Fut>>,
+    }
+    impl<T, Fut> Future for UntilSignal<'_, Fut>
+    where
+        Fut: Future<Output = Result<T, Errno>>,
+    {
+        type Output = Result<T, Errno>;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if let Poll::Ready(res) = self.work.as_mut().poll(cx) {
+                return Poll::Ready(res);
+            }
+            if self.env.thread.has_signals_or_subscribe(cx.waker()) {
+                return Poll::Ready(Err(Errno::Intr));
+            }
+            Poll::Pending
+        }
+    }
+    block_on(UntilSignal {
+        env,
+        work: Box::pin(work),
+    })
+}
+
+/// [`__asyncify_light_until_signal`] when `interruptible`, else [`__asyncify_light`].
+pub(crate) fn __asyncify_light_maybe_until_signal<T, Fut>(
+    env: &WasiEnv,
+    interruptible: bool,
+    work: Fut,
+) -> WasiResult<T>
+where
+    T: 'static,
+    Fut: Future<Output = Result<T, Errno>>,
+{
+    if interruptible {
+        __asyncify_light_until_signal(env, work)
+    } else {
+        __asyncify_light(env, None, work)
+    }
+}
+
+/// After a read, recv, accept or wait ended with EINTR: runs the queued signals and
+/// tells whether the call goes on (no handler ran, or every handler that ran has
+/// SA_RESTART) or returns EINTR. An EINTR with no signal queued is the host's own and
+/// is returned.
+pub(crate) fn rerun_after_signals(
+    ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+) -> Result<bool, WasiError> {
+    if !ctx.data().thread.has_signals() {
+        return Ok(false);
+    }
+    WasiEnv::do_pending_link_operations(ctx, false)?;
+    match WasiEnv::process_signals_and_exit(ctx)? {
+        Ok(run) => Ok(!AfterHandler::InterruptUnlessRestart.interrupts(run)),
+        Err(_) => Ok(false),
+    }
+}
+
 // This should be compiled away, it will simply wait forever however its never
 // used by itself, normally this is passed into asyncify which will still abort
 // the operating on timeouts, signals or other work due to a select! around the await
@@ -675,6 +752,35 @@ where
     // Block until the work is finished or until we
     // unload the thread using asyncify
     block_on(work)
+}
+
+/// Like [`__sock_asyncify`], for a blocking recv or accept that a signal may interrupt:
+/// a queued signal ends the wait with `Errno::Intr` and stays queued, and the syscall
+/// calls [`rerun_after_signals`]. The work must not have consumed anything when it waits.
+pub(crate) fn __sock_asyncify_until_signal<T, F, Fut>(
+    env: &WasiEnv,
+    sock: WasiFd,
+    rights: Rights,
+    actor: F,
+) -> Result<T, Errno>
+where
+    F: FnOnce(crate::net::socket::InodeSocket, Fd) -> Fut,
+    Fut: std::future::Future<Output = Result<T, Errno>>,
+{
+    let fd_entry = __sock_check_rights(env, sock, rights)?;
+    let work = {
+        let inode = fd_entry.inode.clone();
+        let mut guard = inode.write();
+        match guard.deref_mut() {
+            Kind::Socket { socket } => {
+                let socket = socket.clone();
+                drop(guard);
+                actor(socket, fd_entry)
+            }
+            _ => return Err(Errno::Notsock),
+        }
+    };
+    block_on_until_signal(env, work)
 }
 
 pub(crate) fn __sock_check_rights(
@@ -1570,6 +1676,9 @@ pub(crate) fn _prepare_wasi(
     envs: Option<Vec<(String, String)>>,
     signals: Option<Vec<SignalDisposition>>,
 ) {
+    // A new image starts without handlers: its libc reports its own (exec, spawn).
+    *wasi_env.state.sigactions.lock().unwrap() = Default::default();
+
     // Swap out the arguments with the new ones
     if let Some(args) = args {
         *wasi_env.state.args.lock().unwrap() = args;
