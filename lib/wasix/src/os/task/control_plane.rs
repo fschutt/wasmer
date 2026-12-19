@@ -217,6 +217,39 @@ mod tests {
 
     use super::*;
 
+    /// A child's exit sends SIGCHLD to its parent's main thread. libuv waits
+    /// for that signal in poll() before it reaps a child with waitpid.
+    #[test]
+    fn child_exit_sends_sigchld_to_the_parent() {
+        use std::sync::Arc;
+        use wasmer_wasix_types::types::Signal;
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let layout = WasiMemoryLayout::default();
+        let parent = p.new_process(ModuleHash::random()).unwrap();
+        let parent_main = parent
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+        let mut child = p.new_process(ModuleHash::random()).unwrap();
+        child.parent = Some(Arc::downgrade(&parent.inner));
+        let child_main = child
+            .new_thread(layout.clone(), ThreadStartType::MainThread)
+            .unwrap();
+        assert_eq!(child.ppid(), parent.pid());
+
+        child.signal_parent_child_exited();
+        assert!(parent_main.as_thread().has_signal(&[Signal::Sigchld]));
+        assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
+
+        // A process the runtime started has no parent to tell.
+        parent.signal_parent_child_exited();
+        assert!(!child_main.as_thread().has_signal(&[Signal::Sigchld]));
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {

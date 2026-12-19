@@ -9,7 +9,7 @@ use std::{
     convert::TryInto,
     ops::Range,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock, Weak,
+        Arc, Condvar, Mutex, MutexGuard, Weak,
         atomic::{AtomicU32, Ordering},
     },
     task::Waker,
@@ -94,8 +94,9 @@ pub struct WasiProcess {
     pub(crate) pid: WasiProcessId,
     /// Hash of the module that this process is using
     pub(crate) module_hash: ModuleHash,
-    /// List of all the children spawned from this thread
-    pub(crate) parent: Option<Weak<RwLock<WasiProcessInner>>>,
+    /// The process that forked or spawned this one (for `getppid` and
+    /// SIGCHLD); `None` for a process the runtime started.
+    pub(crate) parent: Option<Weak<(Mutex<WasiProcessInner>, Condvar)>>,
     /// The inner protected region of the process with a conditional
     /// variable that is used for coordination such as snapshots.
     pub(crate) inner: LockableWasiProcessInner,
@@ -504,7 +505,7 @@ impl WasiProcess {
         self.parent
             .iter()
             .filter_map(|parent| parent.upgrade())
-            .map(|parent| parent.read().unwrap().pid)
+            .map(|parent| parent.0.lock().unwrap().pid)
             .next()
             .unwrap_or(WasiProcessId(0))
     }
@@ -615,6 +616,29 @@ impl WasiProcess {
     /// Signals all the threads in this process
     pub fn signal_process(&self, signal: Signal) {
         signal_process_internal(&self.inner, signal);
+    }
+
+    /// Tells the parent that this process has exited: SIGCHLD to the parent's
+    /// main thread. POSIX parents (libuv, shells) learn of a child's exit this
+    /// way and then reap it with `waitpid`; without it a parent that waits in
+    /// `poll` for the signal never wakes. The signal goes to the parent's own
+    /// thread, not through `signal_process`, which would forward it to the
+    /// parent's children while the parent waits on them.
+    pub fn signal_parent_child_exited(&self) {
+        let Some(parent) = self.parent.as_ref().and_then(|parent| parent.upgrade()) else {
+            return;
+        };
+        let inner = parent.0.lock().unwrap();
+        let main_tid: WasiThreadId = inner.pid.raw().into();
+        trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld)");
+        wake_atomic_waiters(&inner, Signal::Sigchld);
+        if let Some(thread) = inner
+            .threads
+            .get(&main_tid)
+            .or_else(|| inner.threads.values().next())
+        {
+            thread.signal(Signal::Sigchld);
+        }
     }
 
     /// Registers the shared memory used by this process.
