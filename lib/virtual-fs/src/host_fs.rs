@@ -131,6 +131,14 @@ impl crate::FileSystem for FileSystem {
         Ok(host_root_relative_target(&self.root, target))
     }
 
+    #[cfg(unix)]
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.prepare_path(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))?;
+        Ok(())
+    }
+
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
         let path = self.prepare_path(path)?;
 
@@ -309,14 +317,26 @@ fn file_type_of(filetype: std::fs::FileType) -> FileType {
 
 /// The permission bits of a host file, or 0 where the host has none.
 #[cfg(unix)]
-fn mode_of(meta: &std::fs::Metadata) -> u32 {
+fn mode_of(meta: &std::fs::Metadata) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o7777
+    Some(meta.permissions().mode() & 0o7777)
 }
 
 #[cfg(not(unix))]
-fn mode_of(_meta: &std::fs::Metadata) -> u32 {
-    0
+fn mode_of(_meta: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// The owner (uid, gid) of a host file, where the host has one.
+#[cfg(unix)]
+fn owner_of(meta: &std::fs::Metadata) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.uid(), meta.gid()))
+}
+
+#[cfg(not(unix))]
+fn owner_of(_meta: &std::fs::Metadata) -> Option<(u32, u32)> {
+    None
 }
 
 impl TryInto<Metadata> for std::fs::Metadata {
@@ -339,6 +359,8 @@ impl TryInto<Metadata> for std::fs::Metadata {
                 .map_or(0, |time| time.as_nanos() as u64),
             len: self.len(),
             mode: mode_of(&self),
+            uid: owner_of(&self).map(|(uid, _)| uid),
+            gid: owner_of(&self).map(|(_, gid)| gid),
         })
     }
 }
@@ -1437,10 +1459,21 @@ mod tests {
         let host = temp.path().join("tool");
         std::fs::write(&host, b"#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o750)).unwrap();
-        assert_eq!(fs.metadata(Path::new("/tool")).unwrap().mode, 0o750);
+        assert_eq!(fs.metadata(Path::new("/tool")).unwrap().mode, Some(0o750));
 
         std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(fs.metadata(Path::new("/tool")).unwrap().mode, 0o640);
+        assert_eq!(fs.metadata(Path::new("/tool")).unwrap().mode, Some(0o640));
+
+        // A directory takes a chmod by path.
+        std::fs::create_dir(temp.path().join("dir")).unwrap();
+        fs.set_mode(Path::new("/dir"), 0o700).unwrap();
+        assert_eq!(fs.metadata(Path::new("/dir")).unwrap().mode, Some(0o700));
+
+        // And its owner: this process made it.
+        use std::os::unix::fs::MetadataExt;
+        let own = std::fs::metadata(&host).unwrap();
+        let md = fs.metadata(Path::new("/tool")).unwrap();
+        assert_eq!((md.uid, md.gid), (Some(own.uid()), Some(own.gid())));
     }
 
     #[tokio::test]

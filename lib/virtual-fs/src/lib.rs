@@ -94,6 +94,14 @@ pub use ops::{copy_reference, copy_reference_ext, create_dir_all, walk};
 
 pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn readlink(&self, path: &Path) -> Result<PathBuf>;
+
+    /// Sets the permission bits (`mode & 0o777`) of the file or directory at
+    /// `path`, as `chmod` does. A file system that keeps no modes answers
+    /// [`FsError::Unsupported`].
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        let _ = (path, mode);
+        Err(FsError::Unsupported)
+    }
     fn read_dir(&self, path: &Path) -> Result<ReadDir>;
     /// Lists the names and the types of the entries of a folder, and nothing else.
     ///
@@ -158,6 +166,10 @@ where
 
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
         (**self).readlink(path)
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        (**self).set_mode(path, mode)
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
@@ -762,9 +774,15 @@ pub struct Metadata {
     pub modified: u64,
     pub len: u64,
     /// Permission bits (`st_mode & 0o7777`) when the backend knows them.
-    /// 0 means unknown: the backend keeps no modes, and a caller falls
-    /// back to its own defaults.
-    pub mode: u32,
+    /// `None` means unknown: the backend keeps no modes, and a caller falls
+    /// back to its own defaults. `Some(0)` is a real mode of 0o000.
+    pub mode: Option<u32>,
+    /// The owner's user id on the backend, when it has one. Host files have
+    /// the host's ids; files the engine made itself (memory, packages) have
+    /// `None`, which a caller reads as its own user.
+    pub uid: Option<u32>,
+    /// The owner's group id on the backend, like [`Self::uid`].
+    pub gid: Option<u32>,
 }
 
 impl Metadata {

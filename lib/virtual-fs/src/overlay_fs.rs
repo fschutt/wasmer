@@ -308,6 +308,23 @@ where
         Err(FsError::EntryNotFound)
     }
 
+    fn set_mode(&self, path: &Path, mode: u32) -> crate::Result<()> {
+        if ops::is_white_out(path).is_some() || ops::has_white_out(&self.primary, path) {
+            return Err(FsError::EntryNotFound);
+        }
+        match self.primary.set_mode(path, mode) {
+            Err(e) if should_continue(e) => {}
+            other => return other,
+        }
+        // Only a read-only layer has it: changing it would need a copy up.
+        for fs in self.secondaries.filesystems() {
+            if fs.metadata(path).is_ok() {
+                return Err(FsError::PermissionDenied);
+            }
+        }
+        Err(FsError::EntryNotFound)
+    }
+
     fn read_dir(&self, path: &Path) -> Result<ReadDir, FsError> {
         let mut entries = Vec::new();
         let mut had_at_least_one_success = false;

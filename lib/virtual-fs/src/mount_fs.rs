@@ -212,7 +212,9 @@ impl MountFileSystem {
             created: ts,
             modified: ts,
             len: 0,
-            mode: 0,
+            mode: None,
+            uid: None,
+            gid: None,
         }
     }
 
@@ -560,6 +562,20 @@ impl FileSystem for MountFileSystem {
                 Some(resolved) => resolved.fs.readlink(&resolved.delegated_path),
                 None => Err(FsError::EntryNotFound),
             }
+        }
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        let path = self.prepare_path(path)?;
+        if let Some(node) = self.exact_node(&path)
+            && node.fs.is_none()
+        {
+            // A directory the mount table made up: it has no mode to change.
+            return Err(FsError::PermissionDenied);
+        }
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.set_mode(&resolved.delegated_path, mode),
+            None => Err(FsError::EntryNotFound),
         }
     }
 

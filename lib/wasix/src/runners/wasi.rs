@@ -25,6 +25,8 @@ use super::wasi_common::{
 #[derive(Debug, Default, Clone)]
 pub struct WasiRunner {
     wasi: CommonWasiOptions,
+    /// The user and group id the instance runs as.
+    identity: Option<(u32, u32)>,
     stdin: Option<ArcBoxFile>,
     stdout: Option<ArcBoxFile>,
     stderr: Option<ArcBoxFile>,
@@ -135,6 +137,13 @@ impl WasiRunner {
     }
 
     /// Override the directory the WASIX instance will start in.
+    /// Runs the instance as `uid`:`gid` (default 1000:1000); see
+    /// [`WasiEnvBuilder::set_identity`].
+    pub fn with_identity(&mut self, uid: u32, gid: u32) -> &mut Self {
+        self.identity = Some((uid, gid));
+        self
+    }
+
     pub fn with_current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         self.wasi.current_dir = Some(dir.into());
         self
@@ -297,6 +306,9 @@ impl WasiRunner {
         root_fs: Option<crate::fs::WasiFsRoot>,
     ) -> Result<WasiEnvBuilder, anyhow::Error> {
         let mut builder = WasiEnvBuilder::new(program_name);
+        if let Some((uid, gid)) = self.identity {
+            builder.set_identity(uid, gid);
+        }
 
         match runtime_or_engine {
             RuntimeOrEngine::Runtime(runtime) => {

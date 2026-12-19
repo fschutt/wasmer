@@ -185,7 +185,7 @@ impl VirtualFile for FileHandle {
         let mut fs = self.filesystem.inner.write().map_err(|_| FsError::Lock)?;
         match fs.storage.get_mut(self.inode) {
             Some(node) => {
-                node.metadata_mut().mode = mode & 0o777;
+                node.metadata_mut().mode = Some(mode & 0o777);
                 Ok(())
             }
             None => Err(FsError::UnknownError),
@@ -351,7 +351,9 @@ impl VirtualFile for FileHandle {
                         created: src.created_time(),
                         modified: src.last_modified(),
                         len: src.size(),
-                        mode: 0,
+                        mode: None,
+                        uid: None,
+                        gid: None,
                     };
 
                     *inode = Node::CustomFile(CustomFileNode {
@@ -385,7 +387,9 @@ impl VirtualFile for FileHandle {
                         created: 1,
                         modified: 1,
                         len: src.len() as u64,
-                        mode: 0,
+                        mode: None,
+                        uid: None,
+                        gid: None,
                     };
 
                     *inode = Node::ReadOnlyFile(ReadOnlyFileNode {
@@ -687,13 +691,13 @@ mod test_virtual_file {
             .create_new(true)
             .open(path!("/tool"))
             .expect("failed to create a new file");
-        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, 0);
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, None);
 
         assert!(matches!(file.set_mode(0o755), Ok(())), "setting a mode");
-        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, 0o755);
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, Some(0o755));
 
         assert!(matches!(file.set_mode(0o4640), Ok(())), "setting a mode");
-        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, 0o640);
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, Some(0o640));
     }
 
     #[tokio::test]

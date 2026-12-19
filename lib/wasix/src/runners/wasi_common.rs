@@ -950,11 +950,33 @@ mod tests {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            metadata.permissions().mode() & 0o7777
+                            Some(metadata.permissions().mode() & 0o7777)
                         }
                         #[cfg(not(unix))]
                         {
-                            0
+                            None
+                        }
+                    },
+                    uid: {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            Some(metadata.uid())
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            None
+                        }
+                    },
+                    gid: {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            Some(metadata.gid())
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            None
                         }
                     },
                 })

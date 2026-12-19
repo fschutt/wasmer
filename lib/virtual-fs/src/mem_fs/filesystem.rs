@@ -239,7 +239,9 @@ impl FileSystem {
                         created: time,
                         modified: time,
                         len: 0,
-                        mode: 0,
+                        mode: None,
+                        uid: None,
+                        gid: None,
                     }
                 },
             }));
@@ -301,7 +303,9 @@ impl FileSystem {
                     created: time,
                     modified: time,
                     len: source.as_os_str().len() as u64,
-                    mode: 0,
+                    mode: None,
+                    uid: None,
+                    gid: None,
                 }
             },
         }));
@@ -446,7 +450,9 @@ impl crate::FileSystem for FileSystem {
                         created: time,
                         modified: time,
                         len: 0,
-                        mode: 0,
+                        mode: None,
+                        uid: None,
+                        gid: None,
                     }
                 },
             }));
@@ -599,6 +605,21 @@ impl crate::FileSystem for FileSystem {
             InodeResolution::Redirect(fs, path) => {
                 drop(guard);
                 fs.metadata(path.as_path())
+            }
+        }
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        let mut guard = self.inner.write().map_err(|_| FsError::Lock)?;
+        match guard.inode_of(path)? {
+            InodeResolution::Found(inode) => {
+                let node = guard.storage.get_mut(inode).ok_or(FsError::UnknownError)?;
+                node.metadata_mut().mode = Some(mode & 0o777);
+                Ok(())
+            }
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.set_mode(path.as_path(), mode)
             }
         }
     }
@@ -1177,7 +1198,9 @@ impl Default for FileSystemInner {
                 created: time,
                 modified: time,
                 len: 0,
-                mode: 0,
+                mode: None,
+                uid: None,
+                gid: None,
             },
         }));
 
@@ -1737,16 +1760,18 @@ mod test_filesystem {
         let root_metadata = fs.metadata(path!("/"));
 
         assert!(matches!(
-            root_metadata,
-            Ok(Metadata {
-                ft: FileType { dir: true, .. },
-                accessed,
-                created,
-                modified,
-                len: 0,
-                mode: 0,
-            }) if accessed == created && created == modified && modified > 0
-        ));
+                    root_metadata,
+                    Ok(Metadata {
+                        ft: FileType { dir: true, .. },
+                        accessed,
+                        created,
+                        modified,
+                        len: 0,
+                        mode: None,
+        uid: None,
+        gid: None,
+                    }) if accessed == created && created == modified && modified > 0
+                ));
 
         assert_eq!(fs.create_dir(path!("/foo")), Ok(()));
 
@@ -1755,16 +1780,18 @@ mod test_filesystem {
         let foo_metadata = foo_metadata.unwrap();
 
         assert!(matches!(
-            foo_metadata,
-            Metadata {
-                ft: FileType { dir: true, .. },
-                accessed,
-                created,
-                modified,
-                len: 0,
-                mode: 0,
-            } if accessed == created && created == modified && modified > 0
-        ));
+                    foo_metadata,
+                    Metadata {
+                        ft: FileType { dir: true, .. },
+                        accessed,
+                        created,
+                        modified,
+                        len: 0,
+                        mode: None,
+        uid: None,
+        gid: None,
+                    } if accessed == created && created == modified && modified > 0
+                ));
 
         sleep(Duration::from_secs(3));
 
@@ -1772,36 +1799,40 @@ mod test_filesystem {
 
         assert!(
             matches!(
-                fs.metadata(path!("/bar")),
-                Ok(Metadata {
-                    ft: FileType { dir: true, .. },
-                    accessed,
-                    created,
-                    modified,
-                    len: 0,
-                    mode: 0,
-                }) if
-                    accessed == foo_metadata.accessed &&
-                    created == foo_metadata.created &&
-                    modified > foo_metadata.modified
-            ),
+                            fs.metadata(path!("/bar")),
+                            Ok(Metadata {
+                                ft: FileType { dir: true, .. },
+                                accessed,
+                                created,
+                                modified,
+                                len: 0,
+                                mode: None,
+            uid: None,
+            gid: None,
+                            }) if
+                                accessed == foo_metadata.accessed &&
+                                created == foo_metadata.created &&
+                                modified > foo_metadata.modified
+                        ),
             "the modified time is updated when file is renamed",
         );
         assert!(
             matches!(
-                fs.metadata(path!("/")),
-                Ok(Metadata {
-                    ft: FileType { dir: true, .. },
-                    accessed,
-                    created,
-                    modified,
-                    len: 0,
-                    mode: 0,
-                }) if
-                    accessed <= foo_metadata.accessed &&
-                    created <= foo_metadata.created &&
-                    modified > foo_metadata.modified
-            ),
+                            fs.metadata(path!("/")),
+                            Ok(Metadata {
+                                ft: FileType { dir: true, .. },
+                                accessed,
+                                created,
+                                modified,
+                                len: 0,
+                                mode: None,
+            uid: None,
+            gid: None,
+                            }) if
+                                accessed <= foo_metadata.accessed &&
+                                created <= foo_metadata.created &&
+                                modified > foo_metadata.modified
+                        ),
             "the modified time of the parent is updated when file is renamed \n{:?}\n{:?}",
             fs.metadata(path!("/")),
             foo_metadata,
