@@ -3,11 +3,15 @@
 // registered. The handler exits with 40 + signal, so the parent sees a normal exit with
 // that code, not a termination by the signal.
 //
-// A handler that only sets a flag and returns must end a blocking poll(-1) or
-// nanosleep with EINTR, as on Linux, also with SA_RESTART; the call must not go on
-// waiting. The parent sends the signal again every 50 ms, since one that lands before
-// the call starts is handled at its entry and does not interrupt it (Linux has the same
-// window). waitpid, read and accept follow SA_RESTART: signal/sigaction-restart.
+// A handler that only sets a flag and returns must end a blocking poll(-1) or a sleep
+// with EINTR, as on Linux, also with SA_RESTART; the call must not go on waiting. The
+// parent sends the signal again every 50 ms, since one that lands before the call starts
+// is handled at its entry and does not interrupt it (Linux has the same window).
+// waitpid, read and accept follow SA_RESTART: signal/sigaction-restart.
+//
+// The sleep calls poll_oneoff with one clock subscription, as nanosleep does, but
+// directly: clock_nanosleep in wasix-libc up to v2026-10-02.1 turns every poll_oneoff
+// error into ENOTSUP, so through the libc no sleep could end with EINTR.
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -18,8 +22,26 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <wasi/api.h>
 
 extern char **environ;
+
+// nanosleep as the engine sees it: one relative clock subscription to poll_oneoff.
+static int clock_sleep(__wasi_timestamp_t ns) {
+  __wasi_subscription_t sub;
+  memset(&sub, 0, sizeof sub);
+  sub.u.tag = __WASI_EVENTTYPE_CLOCK;
+  sub.u.u.clock.id = __WASI_CLOCKID_MONOTONIC;
+  sub.u.u.clock.timeout = ns;
+  __wasi_event_t ev;
+  __wasi_size_t n = 0;
+  __wasi_errno_t e = __wasi_poll_oneoff(&sub, &ev, 1, &n);
+  if (e != 0) {
+    errno = e;
+    return -1;
+  }
+  return 0;
+}
 
 static void on_signal(int sig) { _exit(40 + sig); }
 
@@ -44,8 +66,7 @@ static int flag_child(int sig, const char *how) {
     if (!strcmp(how, "poll")) {
       r = poll(&pfd, 1, -1);
     } else {
-      struct timespec ts = {1000, 0};
-      r = nanosleep(&ts, NULL);
+      r = clock_sleep(1000ull * 1000 * 1000 * 1000);
     }
     if (r == -1 && errno == EINTR && flagged == sig) break;
     if (r != -1 || errno != EINTR) return 5;
