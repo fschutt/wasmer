@@ -1,0 +1,60 @@
+WASIX proc_sigaction: the guest tells the engine which signals have a handler and which handlers restart
+Owner: WASIX-VM (engine, fschutt/wasmer #31 fix/wasix-exit-signal-status). Libc half: WASIX-LIBC.
+Status: agreed 2026-12-19 (main's decisions on WASIX-LIBC's three points: delivery-time flags, the reporting
+callback, the first-report rule). Ledger row L-WASIX-SARESTART.
+
+1. Why
+   Linux decides in the kernel whether a blocking call ends with EINTR after a signal handler ran:
+   - G1 restart always: resolve (getaddrinfo), proc_spawn, sock_send_file. (#28 makes __asyncify do this.)
+   - G2 EINTR after a handler, always, also with SA_RESTART: poll, select (poll_oneoff), epoll_wait,
+     nanosleep/sleep (thread_sleep, clock subscriptions).
+   - G3 EINTR unless the handler has SA_RESTART, then restart: waitpid (proc_join), read on pipes, sockets
+     and terminals (fd_read and fd_pread on them, sock_recv, sock_recv_from), sock_accept, futex_wait.
+     Writes are not interrupted: an engine pipe takes every write at once, and a blocked socket send
+     may already have handed part of its data to the host, which the engine cannot count back. A handler
+     runs when the send returns.
+   The engine calls the libc's one signal callback for every signal and cannot see sa_handler or sa_flags.
+   It cannot tell SIG_IGN or SIG_DFL (dispatched inside the libc) from a real handler, nor SA_RESTART.
+
+2. The call
+   proc_sigaction(sig: Signal (u8), flags: u32) -> Errno            (wasix_32v1 and wasix_64v1)
+     SIGACTION_HANDLER = 1   sa_handler/sa_sigaction is a function (not SIG_DFL, not SIG_IGN)
+     SIGACTION_RESTART = 2   SA_RESTART is set (only meaningful with HANDLER)
+     other bits: EINVAL.
+   - EINVAL when sig is 0, Sigwakeup or above 64, or when HANDLER is set for SIGKILL or SIGSTOP.
+   - Process-wide, like a disposition: all threads share it; fork copies it; exec and spawn start from the
+     table of section 4 (no report yet), and the libc of the new image reports again.
+   - The libc calls it from sigaction() and signal() whenever the disposition of `sig` changes, after its own
+     table is updated, with the new handler's flags. signal() in musl sets SA_RESTART, so it reports 1|2.
+
+3. Engine rule
+   For each delivered signal the engine takes the flags as they are at delivery, before it calls the guest
+   callback (SA_RESETHAND, or a handler that calls sigaction, changes them during the callback; Linux uses
+   the action at delivery).
+   - "a handler ran": with a reporting callback (see 3a) its return value; with a plain one, HANDLER of the
+     delivery-time flags.
+   - "restart": RESTART of the delivery-time flags, for every signal whose handler ran.
+   G2 ends with EINTR when a handler ran. G3 ends with EINTR when a handler ran without RESTART, and waits
+   again otherwise. G1 always waits again. A signal without a handler never ends a call (its default action
+   either ignores it or ends the process).
+3a. The reporting callback (optional)
+   The callback that callback_signal names may be `int (int sig)` in place of `void (int sig)`. It returns 1
+   when a handler ran and 0 when none did (the signal is blocked by sigprocmask and only marked pending,
+   SIG_IGN, or SIG_DFL with an action that does not end the process). The engine looks the export up as
+   (i32) -> i32 first and as (i32) -> () second. Linux never interrupts a call for a blocked signal; the
+   reporting form gives that. With the plain form a blocked signal that has a handler interrupts.
+
+4. Until the first call (stock libc, or a module that never reports)
+   Until a process makes its first proc_sigaction call, every signal counts as HANDLER|RESTART: G2 calls end
+   with EINTR after any delivered signal, G3 calls restart (as 7.6.0 behaved for waitpid and read). From the
+   first call on, a signal that was never reported has no handler, so the libc reports only real changes
+   (no report of every signal at startup).
+   No runtime fallback in the libc: wasm imports cannot be weak, so proc_sigaction goes only into the
+   engine-gated libc line. The stock line keeps the defaults of this section.
+
+5. Tests
+   Engine: fixture signal/sigaction-restart (calls proc_sigaction directly, so any libc works): pipe read
+   and waitpid EINTR without RESTART and complete with it; poll EINTR either way; a signal reported without
+   HANDLER interrupts nothing; EINVAL for an unknown flag and a SIGKILL handler. process/kill-handled-signal:
+   poll and nanosleep EINTR after a flag handler. Unit tests os::task::signal::sigaction_tests.
+   TOOLS-FAN's signal/sigalrm-restart-matrix covers the same through sigaction() once the libc reports.
