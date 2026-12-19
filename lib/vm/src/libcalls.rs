@@ -40,7 +40,7 @@
 use std::{ffi::c_void, panic};
 mod eh;
 
-use crate::trap::{Trap, TrapCode, raise_lib_trap};
+use crate::trap::{Trap, TrapCode, raise_lib_trap, raise_user_trap};
 use crate::vmcontext::VMContext;
 use crate::{
     InternalStoreHandle,
@@ -721,6 +721,67 @@ pub unsafe extern "C-unwind" fn wasmer_vm_exception_into_exnref(exception: *mut 
         let exnref = eh::read_exnref(exception);
         eh::delete_exception(exception);
         exnref
+    }
+}
+
+/// Saves one frame while the wasm stack unwinds.
+///
+/// `ident` names the function, see `wasmer_types::unwind_frame_ident`. The low
+/// half of `site_and_size` is the index of the call site in the function, the
+/// high half the size of the payload in bytes. `flags` holds the
+/// `UNWIND_FRAME_FLAG_*` bits.
+///
+/// Returns the address of the frame. The caller writes the payload behind the
+/// frame's header.
+///
+/// # Safety
+///
+/// `vmctx` must be dereferenceable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmer_vm_unwind_push(
+    vmctx: *mut VMContext,
+    ident: u64,
+    site_and_size: u64,
+    flags: u64,
+) -> *mut u8 {
+    unsafe {
+        let instance = (*vmctx).instance_mut();
+        let state = instance.context_mut().unwind_state_mut();
+        let site = site_and_size as u32;
+        let payload_size = (site_and_size >> 32) as u32;
+        match state.push_frame(ident, site, payload_size, flags as u32) {
+            Ok(frame) => frame.as_ptr(),
+            Err(err) => {
+                state.reset();
+                raise_user_trap(Box::new(err))
+            }
+        }
+    }
+}
+
+/// Takes one frame back while the wasm stack rewinds.
+///
+/// `ident` names the function that asks for its frame. The frame on top of
+/// the saved stack must be of that function.
+///
+/// Returns the address of the frame. It stays readable until the next call
+/// of this function or the end of the rewind.
+///
+/// # Safety
+///
+/// `vmctx` must be dereferenceable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wasmer_vm_rewind_pop(vmctx: *mut VMContext, ident: u64) -> *mut u8 {
+    unsafe {
+        let instance = (*vmctx).instance_mut();
+        let state = instance.context_mut().unwind_state_mut();
+        match state.pop_frame(ident) {
+            Ok(frame) => frame.as_ptr(),
+            Err(err) => {
+                state.reset();
+                raise_user_trap(Box::new(err))
+            }
+        }
     }
 }
 

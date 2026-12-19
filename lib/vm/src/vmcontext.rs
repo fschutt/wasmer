@@ -805,6 +805,10 @@ impl VMBuiltinFunctionsArray {
             wasmer_vm_read_exnref as *const () as usize;
         ptrs[VMBuiltinFunctionIndex::get_imported_exception_into_exnref_index().index() as usize] =
             wasmer_vm_exception_into_exnref as *const () as usize;
+        ptrs[VMBuiltinFunctionIndex::get_imported_unwind_push_index().index() as usize] =
+            wasmer_vm_unwind_push as *const () as usize;
+        ptrs[VMBuiltinFunctionIndex::get_imported_rewind_pop_index().index() as usize] =
+            wasmer_vm_rewind_pop as *const () as usize;
 
         debug_assert!(ptrs.iter().cloned().all(|p| p != 0));
 
