@@ -125,6 +125,29 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
 
     // If the ID is maximum then it means wait for any of the children
     let pid = match option_pid {
+        // `waitpid(-1, WNOHANG)`: a child that finished already, else
+        // nothing at once (libc returns 0 for a pid tag of Some with a
+        // status of Nothing), as on Linux.
+        None if flags.contains(JoinFlags::NON_BLOCKING) => {
+            let process = ctx.data().process.clone();
+            return match process.try_join_any_child() {
+                Ok(Some((pid, exit_code))) => {
+                    tracing::trace!(%pid, %exit_code, "non-blocking child join");
+                    ret_result(ctx, JoinStatusResult::ExitNormal(pid, exit_code))
+                }
+                Ok(None) => {
+                    wasi_try_mem_ok!(pid_ptr.write(
+                        &memory,
+                        OptionPid {
+                            tag: OptionTag::Some,
+                            pid: 0,
+                        }
+                    ));
+                    ret_result(ctx, JoinStatusResult::Nothing)
+                }
+                Err(errno) => ret_result(ctx, JoinStatusResult::Err(errno)),
+            };
+        }
         None => {
             let mut process = ctx.data_mut().process.clone();
 
