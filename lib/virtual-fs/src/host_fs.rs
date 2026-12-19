@@ -1,15 +1,16 @@
 use crate::{
-    DirEntry, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig, ReadDir,
-    Result, VirtualFile,
+    DirEntry, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig, Owner,
+    ReadDir, Result, VirtualFile,
 };
 use bytes::{Buf, Bytes};
 use futures::future::BoxFuture;
+use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs as tfs;
@@ -20,6 +21,10 @@ use tokio::runtime::Handle;
 pub struct FileSystem {
     handle: Handle,
     root: PathBuf,
+    /// Owners the guest recorded with `set_owner`, by host device and inode:
+    /// an engine without privileges cannot chown, and the key follows the file
+    /// through renames and hard links. Clones share the table.
+    owners: Arc<RwLock<HashMap<(u64, u64), (u32, u32)>>>,
 }
 
 #[allow(dead_code)]
@@ -101,7 +106,11 @@ impl FileSystem {
     pub fn new(handle: Handle, root: impl Into<PathBuf>) -> Result<Self> {
         let root = canonicalize(&root.into())?;
 
-        Ok(FileSystem { handle, root })
+        Ok(FileSystem {
+            handle,
+            root,
+            owners: Default::default(),
+        })
     }
 
     fn prepare_path(&self, path: &Path) -> Result<PathBuf> {
@@ -121,6 +130,54 @@ impl FileSystem {
         debug_assert!(path.starts_with(&self.root));
         Ok(path)
     }
+
+    /// `md` (made from `host`) with the owner the guest recorded, if any.
+    fn with_recorded_owner(&self, host: &fs::Metadata, mut md: Metadata) -> Metadata {
+        if let Some(key) = file_key(host)
+            && let Some(&(uid, gid)) = self.owners.read().unwrap().get(&key)
+        {
+            md.owner = Some(Owner::Guest { uid, gid });
+        }
+        md
+    }
+
+    fn host_metadata(&self, host: fs::Metadata) -> Result<Metadata> {
+        let md = host.clone().try_into()?;
+        Ok(self.with_recorded_owner(&host, md))
+    }
+
+    /// Forgets the owner recorded for `host` once its last link goes, so a
+    /// reused inode does not inherit it.
+    fn forget_owner_if_last_link(&self, host: &fs::Metadata) {
+        if link_count(host) <= 1
+            && let Some(key) = file_key(host)
+        {
+            self.owners.write().unwrap().remove(&key);
+        }
+    }
+}
+
+/// The host's (device, inode) of a file, where the host has them.
+#[cfg(unix)]
+fn file_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_key(_meta: &fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(unix)]
+fn link_count(meta: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink()
+}
+
+#[cfg(not(unix))]
+fn link_count(_meta: &fs::Metadata) -> u64 {
+    1
 }
 
 impl crate::FileSystem for FileSystem {
@@ -135,7 +192,29 @@ impl crate::FileSystem for FileSystem {
     fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let path = self.prepare_path(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o777))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o1777))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
+        let path = self.prepare_path(path)?;
+        let key = file_key(&fs::symlink_metadata(path)?).ok_or(FsError::Unsupported)?;
+        self.owners.write().unwrap().insert(key, (uid, gid));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = self.prepare_path(path)?;
+        if path.parent().is_none() {
+            return Err(FsError::BaseNotDirectory);
+        }
+        // The host's umask can only take bits away, so the directory never
+        // shows more than `mode`; the chmod then gives it exactly `mode`.
+        fs::DirBuilder::new().mode(mode & 0o777).create(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o1777))?;
         Ok(())
     }
 
@@ -155,10 +234,11 @@ impl crate::FileSystem for FileSystem {
                 let path = Path::new("/").join(path);
 
                 let metadata = fs::symlink_metadata(entry.path())?;
+                let converted = metadata.clone().try_into()?;
 
                 Ok(DirEntry {
                     path,
-                    metadata: Ok(metadata.try_into()?),
+                    metadata: Ok(self.with_recorded_owner(&metadata, converted)),
                 })
             })
             .collect::<std::result::Result<Vec<DirEntry>, io::Error>>()
@@ -210,7 +290,12 @@ impl crate::FileSystem for FileSystem {
         {
             return Err(FsError::DirectoryNotEmpty);
         }
-        fs::remove_dir(path).map_err(Into::into)
+        let host = fs::symlink_metadata(&path).ok();
+        fs::remove_dir(&path)?;
+        if let Some(host) = host {
+            self.forget_owner_if_last_link(&host);
+        }
+        Ok(())
     }
 
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> BoxFuture<'a, Result<()>> {
@@ -262,7 +347,12 @@ impl crate::FileSystem for FileSystem {
             return Err(FsError::BaseNotDirectory);
         }
 
-        fs::remove_file(path).map_err(Into::into)
+        let host = fs::symlink_metadata(&path).ok();
+        fs::remove_file(&path)?;
+        if let Some(host) = host {
+            self.forget_owner_if_last_link(&host);
+        }
+        Ok(())
     }
 
     fn new_open_options(&self) -> OpenOptions<'_> {
@@ -272,17 +362,13 @@ impl crate::FileSystem for FileSystem {
     fn metadata(&self, path: &Path) -> Result<Metadata> {
         let path = self.prepare_path(path)?;
 
-        fs::metadata(path)
-            .and_then(TryInto::try_into)
-            .map_err(Into::into)
+        self.host_metadata(fs::metadata(path)?)
     }
 
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata> {
         let path = self.prepare_path(path)?;
 
-        fs::symlink_metadata(path)
-            .and_then(TryInto::try_into)
-            .map_err(Into::into)
+        self.host_metadata(fs::symlink_metadata(path)?)
     }
 }
 
@@ -359,8 +445,7 @@ impl TryInto<Metadata> for std::fs::Metadata {
                 .map_or(0, |time| time.as_nanos() as u64),
             len: self.len(),
             mode: mode_of(&self),
-            uid: owner_of(&self).map(|(uid, _)| uid),
-            gid: owner_of(&self).map(|(_, gid)| gid),
+            owner: owner_of(&self).map(|(uid, gid)| Owner::Host { uid, gid }),
         })
     }
 }
@@ -390,19 +475,33 @@ impl crate::FileOpener for FileSystem {
             .create_new(conf.create_new())
             .create(conf.create())
             .append(append)
-            .truncate(conf.truncate())
-            .open(&path)
-            .map_err(Into::into)
-            .map(|file| {
-                Box::new(File::new(
-                    self.handle.clone(),
-                    file,
-                    path.to_owned(),
-                    read,
-                    write,
-                    append,
-                )) as Box<dyn VirtualFile + Send + Sync + 'static>
-            })
+            .truncate(conf.truncate());
+        // A create mode applies only when this open surely creates the file
+        // (create_new); with plain create an existing file keeps its mode.
+        #[cfg(unix)]
+        let create_mode = conf.mode.filter(|_| conf.create_new());
+        #[cfg(unix)]
+        if let Some(mode) = create_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(mode & 0o777);
+        }
+        let file = oo.open(&path)?;
+        // The host's umask may have taken bits away; give it exactly `mode`.
+        #[cfg(unix)]
+        if let Some(mode) = create_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o1777))?;
+        }
+        Ok(file).map(|file| {
+            Box::new(File::new(
+                self.handle.clone(),
+                file,
+                path.to_owned(),
+                read,
+                write,
+                append,
+            )) as Box<dyn VirtualFile + Send + Sync + 'static>
+        })
     }
 }
 
@@ -565,7 +664,7 @@ impl VirtualFile for File {
     fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         self.inner_std
-            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            .set_permissions(fs::Permissions::from_mode(mode & 0o1777))
             .map_err(Into::into)
     }
 
@@ -1095,6 +1194,7 @@ mod tests {
     use super::FileSystem;
     use crate::FileSystem as FileSystemTrait;
     use crate::FsError;
+    use crate::Owner;
     use std::path::Path;
 
     /// `list_dir` gives the names and types that `read_dir` gives, and a link is a link.
@@ -1473,7 +1573,77 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         let own = std::fs::metadata(&host).unwrap();
         let md = fs.metadata(Path::new("/tool")).unwrap();
-        assert_eq!((md.uid, md.gid), (Some(own.uid()), Some(own.gid())));
+        assert_eq!(
+            md.owner,
+            Some(Owner::Host {
+                uid: own.uid(),
+                gid: own.gid()
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recorded_owner_follows_the_file_and_goes_with_its_last_link() {
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        std::fs::write(temp.path().join("made"), b"x").unwrap();
+
+        fs.set_owner(Path::new("/made"), 0, 0).unwrap();
+        let guest = Some(Owner::Guest { uid: 0, gid: 0 });
+        assert_eq!(fs.metadata(Path::new("/made")).unwrap().owner, guest);
+
+        // A rename and a hard link keep it; read_dir shows it too.
+        fs.rename(Path::new("/made"), Path::new("/moved"))
+            .await
+            .unwrap();
+        fs.hard_link(Path::new("/moved"), Path::new("/link"))
+            .unwrap();
+        assert_eq!(fs.metadata(Path::new("/link")).unwrap().owner, guest);
+        let listed = fs.read_dir(Path::new("/")).unwrap();
+        let owners: Vec<_> = listed.map(|e| e.unwrap().metadata.unwrap().owner).collect();
+        assert_eq!(owners, vec![guest, guest]);
+
+        // Removing one link keeps it for the other; removing the last forgets it.
+        fs.remove_file(Path::new("/moved")).unwrap();
+        assert_eq!(fs.metadata(Path::new("/link")).unwrap().owner, guest);
+        fs.remove_file(Path::new("/link")).unwrap();
+        assert!(fs.owners.read().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_create_mode_is_exact_and_only_for_a_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        // 0o666 would lose bits to a 022 umask; the engine gives it exactly.
+        let mut conf = fs.new_open_options().get_config();
+        conf.write = true;
+        conf.create_new = true;
+        conf.mode = Some(0o666);
+        drop(crate::FileOpener::open(&fs, Path::new("/new"), &conf).unwrap());
+        assert_eq!(fs.metadata(Path::new("/new")).unwrap().mode, Some(0o666));
+
+        // An existing file keeps its mode under plain create.
+        std::fs::set_permissions(
+            temp.path().join("new"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        conf.create_new = false;
+        conf.create = true;
+        conf.mode = Some(0o644);
+        drop(crate::FileOpener::open(&fs, Path::new("/new"), &conf).unwrap());
+        assert_eq!(fs.metadata(Path::new("/new")).unwrap().mode, Some(0o600));
+
+        // A directory, with the sticky bit.
+        fs.create_dir_mode(Path::new("/shared"), 0o1777).unwrap();
+        assert_eq!(
+            fs.metadata(Path::new("/shared")).unwrap().mode,
+            Some(0o1777)
+        );
     }
 
     #[tokio::test]

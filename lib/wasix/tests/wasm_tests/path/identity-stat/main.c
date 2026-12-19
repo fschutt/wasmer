@@ -15,7 +15,7 @@
 
 #define IMPORT(name) __attribute__((import_module("wasix_32v1"), import_name(#name)))
 typedef struct { uint32_t mode, uid, gid, valid; } ext_t;
-typedef struct { uint32_t uid, gid, euid, egid; } creds_t;
+typedef struct { uint32_t uid, gid, euid, egid, suid, sgid; } creds_t;
 IMPORT(proc_credentials_get) int wx_creds(creds_t *ret);
 IMPORT(fd_filestat_get2) int wx_fstat(int fd, uint64_t *filestat, ext_t *ext);
 IMPORT(fd_chmod) int wx_chmod(int fd, uint32_t mode);

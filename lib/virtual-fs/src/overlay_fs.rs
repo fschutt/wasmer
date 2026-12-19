@@ -273,6 +273,46 @@ where
     }
 }
 
+impl<P, S> OverlayFileSystem<P, S>
+where
+    P: FileSystem + Send + 'static,
+    S: for<'a> FileSystems<'a> + Send + Sync + 'static,
+    for<'a> <<S as FileSystems<'a>>::Iter as IntoIterator>::IntoIter: Send,
+{
+    /// `create_dir`, or `create_dir_mode` when `mode` is given.
+    fn create_dir_with(&self, path: &Path, mode: Option<u32>) -> Result<(), FsError> {
+        // You can not create directories that use the whiteout prefix
+        if ops::is_white_out(path).is_some() {
+            return Err(FsError::InvalidInput);
+        }
+
+        // It could be the case that the directory was earlier hidden in the secondaries
+        // by a whiteout file, hence we need to make sure those are cleared out.
+        ops::remove_white_out(self.primary.as_ref(), path);
+
+        // Make sure the parent tree is in place on the primary, this is to cover the
+        // scenario where the secondaries has a parent structure that is not yet in the
+        // primary and the primary needs it to create a sub-directory
+        if let Some(parent) = path.parent()
+            && self.read_dir(parent).is_ok()
+        {
+            ops::create_dir_all(&self.primary, parent).ok();
+        }
+
+        // Create the directory in the primary
+        let created = match mode {
+            Some(mode) => self.primary.create_dir_mode(path, mode),
+            None => self.primary.create_dir(path),
+        };
+        match created {
+            Err(e) if should_continue(e) => {}
+            other => return other,
+        }
+
+        self.permission_error_or_not_found(path)
+    }
+}
+
 impl<P, S> FileSystem for OverlayFileSystem<P, S>
 where
     P: FileSystem + Send + 'static,
@@ -381,31 +421,28 @@ where
     }
 
     fn create_dir(&self, path: &Path) -> Result<(), FsError> {
-        // You can not create directories that use the whiteout prefix
-        if ops::is_white_out(path).is_some() {
-            return Err(FsError::InvalidInput);
+        self.create_dir_with(path, None)
+    }
+
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<(), FsError> {
+        self.create_dir_with(path, Some(mode))
+    }
+
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> crate::Result<()> {
+        if ops::is_white_out(path).is_some() || ops::has_white_out(&self.primary, path) {
+            return Err(FsError::EntryNotFound);
         }
-
-        // It could be the case that the directory was earlier hidden in the secondaries
-        // by a whiteout file, hence we need to make sure those are cleared out.
-        ops::remove_white_out(self.primary.as_ref(), path);
-
-        // Make sure the parent tree is in place on the primary, this is to cover the
-        // scenario where the secondaries has a parent structure that is not yet in the
-        // primary and the primary needs it to create a sub-directory
-        if let Some(parent) = path.parent()
-            && self.read_dir(parent).is_ok()
-        {
-            ops::create_dir_all(&self.primary, parent).ok();
-        }
-
-        // Create the directory in the primary
-        match self.primary.create_dir(path) {
+        match self.primary.set_owner(path, uid, gid) {
             Err(e) if should_continue(e) => {}
             other => return other,
         }
-
-        self.permission_error_or_not_found(path)
+        // Only a read-only layer has it: changing it would need a copy up.
+        for fs in self.secondaries.filesystems() {
+            if fs.metadata(path).is_ok() {
+                return Err(FsError::PermissionDenied);
+            }
+        }
+        Err(FsError::EntryNotFound)
     }
 
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<(), FsError> {

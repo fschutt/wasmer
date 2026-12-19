@@ -1536,6 +1536,9 @@ pub(crate) fn _prepare_wasi(
         *wasi_env.state.args.lock().unwrap() = args;
     }
 
+    // A new program image: the saved ids become the effective ones.
+    wasi_env.state.exec_credentials();
+
     // Update the env vars
     if let Some(envs) = envs {
         let mut guard = wasi_env.state.envs.lock().unwrap();

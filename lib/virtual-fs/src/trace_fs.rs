@@ -49,6 +49,14 @@ where
         self.0.set_mode(path, mode)
     }
 
+    fn set_owner(&self, path: &std::path::Path, uid: u32, gid: u32) -> crate::Result<()> {
+        self.0.set_owner(path, uid, gid)
+    }
+
+    fn create_dir_mode(&self, path: &std::path::Path, mode: u32) -> crate::Result<()> {
+        self.0.create_dir_mode(path, mode)
+    }
+
     #[tracing::instrument(level = "trace", skip(self), err)]
     fn read_dir(&self, path: &std::path::Path) -> crate::Result<crate::ReadDir> {
         self.0.read_dir(path)

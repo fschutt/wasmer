@@ -50,8 +50,7 @@ impl FileSystem {
                             modified: time,
                             len: file_len,
                             mode: None,
-                            uid: None,
-                            gid: None,
+                            owner: None,
                         }
                     },
                     lifecycle: Arc::default(),
@@ -114,8 +113,7 @@ impl FileSystem {
                             modified: time,
                             len: 0,
                             mode: None,
-                            uid: None,
-                            gid: None,
+                            owner: None,
                         }
                     }
                 };
@@ -203,8 +201,7 @@ impl FileSystem {
                                 modified: time,
                                 len: 0,
                                 mode: None,
-                                uid: None,
-                                gid: None,
+                                owner: None,
                             }
                         },
                     }));
@@ -277,8 +274,7 @@ impl FileSystem {
                     modified: time,
                     len: 0,
                     mode: None,
-                    uid: None,
-                    gid: None,
+                    owner: None,
                 }
             },
             lifecycle: Arc::default(),
@@ -527,9 +523,8 @@ impl crate::FileOpener for FileSystem {
                         created: time,
                         modified: time,
                         len: 0,
-                        mode: None,
-                        uid: None,
-                        gid: None,
+                        mode: conf.mode.map(|mode| mode & 0o1777),
+                        owner: None,
                     }
                 };
                 let inode_of_file = fs.storage.vacant_entry().key();

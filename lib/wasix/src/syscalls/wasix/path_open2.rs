@@ -29,6 +29,37 @@ use crate::syscalls::*;
 /// - `Errno::Access`, `Errno::Badf`, `Errno::Fault`, `Errno::Fbig?`, `Errno::Inval`, `Errno::Io`, `Errno::Loop`, `Errno::Mfile`, `Errno::Nametoolong?`, `Errno::Nfile`, `Errno::Noent`, `Errno::Notdir`, `Errno::Rofs`, and `Errno::Notcapable`
 #[instrument(level = "trace", skip_all, fields(%dirfd, path = field::Empty, follow_symlinks = field::Empty, ret_fd = field::Empty), ret)]
 pub fn path_open2<M: MemorySize>(
+    ctx: FunctionEnvMut<'_, WasiEnv>,
+    dirfd: WasiFd,
+    dirflags: LookupFlags,
+    path: WasmPtr<u8, M>,
+    path_len: M::Offset,
+    o_flags: Oflags,
+    fs_rights_base: Rights,
+    fs_rights_inheriting: Rights,
+    fs_flags: Fdflags,
+    fd_flags: Fdflagsext,
+    fd: WasmPtr<WasiFd, M>,
+) -> Result<Errno, WasiError> {
+    path_open_syscall(
+        ctx,
+        dirfd,
+        dirflags,
+        path,
+        path_len,
+        o_flags,
+        fs_rights_base,
+        fs_rights_inheriting,
+        fs_flags,
+        fd_flags,
+        None,
+        fd,
+    )
+}
+
+/// `path_open2`, and `path_open3` with a `create_mode`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn path_open_syscall<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     dirfd: WasiFd,
     dirflags: LookupFlags,
@@ -39,6 +70,7 @@ pub fn path_open2<M: MemorySize>(
     fs_rights_inheriting: Rights,
     fs_flags: Fdflags,
     fd_flags: Fdflagsext,
+    create_mode: Option<u32>,
     fd: WasmPtr<WasiFd, M>,
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
@@ -68,7 +100,7 @@ pub fn path_open2<M: MemorySize>(
     let path_string = unsafe { get_input_str_ok!(&memory, path, path_len) };
     Span::current().record("path", path_string.as_str());
 
-    let out_fd = wasi_try_ok!(path_open_internal(
+    let out_fd = wasi_try_ok!(path_open_internal_mode(
         ctx.data(),
         dirfd,
         dirflags,
@@ -79,6 +111,7 @@ pub fn path_open2<M: MemorySize>(
         fs_flags,
         fd_flags,
         None,
+        create_mode,
     )?);
     let env = ctx.data();
 
@@ -167,6 +200,37 @@ pub(crate) fn path_open_internal(
     fd_flags: Fdflagsext,
     with_fd: Option<WasiFd>,
 ) -> Result<Result<WasiFd, Errno>, WasiError> {
+    path_open_internal_mode(
+        env,
+        dirfd,
+        dirflags,
+        path,
+        o_flags,
+        fs_rights_base,
+        fs_rights_inheriting,
+        fs_flags,
+        fd_flags,
+        with_fd,
+        None,
+    )
+}
+
+/// [`path_open_internal`], giving a file this call creates the permission
+/// bits `create_mode` (`path_open3`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn path_open_internal_mode(
+    env: &WasiEnv,
+    dirfd: WasiFd,
+    dirflags: LookupFlags,
+    path: &str,
+    o_flags: Oflags,
+    fs_rights_base: Rights,
+    fs_rights_inheriting: Rights,
+    fs_flags: Fdflags,
+    fd_flags: Fdflagsext,
+    with_fd: Option<WasiFd>,
+    create_mode: Option<u32>,
+) -> Result<Result<WasiFd, Errno>, WasiError> {
     path_open_internal_with_symlink_depth(
         env,
         dirfd,
@@ -178,6 +242,7 @@ pub(crate) fn path_open_internal(
         fs_flags,
         fd_flags,
         with_fd,
+        create_mode,
         0,
     )
 }
@@ -194,6 +259,7 @@ fn path_open_internal_with_symlink_depth(
     fs_flags: Fdflags,
     fd_flags: Fdflagsext,
     with_fd: Option<WasiFd>,
+    create_mode: Option<u32>,
     symlink_depth: u32,
 ) -> Result<Result<WasiFd, Errno>, WasiError> {
     fn implied_fd_rights(has_read_access: bool, has_write_access: bool) -> Rights {
@@ -313,6 +379,7 @@ fn path_open_internal_with_symlink_depth(
                 create: create_permission,
                 append: append_permission,
                 truncate: truncate_permission,
+                mode: None,
             }
         }
         Err(_) => virtual_fs::OpenOptionsConfig {
@@ -322,6 +389,7 @@ fn path_open_internal_with_symlink_depth(
             create_new: o_flags.contains(Oflags::CREATE) && o_flags.contains(Oflags::EXCL),
             create: o_flags.contains(Oflags::CREATE),
             truncate: o_flags.contains(Oflags::TRUNC),
+            mode: None,
         },
     };
 
@@ -334,6 +402,7 @@ fn path_open_internal_with_symlink_depth(
         create: true,
         append: true,
         truncate: true,
+        mode: None,
     };
 
     let minimum_rights = target_rights.minimum_rights(&parent_rights);
@@ -409,6 +478,7 @@ fn path_open_internal_with_symlink_depth(
                     fs_flags,
                     fd_flags,
                     with_fd,
+                    create_mode,
                     next_symlink_depth,
                 );
             }
@@ -539,7 +609,11 @@ fn path_open_internal_with_symlink_depth(
                 ))
             }
             Kind::Dir { .. } => {
-                if fs_rights_base.contains(Rights::FD_WRITE) {
+                // As on Linux: a directory cannot be opened for writing, nor
+                // with O_CREAT unless O_DIRECTORY says a directory is meant.
+                if fs_rights_base.contains(Rights::FD_WRITE)
+                    || (o_flags.contains(Oflags::CREATE) && !o_flags.contains(Oflags::DIRECTORY))
+                {
                     return Ok(Err(Errno::Isdir));
                 }
                 drop(guard);
@@ -646,6 +720,7 @@ fn path_open_internal_with_symlink_depth(
                         fs_flags,
                         fd_flags,
                         with_fd,
+                        create_mode,
                         next_symlink_depth,
                     );
                 }
@@ -675,6 +750,7 @@ fn path_open_internal_with_symlink_depth(
                 .append(minimum_rights.append)
                 .write(minimum_rights.write)
                 .create_new(true)
+                .create_mode(create_mode)
                 .get_config();
             let shared_config = virtual_fs::OpenOptionsConfig {
                 read: true,
@@ -708,6 +784,8 @@ fn path_open_internal_with_symlink_depth(
                     return Ok(Err(err));
                 }
             };
+
+            state.record_creator(&new_file_host_path);
 
             let new_inode = {
                 let kind = Kind::File {

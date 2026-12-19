@@ -159,6 +159,52 @@ impl MountFileSystem {
         };
     }
 
+    /// `create_dir`, or `create_dir_mode` when `mode` is given.
+    fn create_dir_with(&self, path: &Path, mode: Option<u32>) -> Result<()> {
+        let path = self.prepare_path(path)?;
+
+        if path.as_os_str().is_empty() {
+            return Ok(());
+        }
+
+        if let Some(node) = self.exact_node(&path) {
+            return if let Some(fs) = node.fs {
+                let result = match mode {
+                    Some(mode) => fs.create_dir_mode(Path::new("/"), mode),
+                    None => fs.create_dir(Path::new("/")),
+                };
+
+                match result {
+                    Ok(()) | Err(FsError::AlreadyExists) => Ok(()),
+                    Err(error) if Self::should_fallback_to_synthetic_dir(&error) => Ok(()),
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.back_synthetic_dirs(&Self::path_components(&path));
+                Ok(())
+            };
+        }
+
+        self.back_synthetic_parents(&path);
+        match self.resolve_mount(path) {
+            Some(resolved) => {
+                let result = match mode {
+                    Some(mode) => resolved.fs.create_dir_mode(&resolved.delegated_path, mode),
+                    None => resolved.fs.create_dir(&resolved.delegated_path),
+                };
+
+                if let Err(error) = result
+                    && error == FsError::AlreadyExists
+                {
+                    return Ok(());
+                }
+
+                result
+            }
+            None => Err(FsError::EntryNotFound),
+        }
+    }
+
     fn prepare_path(&self, path: &Path) -> Result<PathBuf> {
         let mut normalized = PathBuf::new();
 
@@ -213,8 +259,7 @@ impl MountFileSystem {
             modified: ts,
             len: 0,
             mode: None,
-            uid: None,
-            gid: None,
+            owner: None,
         }
     }
 
@@ -614,40 +659,23 @@ impl FileSystem for MountFileSystem {
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
+        self.create_dir_with(path, None)
+    }
+
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        self.create_dir_with(path, Some(mode))
+    }
+
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
         let path = self.prepare_path(path)?;
-
-        if path.as_os_str().is_empty() {
-            return Ok(());
+        if let Some(node) = self.exact_node(&path)
+            && node.fs.is_none()
+        {
+            // A directory the mount table made up: nobody made it.
+            return Err(FsError::PermissionDenied);
         }
-
-        if let Some(node) = self.exact_node(&path) {
-            return if let Some(fs) = node.fs {
-                let result = fs.create_dir(Path::new("/"));
-
-                match result {
-                    Ok(()) | Err(FsError::AlreadyExists) => Ok(()),
-                    Err(error) if Self::should_fallback_to_synthetic_dir(&error) => Ok(()),
-                    Err(error) => Err(error),
-                }
-            } else {
-                self.back_synthetic_dirs(&Self::path_components(&path));
-                Ok(())
-            };
-        }
-
-        self.back_synthetic_parents(&path);
         match self.resolve_mount(path) {
-            Some(resolved) => {
-                let result = resolved.fs.create_dir(&resolved.delegated_path);
-
-                if let Err(error) = result
-                    && error == FsError::AlreadyExists
-                {
-                    return Ok(());
-                }
-
-                result
-            }
+            Some(resolved) => resolved.fs.set_owner(&resolved.delegated_path, uid, gid),
             None => Err(FsError::EntryNotFound),
         }
     }
@@ -1134,6 +1162,7 @@ mod tests {
                 create: true,
                 append: false,
                 truncate: false,
+                mode: None,
             },
         )
         .unwrap();
@@ -1147,6 +1176,7 @@ mod tests {
                 create: true,
                 append: false,
                 truncate: false,
+                mode: None,
             },
         )
         .unwrap();

@@ -95,12 +95,32 @@ pub use ops::{copy_reference, copy_reference_ext, create_dir_all, walk};
 pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn readlink(&self, path: &Path) -> Result<PathBuf>;
 
-    /// Sets the permission bits (`mode & 0o777`) of the file or directory at
-    /// `path`, as `chmod` does. A file system that keeps no modes answers
+    /// Sets the permission bits (`mode & 0o1777`: rwx for owner, group and
+    /// other, and the sticky bit) of the file or directory at `path`, as
+    /// `chmod` does. A file system that keeps no modes answers
     /// [`FsError::Unsupported`].
     fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
         let _ = (path, mode);
         Err(FsError::Unsupported)
+    }
+    /// Records `uid`:`gid` as the owner of the file or directory at `path`,
+    /// in the ids of the guest that made it. [`Metadata::owner`] reports it
+    /// from then on as [`Owner::Guest`]. A file system that keeps no owners
+    /// answers [`FsError::Unsupported`].
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
+        let _ = (path, uid, gid);
+        Err(FsError::Unsupported)
+    }
+    /// Creates a directory with the permission bits `mode & 0o1777`, as
+    /// `mkdir(path, mode)` does: the directory never shows another mode. The
+    /// default creates it and then sets the mode, so a file system that keeps
+    /// modes overrides it; one that keeps none just creates the directory.
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        self.create_dir(path)?;
+        match self.set_mode(path, mode) {
+            Err(FsError::Unsupported) => Ok(()),
+            other => other,
+        }
     }
     fn read_dir(&self, path: &Path) -> Result<ReadDir>;
     /// Lists the names and the types of the entries of a folder, and nothing else.
@@ -172,6 +192,14 @@ where
         (**self).set_mode(path, mode)
     }
 
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
+        (**self).set_owner(path, uid, gid)
+    }
+
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        (**self).create_dir_mode(path, mode)
+    }
+
     fn create_dir(&self, path: &Path) -> Result<()> {
         (**self).create_dir(path)
     }
@@ -225,6 +253,10 @@ pub struct OpenOptionsConfig {
     pub create: bool,
     pub append: bool,
     pub truncate: bool,
+    /// The permission bits (`& 0o1777`) a file gets when this open creates
+    /// it; `None` leaves them to the file system. A file that already exists
+    /// keeps its mode.
+    pub mode: Option<u32>,
 }
 
 impl OpenOptionsConfig {
@@ -237,6 +269,7 @@ impl OpenOptionsConfig {
             create: parent_rights.create && self.create,
             append: parent_rights.append && self.append,
             truncate: parent_rights.truncate && self.truncate,
+            mode: self.mode,
         }
     }
 
@@ -274,6 +307,7 @@ impl OpenOptionsConfig {
             create,
             append,
             truncate,
+            mode: _,
         } = *self;
         append || write || create || create_new || truncate
     }
@@ -301,6 +335,7 @@ impl<'a> OpenOptions<'a> {
                 create: false,
                 append: false,
                 truncate: false,
+                mode: None,
             },
         }
     }
@@ -312,6 +347,12 @@ impl<'a> OpenOptions<'a> {
     /// Use an existing [`OpenOptionsConfig`] to configure this [`OpenOptions`].
     pub fn options(&mut self, options: OpenOptionsConfig) -> &mut Self {
         self.conf = options;
+        self
+    }
+
+    /// Sets the permission bits a file gets if this open creates it.
+    pub fn create_mode(&mut self, mode: Option<u32>) -> &mut Self {
+        self.conf.mode = mode;
         self
     }
 
@@ -437,9 +478,9 @@ pub trait VirtualFile:
     /// the extra bytes will be allocated and zeroed
     fn set_len(&mut self, new_size: u64) -> Result<()>;
 
-    /// Change the permission bits of the file (`fchmod`). Only the nine bits
-    /// rwx for owner, group and other are applied; setuid, setgid and sticky
-    /// are left out. The default says no: only a file of the host filesystem
+    /// Change the permission bits of the file (`fchmod`). The bits rwx for
+    /// owner, group and other and the sticky bit (0o1777) are applied; setuid
+    /// and setgid are left out. The default says no: only a file of the host filesystem
     /// has permission bits to change.
     fn set_mode(&mut self, _mode: u32) -> Result<()> {
         Err(FsError::Unsupported)
@@ -777,12 +818,21 @@ pub struct Metadata {
     /// `None` means unknown: the backend keeps no modes, and a caller falls
     /// back to its own defaults. `Some(0)` is a real mode of 0o000.
     pub mode: Option<u32>,
-    /// The owner's user id on the backend, when it has one. Host files have
-    /// the host's ids; files the engine made itself (memory, packages) have
-    /// `None`, which a caller reads as its own user.
-    pub uid: Option<u32>,
-    /// The owner's group id on the backend, like [`Self::uid`].
-    pub gid: Option<u32>,
+    /// The owner, when the backend has one. `None` for files the engine made
+    /// itself without a recorded owner (memory, packages), which a caller
+    /// reads as its own user.
+    pub owner: Option<Owner>,
+}
+
+/// Who owns a file, in the id space the backend has it in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// The host's user and group ids (a host file nobody recorded an owner
+    /// for).
+    Host { uid: u32, gid: u32 },
+    /// The ids of the guest that made the file, recorded with
+    /// [`FileSystem::set_owner`].
+    Guest { uid: u32, gid: u32 },
 }
 
 impl Metadata {
