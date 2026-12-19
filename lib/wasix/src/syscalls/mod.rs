@@ -636,17 +636,17 @@ pub(crate) fn __asyncify_light_until_signal<T, Fut>(env: &WasiEnv, work: Fut) ->
 where
     Fut: Future<Output = Result<T, Errno>>,
 {
-    Ok(block_on_until_signal(env, work))
+    Ok(block_on_until_signal(&env.thread, work))
 }
 
 /// Blocks on `work` until it finishes or a signal is queued for this thread
 /// (`Errno::Intr`, the signal stays queued).
-fn block_on_until_signal<T, Fut>(env: &WasiEnv, work: Fut) -> Result<T, Errno>
+fn block_on_until_signal<T, Fut>(thread: &WasiThread, work: Fut) -> Result<T, Errno>
 where
     Fut: Future<Output = Result<T, Errno>>,
 {
     struct UntilSignal<'a, Fut> {
-        env: &'a WasiEnv,
+        thread: &'a WasiThread,
         work: Pin<Box<Fut>>,
     }
     impl<T, Fut> Future for UntilSignal<'_, Fut>
@@ -658,14 +658,14 @@ where
             if let Poll::Ready(res) = self.work.as_mut().poll(cx) {
                 return Poll::Ready(res);
             }
-            if self.env.thread.has_signals_or_subscribe(cx.waker()) {
+            if self.thread.has_signals_or_subscribe(cx.waker()) {
                 return Poll::Ready(Err(Errno::Intr));
             }
             Poll::Pending
         }
     }
     block_on(UntilSignal {
-        env,
+        thread,
         work: Box::pin(work),
     })
 }
@@ -699,8 +699,80 @@ pub(crate) fn rerun_after_signals(
     }
     WasiEnv::do_pending_link_operations(ctx, false)?;
     match WasiEnv::process_signals_and_exit(ctx)? {
-        Ok(run) => Ok(!AfterHandler::InterruptUnlessRestart.interrupts(run)),
+        Ok(run) => Ok(runs_again(run, ctx.data().thread.has_signals())),
         Err(_) => Ok(false),
+    }
+}
+
+/// Whether a read, recv or accept runs again after its signals were processed: with
+/// no handler, or with SA_RESTART on every handler that ran. Never when no handler ran
+/// and signals are still queued (process_signals leaves them for a pending rewind):
+/// the next wait would end at once, and the call would spin. Each rerun thus follows
+/// a signal that was taken off the queue.
+fn runs_again(run: HandlerRun, still_queued: bool) -> bool {
+    if run == HandlerRun::None && still_queued {
+        return false;
+    }
+    !AfterHandler::InterruptUnlessRestart.interrupts(run)
+}
+
+#[cfg(test)]
+mod rerun_tests {
+    use super::*;
+    use crate::os::task::{
+        control_plane::{ControlPlaneConfig, WasiControlPlane},
+        thread::WasiMemoryLayout,
+    };
+    use wasmer_types::ModuleHash;
+    use wasmer_wasix_types::wasix::ThreadStartType;
+
+    #[test]
+    fn a_read_runs_again_only_after_a_signal_left_the_queue() {
+        use HandlerRun::*;
+        assert!(runs_again(None, false));
+        assert!(runs_again(Restarting, false) && runs_again(Restarting, true));
+        assert!(!runs_again(Interrupting, false));
+        assert!(!runs_again(None, true));
+    }
+
+    /// The state #25's rewind guard can leave: signals that processing does not take
+    /// off the queue. The syscall loop must end after one round with EINTR.
+    #[test]
+    fn a_read_whose_signals_stay_queued_ends_with_eintr_and_does_not_spin() {
+        let plane = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = plane.new_process(ModuleHash::random()).unwrap();
+        let handle = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        let thread = handle.as_thread();
+        thread.signal(Signal::Sigusr1);
+
+        let mut rounds = 0;
+        let res = loop {
+            rounds += 1;
+            assert!(
+                rounds <= 2,
+                "the read ran again with its signal still queued"
+            );
+            let res = block_on_until_signal(&thread, std::future::pending::<Result<(), Errno>>());
+            // Processing that leaves the queue as it is, as process_signals does while a
+            // rewind is pending.
+            if res == Err(Errno::Intr) && runs_again(HandlerRun::None, thread.has_signals()) {
+                continue;
+            }
+            break res;
+        };
+        assert_eq!(res, Err(Errno::Intr));
+        assert_eq!(rounds, 1);
+        assert!(thread.has_signals());
+
+        // Once processing takes the signal off the queue, the read runs again.
+        thread.pop_signals();
+        assert!(runs_again(HandlerRun::None, thread.has_signals()));
     }
 }
 
@@ -780,7 +852,7 @@ where
             _ => return Err(Errno::Notsock),
         }
     };
-    block_on_until_signal(env, work)
+    block_on_until_signal(&env.thread, work)
 }
 
 pub(crate) fn __sock_check_rights(
