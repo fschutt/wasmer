@@ -452,6 +452,13 @@ pub trait VirtualFile:
         Err(FsError::Unsupported)
     }
 
+    /// `fstatfs`: the statistics of the file system that holds this open
+    /// file, also after the file was unlinked. The default says the file
+    /// cannot tell; a caller then asks the file system by path.
+    fn fs_stats(&self) -> Result<FsStats> {
+        Err(FsError::Unsupported)
+    }
+
     /// Remove the file from the filesystem namespace.
     ///
     /// Existing open handles may continue to operate after this call.
