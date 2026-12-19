@@ -217,6 +217,42 @@ mod tests {
 
     use super::*;
 
+    /// A guest thread whose host side panics (a panic injected while the
+    /// thread handle is alive) finishes with an error, not with success: the
+    /// process must not end with exit code 0 after a host panic.
+    #[test]
+    fn a_thread_whose_host_side_panics_does_not_finish_with_success() {
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let handle = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        let thread = handle.as_thread();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _handle = handle;
+            panic!("injected host panic");
+        }));
+        assert!(unwound.is_err());
+        let status = thread.try_join().expect("the thread is finished");
+        assert!(status.is_err(), "status after a host panic: {status:?}");
+
+        // without a panic the dropped handle still means success
+        let handle = process
+            .new_thread(
+                WasiMemoryLayout::default(),
+                ThreadStartType::ThreadSpawn { start_ptr: 0 },
+            )
+            .unwrap();
+        let thread = handle.as_thread();
+        drop(handle);
+        assert!(matches!(thread.try_join(), Some(Ok(_))));
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {

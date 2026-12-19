@@ -595,9 +595,19 @@ impl Drop for WasiThreadHandleProtected {
     fn drop(&mut self) {
         let id = self.thread.tid();
         if let Some(inner) = Weak::upgrade(&self.inner) {
-            let mut inner = inner.0.lock().unwrap();
+            // Unwinding from a panic: a poisoned lock must not panic again (abort).
+            let mut inner = inner.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(ctrl) = inner.threads.remove(&id) {
-                ctrl.set_status_finished(Ok(Errno::Success.into()));
+                // A thread whose host side panicked did not finish: its status must
+                // not read as success, or the process ends with exit code 0.
+                let status = if std::thread::panicking() {
+                    Err(WasiRuntimeError::Anyhow(Arc::new(anyhow::anyhow!(
+                        "the host thread that ran WASIX thread {id} panicked"
+                    ))))
+                } else {
+                    Ok(Errno::Success.into())
+                };
+                ctrl.set_status_finished(status);
             }
             inner.thread_count -= 1;
         }
