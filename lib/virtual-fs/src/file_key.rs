@@ -15,16 +15,21 @@ use std::sync::Arc;
 ///   [`FileKey::Virtual`]: the address of the filesystem instance and the
 ///   inode number inside that filesystem. An open file keeps its filesystem
 ///   alive, so the address is not reused while a lock on the file exists.
+/// - Files of a read-only volume (a webc package) give [`FileKey::Volume`]:
+///   the identity of the volume and the normalized path inside it. Such a
+///   volume has no renames and no hard links, so the path names one file.
 ///
-/// Files without a stable identity (pipes, sockets, stdio, files of a
-/// filesystem that has no inode numbers) give no key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Files without a stable identity (pipes, sockets, stdio) give no key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum FileKey {
     /// A host file: `(st_dev, st_ino)`.
     Host { dev: u64, ino: u64 },
     /// A file of an in-process filesystem: (address of the filesystem
     /// instance, inode number in that filesystem).
     Virtual { fs: usize, ino: u64 },
+    /// A file of a read-only volume: (address of the volume's identity,
+    /// the exact normalized path in the volume).
+    Volume { fs: usize, path: Arc<str> },
 }
 
 impl FileKey {
@@ -38,6 +43,16 @@ impl FileKey {
         Self::Virtual {
             fs: Arc::as_ptr(fs) as *const () as usize,
             ino,
+        }
+    }
+
+    /// The key of the entry at the normalized `path` of the read-only
+    /// volume whose identity is `volume`. Whoever holds the key's file open
+    /// keeps `volume` alive, so its address is not reused meanwhile.
+    pub fn volume_file<T: ?Sized>(volume: &Arc<T>, path: impl Into<Arc<str>>) -> Self {
+        Self::Volume {
+            fs: Arc::as_ptr(volume) as *const () as usize,
+            path: path.into(),
         }
     }
 }

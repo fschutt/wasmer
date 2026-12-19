@@ -12,7 +12,7 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite};
 
-use crate::{BufferFile, VirtualFile};
+use crate::{BufferFile, FileKey, VirtualFile};
 
 #[derive(Debug)]
 enum CowState {
@@ -42,6 +42,9 @@ pub struct CopyOnWriteFile {
     last_accessed: u64,
     last_modified: u64,
     created_time: u64,
+    /// Lock key of the file this copy was made from. The private copy
+    /// (a BufferFile) has no identity of its own, so the key stays.
+    lower_key: Option<FileKey>,
     state: CowState,
 }
 
@@ -51,6 +54,7 @@ impl CopyOnWriteFile {
             last_accessed: inner.last_accessed(),
             last_modified: inner.last_modified(),
             created_time: inner.created_time(),
+            lower_key: inner.lock_key(),
             state: CowState::ReadOnly(inner),
         }
     }
@@ -266,6 +270,12 @@ impl VirtualFile for CopyOnWriteFile {
         Ok(())
     }
 
+    fn lock_key(&self) -> Option<FileKey> {
+        // Before copy-up this is the lower file's key. After copy-up the
+        // buffer has no key, so locks keep using the lower file's key.
+        self.lower_key.clone()
+    }
+
     fn unlink(&mut self) -> crate::Result<()> {
         // TODO: one can imagine interrupting an in-progress copy here
         self.set_len(0)
@@ -343,3 +353,7 @@ mod tests {
         assert!(matches!(file.state, CowState::Copied { .. }));
     }
 }
+
+#[cfg(test)]
+#[path = "cow_file_test.rs"]
+mod key_tests;
