@@ -132,7 +132,9 @@ pub(crate) struct WasiState {
     pub inodes: WasiInodes,
     pub futexs: Mutex<WasiFutexState>,
     pub clock_offset: Mutex<HashMap<Snapshot0Clockid, i64>>,
-    pub args: Mutex<Vec<String>>,
+    /// The program arguments, as raw bytes: like `envs`, they need not be
+    /// valid UTF-8.
+    pub args: Mutex<Vec<Vec<u8>>>,
     pub envs: Mutex<Vec<Vec<u8>>>,
     pub signals: Mutex<HashMap<Signal, Disposition>>,
     /// Whether this *process* has registered a signal handler callback.

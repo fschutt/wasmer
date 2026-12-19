@@ -51,8 +51,8 @@ use super::env::WasiEnvInit;
 pub struct WasiEnvBuilder {
     /// Name of entry function. Defaults to running `_start` if not specified.
     pub(super) entry_function: Option<String>,
-    /// Command line arguments.
-    pub(super) args: Vec<String>,
+    /// Command line arguments, as raw bytes. They need not be valid UTF-8.
+    pub(super) args: Vec<Vec<u8>>,
     /// Environment variables.
     pub(super) envs: Vec<(String, Vec<u8>)>,
     /// Signals that should get their handler overridden.
@@ -176,8 +176,9 @@ pub type SetupFsFn = Box<dyn Fn(&WasiInodes, &mut WasiFs) -> Result<(), String> 
 impl WasiEnvBuilder {
     /// Creates an empty [`WasiEnvBuilder`].
     pub fn new(program_name: impl Into<String>) -> Self {
+        let program_name: String = program_name.into();
         WasiEnvBuilder {
-            args: vec![program_name.into()],
+            args: vec![program_name.into_bytes()],
             ..WasiEnvBuilder::default()
         }
     }
@@ -345,8 +346,9 @@ impl WasiEnvBuilder {
     where
         V: AsRef<[u8]>,
     {
-        self.args
-            .push(String::from_utf8_lossy(arg.as_ref()).to_string());
+        // Arguments are bytes, as on a native exec: they are kept unchanged
+        // even when they are not valid UTF-8.
+        self.args.push(arg.as_ref().to_vec());
     }
 
     /// Add multiple arguments.
@@ -375,13 +377,13 @@ impl WasiEnvBuilder {
         }
     }
 
-    /// Get a reference to the configured arguments.
-    pub fn get_args(&self) -> &[String] {
+    /// Get a reference to the configured arguments, as raw bytes.
+    pub fn get_args(&self) -> &[Vec<u8>] {
         &self.args
     }
 
-    /// Get a mutable reference to the configured arguments.
-    pub fn get_args_mut(&mut self) -> &mut Vec<String> {
+    /// Get a mutable reference to the configured arguments, as raw bytes.
+    pub fn get_args_mut(&mut self) -> &mut Vec<Vec<u8>> {
         &mut self.args
     }
 
@@ -883,10 +885,10 @@ impl WasiEnvBuilder {
     /// to ensure proper invocation of WASI modules.
     pub fn build_init(mut self) -> Result<WasiEnvInit, WasiStateCreationError> {
         for arg in self.args.iter() {
-            for b in arg.as_bytes().iter() {
-                if *b == 0 {
-                    return Err(WasiStateCreationError::ArgumentContainsNulByte(arg.clone()));
-                }
+            if arg.contains(&0) {
+                return Err(WasiStateCreationError::ArgumentContainsNulByte(
+                    String::from_utf8_lossy(arg).into_owned(),
+                ));
             }
         }
 

@@ -52,10 +52,13 @@ pub fn proc_exec3<M: MemorySize>(
         warn!("failed to execve as the args could not be read - {}", err);
         WasiError::Exit(Errno::Inval.into())
     })?;
-    let mut args = parse_delimited_exec_args(&args);
+    let mut args = parse_delimited_exec_args(&args)
+        .into_iter()
+        .map(String::into_bytes)
+        .collect::<Vec<_>>();
     if args.is_empty() {
         // POSIX expects argv[0] to be present even if caller passed empty argv.
-        args.push(name.clone());
+        args.push(name.clone().into_bytes());
     }
 
     let envs = if !envs.is_null() {

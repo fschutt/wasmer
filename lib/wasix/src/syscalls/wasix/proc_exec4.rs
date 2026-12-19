@@ -44,13 +44,15 @@ pub fn proc_exec4<M: MemorySize>(
     })?;
     Span::current().record("name", name.as_str());
 
-    let mut args = read_string_array(&memory, args, args_len).map_err(|err| {
+    // argv is passed on as raw bytes, as on a native execve: bytes that are
+    // not valid UTF-8 are not an error.
+    let mut args = read_bytes_array(&memory, args, args_len).map_err(|err| {
         warn!("failed to execve as the args could not be read - {}", err);
         WasiError::Exit(err.into())
     })?;
     if args.is_empty() {
         // POSIX expects argv[0] to be present even if caller passed empty argv.
-        args.push(name.clone());
+        args.push(name.clone().into_bytes());
     }
 
     let envs = if !envs.is_null() {
@@ -78,7 +80,7 @@ pub fn proc_exec4<M: MemorySize>(
 pub(crate) fn proc_exec4_impl<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     name: &mut String,
-    args: Vec<String>,
+    args: Vec<Vec<u8>>,
     envs: Option<Vec<(String, String)>>,
     search_path: Bool,
     path: Option<&str>,
