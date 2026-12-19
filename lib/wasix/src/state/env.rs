@@ -16,7 +16,6 @@ use crate::{
         },
     },
     state::PreparedInstanceGroupData,
-    syscalls::platform_clock_time_get,
 };
 use futures::future::BoxFuture;
 use rand::RngExt;
@@ -42,7 +41,7 @@ use wasmer_config::package::PackageSource;
 use wasmer_types::ModuleHash;
 use wasmer_wasix_types::{
     types::Signal,
-    wasi::{Errno, ExitCode, Snapshot0Clockid},
+    wasi::{Errno, ExitCode},
     wasix::ThreadStartType,
 };
 use webc::metadata::annotations::Wasi;
@@ -833,7 +832,7 @@ impl WasiEnv {
 
     pub(crate) fn process_signals_internal(
         ctx: &mut FunctionEnvMut<'_, Self>,
-        mut signals: Vec<Signal>,
+        signals: Vec<Signal>,
     ) -> Result<bool, WasiError> {
         let env = ctx.data();
         let env_inner = env
@@ -841,33 +840,8 @@ impl WasiEnv {
             .ok_or_else(|| WasiError::Exit(Errno::Fault.into()))?;
         let inner = env_inner.main_module_instance_handles();
         if let Some(handler) = inner.signal.clone() {
-            // We might also have signals that trigger on timers
-            let mut now = 0;
-            {
-                let mut has_signal_interval = false;
-                let mut inner = env.process.inner.0.lock().unwrap();
-                if !inner.signal_intervals.is_empty() {
-                    now = platform_clock_time_get(Snapshot0Clockid::Monotonic, 1_000_000).unwrap()
-                        as u128;
-                    for signal in inner.signal_intervals.values() {
-                        let elapsed = now - signal.last_signal;
-                        if elapsed >= signal.interval.as_nanos() {
-                            has_signal_interval = true;
-                            break;
-                        }
-                    }
-                }
-                if has_signal_interval {
-                    for signal in inner.signal_intervals.values_mut() {
-                        let elapsed = now - signal.last_signal;
-                        if elapsed >= signal.interval.as_nanos() {
-                            signal.last_signal = now;
-                            signals.push(signal.signal);
-                        }
-                    }
-                }
-            }
-
+            // Interval timers raise their signals from a host task
+            // (WasiProcess::signal_interval): they are in `signals` already.
             for signal in signals {
                 // Skip over Sigwakeup, which is host-side-only
                 if matches!(signal, Signal::Sigwakeup) {
