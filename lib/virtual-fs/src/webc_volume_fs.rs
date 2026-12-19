@@ -22,11 +22,37 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct WebcVolumeFileSystem {
     volume: Volume,
+    /// The bytes of all files in the volume, counted on the first `statfs`.
+    size: std::sync::Arc<std::sync::OnceLock<u64>>,
 }
 
 impl WebcVolumeFileSystem {
     pub fn new(volume: Volume) -> Self {
-        WebcVolumeFileSystem { volume }
+        WebcVolumeFileSystem {
+            volume,
+            size: Default::default(),
+        }
+    }
+
+    /// The bytes of all files in the volume.
+    fn size(&self) -> u64 {
+        *self.size.get_or_init(|| {
+            let mut total = 0u64;
+            let Ok(root) = normalize(Path::new("/")) else {
+                return 0;
+            };
+            let mut dirs = vec![root];
+            while let Some(dir) = dirs.pop() {
+                for (name, _, meta) in self.volume.read_dir(&dir).into_iter().flatten() {
+                    match meta {
+                        WebcMetadata::Dir { .. } => dirs.push(dir.join(name)),
+                        WebcMetadata::File { length, .. } => total += length as u64,
+                        WebcMetadata::Symlink { .. } => {}
+                    }
+                }
+            }
+            total
+        })
     }
 
     pub fn volume(&self) -> &Volume {
@@ -273,6 +299,14 @@ impl FileSystem for WebcVolumeFileSystem {
 
     fn new_open_options(&self) -> crate::OpenOptions<'_> {
         crate::OpenOptions::new(self)
+    }
+
+    /// A package volume is read-only and full: its size is its files' bytes.
+    fn statfs(&self, path: &Path) -> crate::Result<crate::FsStats> {
+        self.metadata(path)?;
+        let size = self.size();
+        let fsid = std::sync::Arc::as_ptr(&self.size) as usize as u64;
+        Ok(crate::FsStats::memory(crate::fs_stats::fs_type::WEBC, size, size, fsid).read_only())
     }
 }
 
