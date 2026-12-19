@@ -810,17 +810,38 @@ const HOST_PANIC_EXIT_CODE: i32 = 134;
 /// runtime panics.
 static HOST_PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The variable by which a runner gives the engine a tag for its host panics.
+/// The guest shares the engine's stderr and can print any panic message of
+/// its own; it cannot print this tag, which only the engine's environment
+/// holds (`wasmer run` passes a guest only the variables named with `--env`
+/// or forwarded on request).
+const HOST_PANIC_TAG_VAR: &str = "WASMER_HOST_PANIC_TAG";
+
 /// Records every panic of a host thread during the run. The task managers
 /// catch the panics of their worker threads (tokio, thread pools), and a
 /// guest thread whose host side panicked used to finish with success: the
 /// run then ended with exit code 0 after a host panic. The default hook still
-/// prints the panic.
+/// prints the panic; with a tag in [`HOST_PANIC_TAG_VAR`] a line that carries
+/// it follows ([`host_panic_line`]).
 fn watch_for_host_panics() {
+    let tag = std::env::var(HOST_PANIC_TAG_VAR)
+        .ok()
+        .filter(|tag| !tag.trim().is_empty());
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         HOST_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
         previous(info);
+        if let Some(tag) = &tag {
+            eprintln!("{}", host_panic_line(tag, &info.to_string()));
+        }
     }));
+}
+
+/// The line that marks a host panic for a runner, on one line:
+/// `wasmer host panic [<tag>]: panicked at <file>:<line>:<column>: <message>`.
+fn host_panic_line(tag: &str, panic: &str) -> String {
+    let panic = panic.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("wasmer host panic [{tag}]: {panic}")
 }
 
 /// The exit code of the run: [`HOST_PANIC_EXIT_CODE`] when a host thread
@@ -879,7 +900,21 @@ fn get_exit_code(
 
 #[cfg(test)]
 mod exit_code_tests {
-    use super::{HOST_PANIC_EXIT_CODE, run_exit_code};
+    use super::{HOST_PANIC_EXIT_CODE, host_panic_line, run_exit_code};
+
+    /// The tagged line is one line, starts with the tag and keeps the
+    /// panic's location and message.
+    #[test]
+    fn a_host_panic_line_carries_the_tag_on_one_line() {
+        let line = host_panic_line(
+            "3f9a",
+            "panicked at lib/wasix/src/syscalls/mod.rs:1517:22:\nfailed to deserialize",
+        );
+        assert_eq!(
+            line,
+            "wasmer host panic [3f9a]: panicked at lib/wasix/src/syscalls/mod.rs:1517:22: failed to deserialize"
+        );
+    }
 
     /// A host panic fails the run whatever the guest returned; without one
     /// the guest's exit code stands.
