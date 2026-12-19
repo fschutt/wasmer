@@ -911,6 +911,37 @@ impl WasiProcess {
         Ok(Some((child.pid, code)))
     }
 
+    /// Joins a child that has finished already, without waiting
+    /// (`waitpid(-1, WNOHANG)`): `Ok(None)` when every child still runs,
+    /// `Err(Errno::Child)` when there are no children.
+    pub fn try_join_any_child(&self) -> Result<Option<(WasiProcessId, ExitCode)>, Errno> {
+        let children: Vec<_> = {
+            let inner = self.inner.0.lock().unwrap();
+            inner.children.clone()
+        };
+        if children.is_empty() {
+            return Err(Errno::Child);
+        }
+        for child in children {
+            let Some(process) = self.compute.must_upgrade().get_process(child.pid) else {
+                continue;
+            };
+            let Some(res) = process.try_join() else {
+                continue;
+            };
+            let mut inner = self.inner.0.lock().unwrap();
+            // Another thread may have joined it meanwhile.
+            if !inner.children.iter().any(|a| a.pid == child.pid) {
+                continue;
+            }
+            inner.children.retain(|a| a.pid != child.pid);
+            let code =
+                res.unwrap_or_else(|e| e.as_exit_code().unwrap_or_else(|| Errno::Canceled.into()));
+            return Ok(Some((child.pid, code)));
+        }
+        Ok(None)
+    }
+
     /// Terminate the process and all its threads
     pub fn terminate(&self, exit_code: ExitCode) {
         let pid = self.pid;
