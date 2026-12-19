@@ -1,11 +1,5 @@
 //! Data types, functions and traits for `sys` runtime's `Memory` implementation.
-use std::{
-    convert::TryInto,
-    marker::PhantomData,
-    mem::{self, MaybeUninit},
-    slice,
-    sync::Arc,
-};
+use std::{convert::TryInto, marker::PhantomData, mem::MaybeUninit, slice, sync::Arc};
 
 use tracing::warn;
 use wasmer_types::{MemoryType, Pages};
@@ -21,8 +15,11 @@ use crate::{
     vm::{VMExtern, VMExternMemory},
 };
 
+mod copy;
 pub(crate) mod view;
 pub use view::*;
+
+use copy::{volatile_memcpy_read, volatile_memcpy_write};
 
 use super::store::Store;
 
@@ -118,6 +115,72 @@ impl Memory {
         scan: wasmer_vm::DirtyScan,
     ) -> Result<SharedMemory, MemoryError> {
         self.copy_with(store, |mem| mem.copy_on_write(scan))
+    }
+
+    pub(crate) fn map_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+        object: Arc<wasmer_vm::MemObject>,
+        object_offset: u64,
+        sharing: wasmer_vm::Sharing,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .map_object(start, len, object, object_offset, sharing)
+    }
+
+    pub(crate) fn map_new_shared(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        let size = usize::try_from(len).map_err(|_| MemoryError::InvalidMemory {
+            reason: "the length does not fit the host".to_string(),
+        })?;
+        // Without a Unix host there are no objects to share.
+        let object = Arc::new(wasmer_vm::MemObject::new(size).map_err(|message| {
+            if cfg!(unix) {
+                MemoryError::Region(message)
+            } else {
+                MemoryError::UnsupportedOperation { message }
+            }
+        })?);
+        self.map_object(store, start, len, object, 0, wasmer_vm::Sharing::Shared)
+    }
+
+    pub(crate) fn unmap_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .unmap_object(start, len)
+    }
+
+    pub(crate) fn discard(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .discard(start, len)
+    }
+
+    pub(crate) fn object_at(
+        &self,
+        store: &impl AsStoreRef,
+        offset: u64,
+    ) -> Option<(Arc<wasmer_vm::MemObject>, u64, wasmer_vm::Sharing)> {
+        self.handle
+            .get(store.as_store_ref().objects().as_sys())
+            .object_at(offset)
     }
 
     fn copy_with(
@@ -292,77 +355,6 @@ impl MemoryBuffer<'_> {
             volatile_memcpy_write(data.as_ptr(), self.base.add(offset as usize), data.len());
         }
         Ok(())
-    }
-}
-
-// We can't use a normal memcpy here because it has undefined behavior if the
-// memory is being concurrently modified. So we need to write our own memcpy
-// implementation which uses volatile operations.
-//
-// The implementation of these functions can optimize very well when inlined
-// with a fixed length: they should compile down to a single load/store
-// instruction for small (8/16/32/64-bit) copies.
-#[inline]
-unsafe fn volatile_memcpy_read(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
-    #[inline]
-    unsafe fn copy_one<T>(src: &mut *const u8, dst: &mut *mut u8, len: &mut usize) {
-        #[repr(C, packed)]
-        struct Unaligned<T>(T);
-
-        unsafe {
-            let val = (*src as *const Unaligned<T>).read_volatile();
-            (*dst as *mut Unaligned<T>).write(val);
-
-            *src = src.add(mem::size_of::<T>());
-            *dst = dst.add(mem::size_of::<T>());
-            *len -= mem::size_of::<T>();
-        }
-    }
-
-    unsafe {
-        while len >= 8 {
-            copy_one::<u64>(&mut src, &mut dst, &mut len);
-        }
-        if len >= 4 {
-            copy_one::<u32>(&mut src, &mut dst, &mut len);
-        }
-        if len >= 2 {
-            copy_one::<u16>(&mut src, &mut dst, &mut len);
-        }
-        if len >= 1 {
-            copy_one::<u8>(&mut src, &mut dst, &mut len);
-        }
-    }
-}
-#[inline]
-unsafe fn volatile_memcpy_write(mut src: *const u8, mut dst: *mut u8, mut len: usize) {
-    #[inline]
-    unsafe fn copy_one<T>(src: &mut *const u8, dst: &mut *mut u8, len: &mut usize) {
-        #[repr(C, packed)]
-        struct Unaligned<T>(T);
-
-        unsafe {
-            let val = (*src as *const Unaligned<T>).read();
-            (*dst as *mut Unaligned<T>).write_volatile(val);
-            *src = src.add(mem::size_of::<T>());
-            *dst = dst.add(mem::size_of::<T>());
-            *len -= mem::size_of::<T>();
-        }
-    }
-
-    unsafe {
-        while len >= 8 {
-            copy_one::<u64>(&mut src, &mut dst, &mut len);
-        }
-        if len >= 4 {
-            copy_one::<u32>(&mut src, &mut dst, &mut len);
-        }
-        if len >= 2 {
-            copy_one::<u16>(&mut src, &mut dst, &mut len);
-        }
-        if len >= 1 {
-            copy_one::<u8>(&mut src, &mut dst, &mut len);
-        }
     }
 }
 

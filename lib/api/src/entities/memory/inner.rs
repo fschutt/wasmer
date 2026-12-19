@@ -244,6 +244,89 @@ impl BackendMemory {
         }
     }
 
+    /// Map a new host object of `len` bytes over `start..start + len`,
+    /// shared: copies of this memory (a fork) map the same object.
+    #[inline]
+    pub fn map_new_shared(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.map_new_shared(store, start, len),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, start, len);
+                Err(unsupported("map_new_shared"))
+            }
+        }
+    }
+
+    /// Take the objects mapped over `start..start + len` out again.
+    #[inline]
+    pub fn unmap_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.unmap_object(store, start, len),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, start, len);
+                Err(unsupported("unmap_object"))
+            }
+        }
+    }
+
+    /// Zero the private bytes of `start..start + len` and give their pages
+    /// back to the host.
+    #[inline]
+    pub fn discard(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.discard(store, start, len),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, start, len);
+                Err(unsupported("discard"))
+            }
+        }
+    }
+
+    /// The attachment of type `T` of the object mapped shared at `addr`,
+    /// and the offset of `addr` in that object.
+    #[inline]
+    pub fn shared_attachment<T: Default + Send + Sync + 'static>(
+        &self,
+        store: &impl AsStoreRef,
+        addr: u64,
+    ) -> Option<(std::sync::Arc<T>, u64)> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => match s.object_at(store, addr)? {
+                (object, offset, wasmer_vm::Sharing::Shared) => {
+                    Some((object.attachment::<T>()?, offset))
+                }
+                _ => None,
+            },
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, addr);
+                None
+            }
+        }
+    }
+
     /// Attempts to clone this memory (if its cloneable) in a new store
     /// (cloned memory will be shared between those that clone it)
     #[inline]
@@ -290,5 +373,12 @@ impl BackendMemory {
         match_rt!(on self => s {
             s.to_vm_extern()
         })
+    }
+}
+
+#[allow(dead_code)]
+fn unsupported(what: &str) -> MemoryError {
+    MemoryError::UnsupportedOperation {
+        message: format!("{what}() needs the sys backend on a Unix host"),
     }
 }

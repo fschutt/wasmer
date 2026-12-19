@@ -22,6 +22,7 @@ use std::cell::UnsafeCell;
 use std::convert::TryInto;
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use wasmer_types::{Bytes, DirtyScan, MemoryError, MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
@@ -487,32 +488,54 @@ impl WasmMmap {
     fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         let (start, len) = self.check_page_range(start, len)?;
         for (cut_start, cut_len) in self.cut_segments(start, start + len) {
-            match &mut self.private {
-                Private::Object(base) => {
-                    base.zero(cut_start, cut_len).map_err(MemoryError::Region)?;
-                    self.alloc
-                        .map_object_fixed(
-                            cut_start,
-                            cut_len,
-                            base,
-                            cut_start,
-                            Sharing::Shared,
-                            true,
-                        )
-                        .map_err(MemoryError::Region)?;
-                }
-                Private::Layered(runs) => {
-                    self.alloc
-                        .map_anon_fixed(cut_start, cut_len, true)
-                        .map_err(MemoryError::Region)?;
-                    overlay(runs, cut_start, cut_len, None);
-                }
-                Private::Anonymous | Private::HostFile => self
-                    .alloc
-                    .map_anon_fixed(cut_start, cut_len, true)
-                    .map_err(MemoryError::Region)?,
-            }
+            self.zero_private(cut_start, cut_len)?;
         }
+        Ok(())
+    }
+
+    /// Give `start..start + len` (whole host pages, no segment there) fresh
+    /// zero pages of the memory's own backing.
+    #[cfg(unix)]
+    fn zero_private(&mut self, start: usize, len: usize) -> Result<(), MemoryError> {
+        match &mut self.private {
+            Private::Object(base) => {
+                base.zero(start, len).map_err(MemoryError::Region)?;
+                self.alloc
+                    .map_object_fixed(start, len, base, start, Sharing::Shared, true)
+                    .map_err(MemoryError::Region)
+            }
+            Private::Layered(runs) => {
+                self.alloc
+                    .map_anon_fixed(start, len, true)
+                    .map_err(MemoryError::Region)?;
+                overlay(runs, start, len, None);
+                Ok(())
+            }
+            Private::Anonymous | Private::HostFile => self
+                .alloc
+                .map_anon_fixed(start, len, true)
+                .map_err(MemoryError::Region),
+        }
+    }
+
+    /// Zero the private bytes of `start..start + len` (whole host pages
+    /// inside the memory) and give their pages back to the host; segments
+    /// in the range keep their mappings and bytes (`munmap` of a private
+    /// mapping, `madvise(MADV_DONTNEED)`).
+    #[cfg(unix)]
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        for (gap_start, gap_len) in gaps_of(&self.segments, start, start + len) {
+            self.zero_private(gap_start, gap_len)?;
+        }
+        Ok(())
+    }
+
+    /// Without segments (no Unix host) the private bytes are all there is.
+    #[cfg(not(unix))]
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        self.alloc.as_mut_slice()[start..start + len].fill(0);
         Ok(())
     }
 
@@ -1154,11 +1177,7 @@ impl VMOwnedMemory {
 
     /// Converts this owned memory into shared memory
     pub fn to_shared(self) -> VMSharedMemory {
-        VMSharedMemory {
-            mmap: Arc::new(RwLock::new(self.mmap)),
-            config: self.config,
-            conditions: ThreadConditions::new(),
-        }
+        VMSharedMemory::from_mmap(self.mmap, self.config)
     }
 
     /// Copies this memory to a new memory
@@ -1264,6 +1283,10 @@ impl LinearMemory for VMOwnedMemory {
         self.mmap.unmap_object(start, len)
     }
 
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.discard(start, len)
+    }
+
     fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
         self.mmap.object_at(offset)
     }
@@ -1278,9 +1301,36 @@ pub struct VMSharedMemory {
     config: VMMemoryConfig,
     // waiters list for this memory
     conditions: ThreadConditions,
+    // The definition generated code reads. It never moves while `mmap`
+    // lives, so `size` and `vmmemory` read it without the lock.
+    definition: SharedDefinition,
 }
 
+/// The [`VMMemoryDefinition`] of a [`VMSharedMemory`]'s allocation: a host
+/// box or the instance's slot, neither of which moves while the allocation
+/// lives. Growing and resetting only write through it.
+///
+/// Adapted from wasmerio/wasmer#7254 by @mydd7.
+#[derive(Debug, Clone, Copy)]
+struct SharedDefinition(NonNull<VMMemoryDefinition>);
+
+// SAFETY: the pointer itself never changes and points into the allocation
+// that the `VMSharedMemory` (`Send + Sync`) keeps alive.
+unsafe impl Send for SharedDefinition {}
+unsafe impl Sync for SharedDefinition {}
+
 impl VMSharedMemory {
+    /// Wrap `mmap`, keeping a pointer to its definition.
+    fn from_mmap(mmap: WasmMmap, config: VMMemoryConfig) -> Self {
+        let definition = SharedDefinition(mmap.vm_memory_definition.as_ptr());
+        Self {
+            mmap: Arc::new(RwLock::new(mmap)),
+            config,
+            conditions: ThreadConditions::new(),
+            definition,
+        }
+    }
+
     /// Create a new linear memory instance with specified minimum and maximum number of wasm pages.
     ///
     /// This creates a `Memory` with owned metadata: this can be used to create a memory
@@ -1381,29 +1431,30 @@ impl VMSharedMemory {
 
     /// Copies this memory to a new memory
     pub fn copy(&self) -> Result<Self, MemoryError> {
-        let guard = self.mmap.read().unwrap();
-        Ok(Self {
-            mmap: Arc::new(RwLock::new(guard.copy()?)),
-            config: self.config.clone(),
-            conditions: ThreadConditions::new(),
-        })
+        let copied = self.mmap.read().unwrap().copy()?;
+        Ok(Self::from_mmap(copied, self.config.clone()))
     }
 }
 
 impl LinearMemory for VMSharedMemory {
     /// Returns the type for this memory.
     fn ty(&self) -> MemoryType {
-        let minimum = {
-            let guard = self.mmap.read().unwrap();
-            guard.size()
-        };
-        self.config.ty(minimum)
+        self.config.ty(self.size())
     }
 
     /// Returns the size of the memory in pages
     fn size(&self) -> Pages {
-        let guard = self.mmap.read().unwrap();
-        guard.size()
+        // `grow` and `reset` write `current_length` under the write lock;
+        // the definition does not move, so read it without the lock.
+        // SAFETY: `definition` points into the allocation `self` keeps
+        // alive, and the field is an aligned `usize`.
+        let current_length = unsafe {
+            AtomicUsize::from_ptr(std::ptr::addr_of_mut!(
+                (*self.definition.0.as_ptr()).current_length
+            ))
+            .load(Ordering::Acquire)
+        };
+        Bytes::from(current_length).try_into().unwrap()
     }
 
     /// Returns the memory style for this memory.
@@ -1436,8 +1487,7 @@ impl LinearMemory for VMSharedMemory {
 
     /// Return a `VMMemoryDefinition` for exposing the memory to compiled wasm code.
     fn vmmemory(&self) -> NonNull<VMMemoryDefinition> {
-        let guard = self.mmap.read().unwrap();
-        guard.vm_memory_definition.as_ptr()
+        self.definition.0
     }
 
     /// Shared memory can always be cloned
@@ -1488,11 +1538,7 @@ impl LinearMemory for VMSharedMemory {
         scan: DirtyScan,
     ) -> Result<Box<dyn LinearMemory + Send + Sync + 'static>, MemoryError> {
         let copied = self.mmap.write().unwrap().cow_copy(scan)?;
-        Ok(Box::new(Self {
-            mmap: Arc::new(RwLock::new(copied)),
-            config: self.config.clone(),
-            conditions: ThreadConditions::new(),
-        }))
+        Ok(Box::new(Self::from_mmap(copied, self.config.clone())))
     }
 
     fn map_object(
@@ -1511,6 +1557,10 @@ impl LinearMemory for VMSharedMemory {
 
     fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         self.mmap.write().unwrap().unmap_object(start, len)
+    }
+
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.write().unwrap().discard(start, len)
     }
 
     fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
@@ -1644,6 +1694,10 @@ impl LinearMemory for VMMemory {
 
     fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         self.0.unmap_object(start, len)
+    }
+
+    fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.0.discard(start, len)
     }
 
     fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
@@ -1915,6 +1969,16 @@ where
     fn unmap_object(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
         Err(MemoryError::UnsupportedOperation {
             message: "unmap_object() is not supported".to_string(),
+        })
+    }
+
+    /// Zero the bytes of `start..start + len` that no object is mapped
+    /// over and give their pages back to the host (the engine side of
+    /// `munmap` of private memory and `madvise(MADV_DONTNEED)`). `start`
+    /// and `len` are host page multiples inside the memory.
+    fn discard(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "discard() is not supported".to_string(),
         })
     }
 

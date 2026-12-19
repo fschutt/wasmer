@@ -150,6 +150,7 @@ impl WasiEnvInit {
                 inodes,
                 fs,
                 futexs: Default::default(),
+                mmaps: Default::default(),
                 clock_offset: std::sync::Mutex::new(
                     self.state.clock_offset.lock().unwrap().clone(),
                 ),

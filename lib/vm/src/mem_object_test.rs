@@ -397,6 +397,32 @@ fn segment_count_is_capped() {
         .unwrap();
 }
 
+#[test]
+fn discard_zeroes_private_bytes_and_keeps_segments() {
+    for backing in BACKINGS {
+        let mut m = memory(4, 8, MemoryStyle::Static, backing);
+        let object = filled_object(WP, 7);
+        m.map_object(WP as u64, WP as u64, object.clone(), 0, Sharing::Shared)
+            .unwrap();
+        bytes(&m)[5] = 1;
+        bytes(&m)[2 * WP] = 2;
+        m.discard(0, 4 * WP as u64).unwrap();
+        let b = bytes(&m);
+        assert_eq!((b[5], b[2 * WP]), (0, 0), "{backing:?}");
+        assert_eq!(b[WP], 7, "{backing:?}: the segment keeps its bytes");
+        b[3 * WP] = 9;
+        assert_eq!(bytes(&m)[3 * WP], 9, "{backing:?}: still writable");
+        assert!(m.discard(1, WP as u64).is_err(), "unaligned");
+        assert!(m.discard(0, 5 * WP as u64).is_err(), "beyond the memory");
+    }
+    // A layered memory: the child keeps its snapshot.
+    let mut m = memory(2, 4, MemoryStyle::Static, MemoryBacking::Anonymous);
+    bytes(&m)[0] = 3;
+    let c = m.cow_copy(DirtyScan::Auto).unwrap();
+    m.discard(0, WP as u64).unwrap();
+    assert_eq!((bytes(&m)[0], bytes(&c)[0]), (0, 3));
+}
+
 /// Whether a fork finds the written pages with pagemap on this host.
 const SCANS_DIRTY: bool = cfg!(any(target_os = "linux", target_os = "android"));
 const SCANS: [DirtyScan; 2] = [DirtyScan::Auto, DirtyScan::Flatten];
@@ -720,5 +746,42 @@ fn bench_fault_and_grow() {
                 copy
             );
         }
+    }
+}
+
+/// The lock-free `size` and `vmmemory` of a shared memory follow grow,
+/// reset, copies and copy-on-write forks (after wasmerio/wasmer#7254).
+#[test]
+fn shared_size_and_definition_follow_growth() {
+    for backing in BACKINGS {
+        let ty = MemoryType::new(1, Some(8), true);
+        let mut memory = VMSharedMemory::new_with_backing(&ty, &dynamic(), backing).unwrap();
+        let length = |m: &dyn LinearMemory| unsafe { m.vmmemory().as_ref().current_length };
+        assert_eq!(memory.size(), Pages(1));
+        assert_eq!(length(&memory), WP);
+
+        memory.grow(Pages(1)).unwrap();
+        assert_eq!(memory.size(), Pages(2));
+        assert_eq!(memory.ty().minimum, Pages(2));
+        assert_eq!(length(&memory), 2 * WP);
+
+        let mut copy = memory.copy().unwrap();
+        assert_ne!(copy.vmmemory(), memory.vmmemory());
+        copy.grow(Pages(1)).unwrap();
+        assert_eq!(copy.size(), Pages(3));
+        assert_eq!(memory.size(), Pages(2));
+
+        let mut cow = LinearMemory::copy_on_write(&memory, DirtyScan::Auto).unwrap();
+        assert_ne!(cow.vmmemory(), memory.vmmemory());
+        cow.grow(Pages(2)).unwrap();
+        assert_eq!(cow.size(), Pages(4));
+        assert_eq!(length(&*cow), 4 * WP);
+        assert_eq!(memory.size(), Pages(2));
+
+        memory.reset().unwrap();
+        assert_eq!(memory.size(), Pages(0));
+        assert_eq!(length(&memory), 0);
+        assert_eq!(copy.size(), Pages(3));
+        assert_eq!(cow.size(), Pages(4));
     }
 }

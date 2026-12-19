@@ -1531,6 +1531,9 @@ pub(crate) fn _prepare_wasi(
     envs: Option<Vec<(String, String)>>,
     signals: Option<Vec<SignalDisposition>>,
 ) {
+    // The new program gets a new memory: none of the old mappings exist.
+    *wasi_env.state.mmaps.lock().unwrap() = Default::default();
+
     // Swap out the arguments with the new ones
     if let Some(args) = args {
         *wasi_env.state.args.lock().unwrap() = args;
