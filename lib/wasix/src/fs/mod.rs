@@ -769,6 +769,10 @@ impl FileSystem for WasiFsRoot {
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
         self.root.lock_key_at(path)
     }
+
+    fn sync_dir(&self, path: &Path) -> virtual_fs::Result<()> {
+        self.root.sync_dir(path)
+    }
 }
 
 impl virtual_fs::FileOpener for WasiFsRoot {

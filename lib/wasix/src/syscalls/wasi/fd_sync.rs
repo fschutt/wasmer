@@ -53,7 +53,13 @@ pub fn fd_sync(mut ctx: FunctionEnvMut<'_, WasiEnv>, fd: WasiFd) -> Result<Errno
                     return Ok(Errno::Inval);
                 }
             }
-            Kind::Root { .. } | Kind::Dir { .. } => return Ok(Errno::Isdir),
+            // Like Linux: fsync of a directory makes its entries durable.
+            Kind::Root { .. } => return Ok(Errno::Success),
+            Kind::Dir { path, .. } => {
+                let path = path.clone();
+                drop(guard);
+                return Ok(sync_dir(&state.fs.root_fs, &path));
+            }
             // Linux fsync(2) returns EINVAL for fds "bound to a special file
             // (e.g., a pipe, FIFO, or socket) which does not support
             // synchronization.", mirror that behaviour
@@ -70,3 +76,15 @@ pub fn fd_sync(mut ctx: FunctionEnvMut<'_, WasiEnv>, fd: WasiFd) -> Result<Errno
 
     Ok(Errno::Success)
 }
+
+/// Flush the entries of the directory at `path` in `fs`.
+pub(crate) fn sync_dir(fs: &impl FileSystem, path: &std::path::Path) -> Errno {
+    match fs.sync_dir(path) {
+        Ok(()) => Errno::Success,
+        Err(err) => fs_error_into_wasi_err(err),
+    }
+}
+
+#[cfg(test)]
+#[path = "fd_sync_test.rs"]
+mod tests;

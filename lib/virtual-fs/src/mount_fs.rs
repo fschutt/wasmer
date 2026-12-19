@@ -917,6 +917,23 @@ impl FileSystem for MountFileSystem {
         let resolved = self.resolve_mount(path)?;
         resolved.fs.lock_key_at(&resolved.delegated_path)
     }
+
+    fn sync_dir(&self, path: &Path) -> Result<()> {
+        let path = self.prepare_path(path)?;
+
+        if let Some(node) = self.exact_node(&path) {
+            // A directory the mount table makes up has nothing to flush.
+            return match node.fs {
+                Some(fs) => fs.sync_dir(&node.source_path),
+                None => Ok(()),
+            };
+        }
+
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.sync_dir(&resolved.delegated_path),
+            None => Err(FsError::EntryNotFound),
+        }
+    }
 }
 
 #[derive(Debug)]
