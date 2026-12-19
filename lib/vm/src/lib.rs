@@ -21,6 +21,7 @@ mod function_env;
 mod global;
 mod imports;
 mod instance;
+mod mem_object;
 mod memory;
 mod mmap;
 mod probestack;
@@ -48,6 +49,7 @@ pub use crate::memory::{
     LinearMemory, NotifyLocation, VMMemory, VMOwnedMemory, VMSharedMemory,
     initialize_memory_with_data,
 };
+pub use crate::mem_object::{MAX_SEGMENTS, MemObject, MemoryBacking, Segment, Sharing};
 pub use crate::mmap::{Mmap, MmapType};
 pub use crate::probestack::PROBESTACK;
 pub use crate::sig_registry::SignatureRegistry;

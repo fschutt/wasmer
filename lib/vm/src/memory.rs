@@ -9,7 +9,8 @@ use crate::threadconditions::ThreadConditions;
 pub use crate::threadconditions::{NotifyLocation, WaiterError};
 use crate::trap::Trap;
 use crate::{
-    mmap::{Mmap, MmapType},
+    mem_object::{MAX_SEGMENTS, MemObject, MemoryBacking, Segment, Sharing},
+    mmap::{Mmap, MmapType, copy_gaps},
     store::MaybeInstanceOwned,
     threadconditions::ExpectedValue,
     vmcontext::VMMemoryDefinition,
@@ -32,6 +33,16 @@ struct WasmMmap {
     size: Pages,
     /// The owned memory definition used by the generated code
     vm_memory_definition: MaybeInstanceOwned<VMMemoryDefinition>,
+    /// The bytes of the reservation that guest offsets can reach (the
+    /// reservation without the offset guard).
+    bound: usize,
+    /// With [`MemoryBacking::Object`]: the object behind every guest byte
+    /// that no segment covers, mapped `MAP_SHARED` at the same offset over
+    /// `[0, bound)`. No other memory maps it.
+    base: Option<Arc<MemObject>>,
+    /// Objects mapped over parts of the memory (sorted by start, disjoint,
+    /// inside the current size).
+    segments: Vec<Segment>,
 }
 
 /// # SAFETY: Not safe by rust standards, since guest code may do weird things
@@ -110,9 +121,32 @@ impl WasmMmap {
                     .map_err(MemoryError::Region)?;
 
             let copy_len = self.alloc.len() - conf.offset_guard_size;
-            new_mmap.as_mut_slice()[..copy_len].copy_from_slice(&self.alloc.as_slice()[..copy_len]);
+            match &self.base {
+                // The bytes live in the object: map it again, nothing to copy.
+                Some(base) => {
+                    if base.len() < new_bytes {
+                        base.set_len(new_bytes).map_err(MemoryError::Region)?;
+                    }
+                    Self::map_base(&mut new_mmap, base, new_bytes, new_bytes)?;
+                }
+                None => copy_gaps(
+                    &self.alloc.as_slice()[..copy_len],
+                    &mut new_mmap.as_mut_slice()[..copy_len],
+                    &self.segment_spans(),
+                ),
+            }
+            // The base moves: the segments follow it. A copy-on-write
+            // segment keeps the bytes this memory wrote into it.
+            for s in &self.segments {
+                Self::map_segment(&mut new_mmap, s)?;
+                if s.sharing == Sharing::Private {
+                    new_mmap.as_mut_slice()[s.start..s.end()]
+                        .copy_from_slice(&self.alloc.as_slice()[s.start..s.end()]);
+                }
+            }
 
             self.alloc = new_mmap;
+            self.bound = new_bytes;
         } else if delta_bytes > 0 {
             // Make the newly allocated pages accessible.
             self.alloc
@@ -148,6 +182,10 @@ impl WasmMmap {
 
     /// Resets the memory down to a zero size
     fn reset(&mut self) -> Result<(), MemoryError> {
+        if let (Some(first), Some(last)) = (self.segments.first(), self.segments.last()) {
+            let (start, end) = (first.start, last.end());
+            self.unmap_object(start as u64, (end - start) as u64)?;
+        }
         self.size.0 = 0;
         // update memory definition
         unsafe {
@@ -158,14 +196,42 @@ impl WasmMmap {
         Ok(())
     }
 
-    /// Copies the memory
-    /// (in this case it performs a copy-on-write to save memory)
+    /// Copies the memory (an eager copy of the private bytes).
+    ///
+    /// Shared segments are not copied: the copy maps the same objects at
+    /// the same offsets, so they stay shared. Copy-on-write segments are
+    /// copied into the copy's own private memory. With an object backing
+    /// the copy gets a new object of its own.
     pub fn copy(&self) -> Result<Self, MemoryError> {
         let mem_length = self.size.bytes().0;
         let mut alloc = self
             .alloc
-            .copy(Some(mem_length))
+            .reserve_like(Some(mem_length))
             .map_err(MemoryError::Generic)?;
+        let accessible = alloc.as_slice_accessible().len();
+        let base = match &self.base {
+            Some(own) => {
+                let object = Arc::new(MemObject::new(own.len()).map_err(MemoryError::Region)?);
+                Self::map_base(&mut alloc, &object, self.bound, accessible)?;
+                Some(object)
+            }
+            None => None,
+        };
+        let shared: Vec<Segment> = self
+            .segments
+            .iter()
+            .filter(|s| s.sharing == Sharing::Shared)
+            .cloned()
+            .collect();
+        let spans: Vec<(usize, usize)> = shared.iter().map(|s| (s.start, s.len)).collect();
+        copy_gaps(
+            self.alloc.as_slice_arbitary(accessible),
+            alloc.as_mut_slice_arbitrary(accessible),
+            &spans,
+        );
+        for s in &shared {
+            Self::map_segment(&mut alloc, s)?;
+        }
         let base_ptr = alloc.as_mut_ptr();
         Ok(Self {
             vm_memory_definition: MaybeInstanceOwned::Host(Box::new(UnsafeCell::new(
@@ -176,7 +242,240 @@ impl WasmMmap {
             ))),
             alloc,
             size: self.size,
+            bound: self.bound,
+            base,
+            segments: shared,
         })
+    }
+
+    fn backing(&self) -> MemoryBacking {
+        if self.base.is_some() {
+            MemoryBacking::Object
+        } else {
+            MemoryBacking::Anonymous
+        }
+    }
+
+    fn segment_spans(&self) -> Vec<(usize, usize)> {
+        self.segments.iter().map(|s| (s.start, s.len)).collect()
+    }
+
+    /// Map `object` over `[0, bound)` of `alloc`, `MAP_SHARED`; the first
+    /// `accessible` bytes read-write, the rest `PROT_NONE`.
+    #[cfg(unix)]
+    fn map_base(
+        alloc: &mut Mmap,
+        object: &MemObject,
+        bound: usize,
+        accessible: usize,
+    ) -> Result<(), MemoryError> {
+        if bound == 0 {
+            return Ok(());
+        }
+        alloc
+            .map_object_fixed(0, bound, object, 0, Sharing::Shared, false)
+            .map_err(MemoryError::Region)?;
+        if accessible > 0 {
+            alloc
+                .make_accessible(0, accessible)
+                .map_err(MemoryError::Region)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn map_base(
+        _alloc: &mut Mmap,
+        _object: &MemObject,
+        _bound: usize,
+        _accessible: usize,
+    ) -> Result<(), MemoryError> {
+        unreachable!("an object backing needs a Unix host")
+    }
+
+    #[cfg(unix)]
+    fn map_segment(alloc: &mut Mmap, s: &Segment) -> Result<(), MemoryError> {
+        alloc
+            .map_object_fixed(s.start, s.len, &s.object, s.object_offset, s.sharing, true)
+            .map_err(MemoryError::Region)
+    }
+
+    #[cfg(not(unix))]
+    fn map_segment(_alloc: &mut Mmap, _s: &Segment) -> Result<(), MemoryError> {
+        unreachable!("segments need a Unix host")
+    }
+
+    /// Check that `start..start + len` is a non-empty run of whole host
+    /// pages inside the current memory size.
+    fn check_page_range(&self, start: u64, len: u64) -> Result<(usize, usize), MemoryError> {
+        let invalid = |reason: String| MemoryError::InvalidMemory { reason };
+        let page = region::page::size() as u64;
+        if len == 0 || start % page != 0 || len % page != 0 {
+            return Err(invalid(format!(
+                "the range {start:#x}+{len:#x} is not a run of whole host pages ({page:#x} bytes)"
+            )));
+        }
+        let size = self.size.bytes().0 as u64;
+        if start.checked_add(len).is_none_or(|end| end > size) {
+            return Err(invalid(format!(
+                "the range {start:#x}+{len:#x} is beyond the memory size {size:#x}"
+            )));
+        }
+        Ok((start as usize, len as usize))
+    }
+
+    /// Take `start..end` out of the segment list, splitting segments that
+    /// reach past it. Returns the pieces that were cut (no host call).
+    #[cfg(unix)]
+    fn cut_segments(&mut self, start: usize, end: usize) -> Vec<(usize, usize)> {
+        let mut cut = Vec::new();
+        let mut at = self.segments.partition_point(|s| s.end() <= start);
+        while at < self.segments.len() && self.segments[at].start < end {
+            let s = self.segments.remove(at);
+            let (cut_start, cut_end) = (s.start.max(start), s.end().min(end));
+            cut.push((cut_start, cut_end - cut_start));
+            if s.start < cut_start {
+                self.segments.insert(
+                    at,
+                    Segment {
+                        len: cut_start - s.start,
+                        ..s.clone()
+                    },
+                );
+                at += 1;
+            }
+            if cut_end < s.end() {
+                self.segments.insert(
+                    at,
+                    Segment {
+                        start: cut_end,
+                        len: s.end() - cut_end,
+                        object_offset: s.object_offset + (cut_end - s.start),
+                        object: s.object.clone(),
+                        sharing: s.sharing,
+                    },
+                );
+                at += 1;
+            }
+        }
+        cut
+    }
+
+    /// How many segments the memory holds once one is mapped over
+    /// `start..end`: the segments inside the range go, a segment reaching
+    /// over either edge splits.
+    #[cfg(unix)]
+    fn segments_after_map(&self, start: usize, end: usize) -> usize {
+        let first = self.segments.partition_point(|s| s.end() <= start);
+        let last = self.segments.partition_point(|s| s.start < end);
+        let overlapping = &self.segments[first..last.max(first)];
+        let splits = overlapping.first().is_some_and(|s| s.start < start) as usize
+            + overlapping.last().is_some_and(|s| s.end() > end) as usize;
+        self.segments.len() - overlapping.len() + splits + 1
+    }
+
+    /// Map `len` bytes of `object` from `object_offset` on over the guest
+    /// bytes `start..start + len` (whole host pages inside the memory),
+    /// replacing what was mapped there (`mmap` with `MAP_FIXED`).
+    #[cfg(unix)]
+    fn map_object(
+        &mut self,
+        start: u64,
+        len: u64,
+        object: Arc<MemObject>,
+        object_offset: u64,
+        sharing: Sharing,
+    ) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        let object_offset =
+            usize::try_from(object_offset).map_err(|_| MemoryError::InvalidMemory {
+                reason: "the object offset does not fit the host".to_string(),
+            })?;
+        if self.segments_after_map(start, start + len) > MAX_SEGMENTS {
+            return Err(MemoryError::Region(format!(
+                "this memory would hold more than {MAX_SEGMENTS} segments"
+            )));
+        }
+        let segment = Segment {
+            start,
+            len,
+            object,
+            object_offset,
+            sharing,
+        };
+        Self::map_segment(&mut self.alloc, &segment).map_err(|e| MemoryError::InvalidMemory {
+            reason: e.to_string(),
+        })?;
+        self.cut_segments(start, start + len);
+        let at = self.segments.partition_point(|s| s.end() <= start);
+        self.segments.insert(at, segment);
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn map_object(
+        &mut self,
+        _start: u64,
+        _len: u64,
+        _object: Arc<MemObject>,
+        _object_offset: u64,
+        _sharing: Sharing,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "memory objects need a Unix host".to_string(),
+        })
+    }
+
+    /// Remove the segments over `start..start + len` (`munmap`): those
+    /// bytes become zero pages of the memory's own backing again. Parts of
+    /// the range without a segment are left alone.
+    #[cfg(unix)]
+    fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        for (cut_start, cut_len) in self.cut_segments(start, start + len) {
+            match &self.base {
+                Some(base) => {
+                    base.zero(cut_start, cut_len).map_err(MemoryError::Region)?;
+                    self.alloc
+                        .map_object_fixed(
+                            cut_start,
+                            cut_len,
+                            base,
+                            cut_start,
+                            Sharing::Shared,
+                            true,
+                        )
+                        .map_err(MemoryError::Region)?;
+                }
+                None => self
+                    .alloc
+                    .map_anon_fixed(cut_start, cut_len, true)
+                    .map_err(MemoryError::Region)?,
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.check_page_range(start, len).map(|_| ())
+    }
+
+    /// The object behind the guest byte `offset`, the byte's offset in it,
+    /// and how it is mapped. The memory's own base object counts as
+    /// `Private`: no other memory maps it.
+    fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
+        let offset = usize::try_from(offset).ok()?;
+        let at = self.segments.partition_point(|s| s.end() <= offset);
+        if let Some(s) = self.segments.get(at).filter(|s| s.start <= offset) {
+            return Some((
+                s.object.clone(),
+                (s.object_offset + offset - s.start) as u64,
+                s.sharing,
+            ));
+        }
+        let base = self.base.as_ref().filter(|_| offset < self.bound)?;
+        Some((base.clone(), offset as u64, Sharing::Private))
     }
 }
 
@@ -225,7 +524,27 @@ impl VMOwnedMemory {
     /// This creates a `Memory` with owned metadata: this can be used to create a memory
     /// that will be imported into Wasm modules.
     pub fn new(memory: &MemoryType, style: &MemoryStyle) -> Result<Self, MemoryError> {
-        unsafe { Self::new_internal(memory, style, None, None, MmapType::Private) }
+        unsafe {
+            Self::new_internal(
+                memory,
+                style,
+                None,
+                None,
+                MmapType::Private,
+                MemoryBacking::Anonymous,
+            )
+        }
+    }
+
+    /// Like [`Self::new`], with the bytes in `backing`. Ask
+    /// [`LinearMemory::backing`] what the host gave: off Unix an `Object`
+    /// request falls back to `Anonymous`.
+    pub fn new_with_backing(
+        memory: &MemoryType,
+        style: &MemoryStyle,
+        backing: MemoryBacking,
+    ) -> Result<Self, MemoryError> {
+        unsafe { Self::new_internal(memory, style, None, None, MmapType::Private, backing) }
     }
 
     /// Create a new linear memory instance with specified minimum and maximum number of wasm pages
@@ -240,7 +559,16 @@ impl VMOwnedMemory {
         backing_file: std::path::PathBuf,
         memory_type: MmapType,
     ) -> Result<Self, MemoryError> {
-        unsafe { Self::new_internal(memory, style, None, Some(backing_file), memory_type) }
+        unsafe {
+            Self::new_internal(
+                memory,
+                style,
+                None,
+                Some(backing_file),
+                memory_type,
+                MemoryBacking::Anonymous,
+            )
+        }
     }
 
     /// Create a new linear memory instance with specified minimum and maximum number of wasm pages.
@@ -262,6 +590,29 @@ impl VMOwnedMemory {
                 Some(vm_memory_location),
                 None,
                 MmapType::Private,
+                MemoryBacking::Anonymous,
+            )
+        }
+    }
+
+    /// Like [`Self::from_definition`], with the bytes in `backing`.
+    ///
+    /// # Safety
+    /// - `vm_memory_location` must point to a valid location in VM memory.
+    pub unsafe fn from_definition_with_backing(
+        memory: &MemoryType,
+        style: &MemoryStyle,
+        vm_memory_location: NonNull<VMMemoryDefinition>,
+        backing: MemoryBacking,
+    ) -> Result<Self, MemoryError> {
+        unsafe {
+            Self::new_internal(
+                memory,
+                style,
+                Some(vm_memory_location),
+                None,
+                MmapType::Private,
+                backing,
             )
         }
     }
@@ -289,6 +640,7 @@ impl VMOwnedMemory {
                 Some(vm_memory_location),
                 backing_file,
                 memory_type,
+                MemoryBacking::Anonymous,
             )
         }
     }
@@ -300,8 +652,16 @@ impl VMOwnedMemory {
         vm_memory_location: Option<NonNull<VMMemoryDefinition>>,
         backing_file: Option<std::path::PathBuf>,
         memory_type: MmapType,
+        backing: MemoryBacking,
     ) -> Result<Self, MemoryError> {
         unsafe {
+            let backing = backing.effective();
+            if backing == MemoryBacking::Object && backing_file.is_some() {
+                return Err(MemoryError::InvalidMemory {
+                    reason: "a memory backed by a file cannot also be backed by an object"
+                        .to_string(),
+                });
+            }
             if memory.minimum > Pages::max_value() {
                 return Err(MemoryError::MinimumMemoryTooLarge {
                     min_requested: memory.minimum,
@@ -352,12 +712,30 @@ impl VMOwnedMemory {
             )
             .map_err(MemoryError::Region)?;
 
-            let base_ptr = alloc.as_mut_ptr();
             let mem_length = memory
                 .minimum
                 .bytes()
                 .0
                 .max(alloc.as_slice_accessible().len());
+            let base = match backing {
+                MemoryBacking::Anonymous => None,
+                MemoryBacking::Object => {
+                    // Size the object for the largest the memory can get, so
+                    // a moving grow need not resize it (macOS resizes a
+                    // shm object only once). It is sparse: only written
+                    // pages cost memory.
+                    let most = memory
+                        .maximum
+                        .unwrap_or_else(Pages::max_value)
+                        .bytes()
+                        .0
+                        .max(minimum_bytes);
+                    let object = Arc::new(MemObject::new(most).map_err(MemoryError::Region)?);
+                    WasmMmap::map_base(&mut alloc, &object, minimum_bytes, mem_length)?;
+                    Some(object)
+                }
+            };
+            let base_ptr = alloc.as_mut_ptr();
             let mmap = WasmMmap {
                 vm_memory_definition: if let Some(mem_loc) = vm_memory_location {
                     {
@@ -375,6 +753,9 @@ impl VMOwnedMemory {
                 },
                 alloc,
                 size: Bytes::from(mem_length).try_into().unwrap(),
+                bound: minimum_bytes,
+                base,
+                segments: Vec::new(),
             };
 
             Ok(Self {
@@ -465,6 +846,30 @@ impl LinearMemory for VMOwnedMemory {
     fn as_shared(&self) -> Result<VMSharedMemory, MemoryError> {
         Err(MemoryError::MemoryNotShared)
     }
+
+    fn backing(&self) -> MemoryBacking {
+        self.mmap.backing()
+    }
+
+    fn map_object(
+        &mut self,
+        start: u64,
+        len: u64,
+        object: Arc<MemObject>,
+        object_offset: u64,
+        sharing: Sharing,
+    ) -> Result<(), MemoryError> {
+        self.mmap
+            .map_object(start, len, object, object_offset, sharing)
+    }
+
+    fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.unmap_object(start, len)
+    }
+
+    fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
+        self.mmap.object_at(offset)
+    }
 }
 
 /// A shared linear memory instance.
@@ -485,6 +890,15 @@ impl VMSharedMemory {
     /// that will be imported into Wasm modules.
     pub fn new(memory: &MemoryType, style: &MemoryStyle) -> Result<Self, MemoryError> {
         Ok(VMOwnedMemory::new(memory, style)?.to_shared())
+    }
+
+    /// Like [`Self::new`], with the bytes in `backing`.
+    pub fn new_with_backing(
+        memory: &MemoryType,
+        style: &MemoryStyle,
+        backing: MemoryBacking,
+    ) -> Result<Self, MemoryError> {
+        Ok(VMOwnedMemory::new_with_backing(memory, style, backing)?.to_shared())
     }
 
     /// Create a new linear memory instance with specified minimum and maximum number of wasm pages
@@ -516,6 +930,27 @@ impl VMSharedMemory {
     ) -> Result<Self, MemoryError> {
         unsafe {
             Ok(VMOwnedMemory::from_definition(memory, style, vm_memory_location)?.to_shared())
+        }
+    }
+
+    /// Like [`Self::from_definition`], with the bytes in `backing`.
+    ///
+    /// # Safety
+    /// - `vm_memory_location` must point to a valid location in VM memory.
+    pub unsafe fn from_definition_with_backing(
+        memory: &MemoryType,
+        style: &MemoryStyle,
+        vm_memory_location: NonNull<VMMemoryDefinition>,
+        backing: MemoryBacking,
+    ) -> Result<Self, MemoryError> {
+        unsafe {
+            Ok(VMOwnedMemory::from_definition_with_backing(
+                memory,
+                style,
+                vm_memory_location,
+                backing,
+            )?
+            .to_shared())
         }
     }
 
@@ -646,6 +1081,32 @@ impl LinearMemory for VMSharedMemory {
     fn thread_conditions(&self) -> Option<&ThreadConditions> {
         Some(&self.conditions)
     }
+
+    fn backing(&self) -> MemoryBacking {
+        self.mmap.read().unwrap().backing()
+    }
+
+    fn map_object(
+        &mut self,
+        start: u64,
+        len: u64,
+        object: Arc<MemObject>,
+        object_offset: u64,
+        sharing: Sharing,
+    ) -> Result<(), MemoryError> {
+        self.mmap
+            .write()
+            .unwrap()
+            .map_object(start, len, object, object_offset, sharing)
+    }
+
+    fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.write().unwrap().unmap_object(start, len)
+    }
+
+    fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
+        self.mmap.read().unwrap().object_at(offset)
+    }
 }
 
 impl From<VMOwnedMemory> for VMMemory {
@@ -748,6 +1209,30 @@ impl LinearMemory for VMMemory {
     fn thread_conditions(&self) -> Option<&ThreadConditions> {
         self.0.thread_conditions()
     }
+
+    fn backing(&self) -> MemoryBacking {
+        self.0.backing()
+    }
+
+    fn map_object(
+        &mut self,
+        start: u64,
+        len: u64,
+        object: Arc<MemObject>,
+        object_offset: u64,
+        sharing: Sharing,
+    ) -> Result<(), MemoryError> {
+        self.0
+            .map_object(start, len, object, object_offset, sharing)
+    }
+
+    fn unmap_object(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.0.unmap_object(start, len)
+    }
+
+    fn object_at(&self, offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
+        self.0.object_at(offset)
+    }
 }
 
 impl VMMemory {
@@ -762,6 +1247,52 @@ impl VMMemory {
         } else {
             Self(Box::new(VMOwnedMemory::new(memory, style)?))
         })
+    }
+
+    /// Like [`Self::new`], with the bytes in `backing`.
+    pub fn new_with_backing(
+        memory: &MemoryType,
+        style: &MemoryStyle,
+        backing: MemoryBacking,
+    ) -> Result<Self, MemoryError> {
+        Ok(if memory.shared {
+            Self(Box::new(VMSharedMemory::new_with_backing(
+                memory, style, backing,
+            )?))
+        } else {
+            Self(Box::new(VMOwnedMemory::new_with_backing(
+                memory, style, backing,
+            )?))
+        })
+    }
+
+    /// Like [`Self::from_definition`], with the bytes in `backing`.
+    ///
+    /// # Safety
+    /// - `vm_memory_location` must point to a valid location in VM memory.
+    pub unsafe fn from_definition_with_backing(
+        memory: &MemoryType,
+        style: &MemoryStyle,
+        vm_memory_location: NonNull<VMMemoryDefinition>,
+        backing: MemoryBacking,
+    ) -> Result<Self, MemoryError> {
+        unsafe {
+            Ok(if memory.shared {
+                Self(Box::new(VMSharedMemory::from_definition_with_backing(
+                    memory,
+                    style,
+                    vm_memory_location,
+                    backing,
+                )?))
+            } else {
+                Self(Box::new(VMOwnedMemory::from_definition_with_backing(
+                    memory,
+                    style,
+                    vm_memory_location,
+                    backing,
+                )?))
+            })
+        }
     }
 
     /// Returns the number of pages in the allocated memory block
@@ -924,6 +1455,42 @@ where
     ///
     /// Will be [`None`] if the memory does not support atomics.
     fn thread_conditions(&self) -> Option<&ThreadConditions> {
+        None
+    }
+
+    /// What backs the bytes of this memory.
+    fn backing(&self) -> MemoryBacking {
+        MemoryBacking::Anonymous
+    }
+
+    /// Map `len` bytes of `object`, from `object_offset` on, over the guest
+    /// bytes `start..start + len`, replacing what was there (the engine
+    /// side of `mmap` with `MAP_FIXED`). `start`, `len` and `object_offset`
+    /// are host page multiples and the range lies inside the memory.
+    fn map_object(
+        &mut self,
+        _start: u64,
+        _len: u64,
+        _object: Arc<MemObject>,
+        _object_offset: u64,
+        _sharing: Sharing,
+    ) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "map_object() is not supported".to_string(),
+        })
+    }
+
+    /// Take the objects mapped over `start..start + len` out again: those
+    /// bytes read as zero (the engine side of `munmap`).
+    fn unmap_object(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "unmap_object() is not supported".to_string(),
+        })
+    }
+
+    /// The object behind the guest byte `offset`, the byte's offset in that
+    /// object, and how it is mapped. `None` for anonymous bytes.
+    fn object_at(&self, _offset: u64) -> Option<(Arc<MemObject>, u64, Sharing)> {
         None
     }
 }
