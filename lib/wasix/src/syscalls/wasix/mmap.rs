@@ -7,7 +7,7 @@
 //! mappings answer `Nodev`; they come with the inode registry.
 
 use super::*;
-use crate::state::mmap::{MAP_PAGE, MapKind, Region};
+use crate::state::mmap::{MAP_PAGE, MapKind, MmapTable, Region};
 use crate::syscalls::*;
 
 /// `PROT_*`, `MAP_*`, `MS_*` and `MADV_*` values of the ABI (those of
@@ -106,12 +106,79 @@ fn round_up(len: u64) -> Option<u64> {
         .map(|l| l / MAP_PAGE * MAP_PAGE)
 }
 
-fn mem_errno(err: MemoryError) -> Errno {
+pub(super) fn mem_errno(err: MemoryError) -> Errno {
     match err {
         MemoryError::InvalidMemory { .. } => Errno::Inval,
         MemoryError::UnsupportedOperation { .. } => Errno::Notsup,
         _ => Errno::Nomem,
     }
+}
+
+/// Find the range for a new mapping of `len` bytes: `fixed` replaces what
+/// is mapped there (objects come out, bytes are zero), otherwise a range an
+/// earlier mapping left free, else the end of the memory grown for it.
+pub(super) fn reserve(
+    memory: &Memory,
+    store: &mut impl AsStoreMut,
+    table: &mut MmapTable,
+    fixed: Option<u64>,
+    len: u64,
+) -> Result<u64, Errno> {
+    match fixed {
+        Some(at) => {
+            let size = memory.view(&*store).data_size();
+            if at.checked_add(len).is_none_or(|end| end > size) {
+                return Err(Errno::Nomem);
+            }
+            memory
+                .unmap_object(&mut *store, at, len)
+                .and_then(|()| memory.discard(&mut *store, at, len))
+                .map_err(mem_errno)?;
+            table.remove(at, len);
+            Ok(at)
+        }
+        None => match table.place(len) {
+            Some(at) => Ok(at),
+            None => {
+                let pages = u32::try_from(len / MAP_PAGE).map_err(|_| Errno::Nomem)?;
+                let prev = memory.grow(&mut *store, pages).map_err(|_| Errno::Nomem)?;
+                let at = prev.bytes().0 as u64;
+                table.grew(at, len);
+                Ok(at)
+            }
+        },
+    }
+}
+
+/// Give back a range [`reserve`] returned when the mapping failed after it.
+pub(super) fn unreserve(table: &mut MmapTable, start: u64, len: u64) {
+    table.insert(Region {
+        start,
+        len,
+        kind: MapKind::Private,
+        prot: 0,
+    });
+    table.remove(start, len);
+}
+
+/// Unmap what is mapped over `start..start + len`: shared objects come
+/// out, private pages become zero, and the table forgets the range.
+pub(super) fn unmap_range(
+    memory: &Memory,
+    store: &mut impl AsStoreMut,
+    table: &mut MmapTable,
+    start: u64,
+    len: u64,
+) -> Result<(), Errno> {
+    for piece in table.overlapping(start, len) {
+        match piece.kind {
+            MapKind::Shared => memory.unmap_object(&mut *store, piece.start, piece.len),
+            MapKind::Private => memory.discard(&mut *store, piece.start, piece.len),
+        }
+        .map_err(mem_errno)?;
+    }
+    table.remove(start, len);
+    Ok(())
 }
 
 /// ### `mmap()`
@@ -154,51 +221,21 @@ pub fn mmap<M: MemorySize>(
     let (env, mut store) = ctx.data_and_store_mut();
     let memory = unsafe { env.memory() };
     let mut table = env.state.mmaps.lock().unwrap();
-    let size = memory.view(&store).data_size();
-    let start = match req.fixed {
-        Some(at) => {
-            if at.checked_add(req.len).is_none_or(|end| end > size) {
-                return Ok(Errno::Nomem);
-            }
-            if req.noreplace && table.is_mapped(at, req.len) {
-                return Ok(Errno::Exist);
-            }
-            // Whatever was there goes: objects come out, bytes are zero.
-            if let Err(err) = memory
-                .unmap_object(&mut store, at, req.len)
-                .and_then(|()| memory.discard(&mut store, at, req.len))
-            {
-                return Ok(mem_errno(err));
-            }
-            table.remove(at, req.len);
-            at
-        }
-        None => match table.place(req.len) {
-            Some(at) => at,
-            None => {
-                let pages = (req.len / MAP_PAGE) as u32;
-                match memory.grow(&mut store, pages) {
-                    Ok(prev) => {
-                        let at = prev.bytes().0 as u64;
-                        table.grew(at, req.len);
-                        at
-                    }
-                    Err(_) => return Ok(Errno::Nomem),
-                }
-            }
-        },
+    if req.noreplace
+        && let Some(at) = req.fixed
+        && table.is_mapped(at, req.len)
+    {
+        return Ok(Errno::Exist);
+    }
+    let start = match reserve(&memory, &mut store, &mut table, req.fixed, req.len) {
+        Ok(start) => start,
+        Err(errno) => return Ok(errno),
     };
     if req.kind == MapKind::Shared
         && let Err(err) = memory.map_new_shared(&mut store, start, req.len)
     {
         // Give the range back: placed or grown, it is free again.
-        table.insert(Region {
-            start,
-            len: req.len,
-            kind: MapKind::Private,
-            prot: req.prot,
-        });
-        table.remove(start, req.len);
+        unreserve(&mut table, start, req.len);
         return Ok(mem_errno(err));
     }
     table.insert(Region {
@@ -239,17 +276,10 @@ pub fn munmap<M: MemorySize>(
     let (env, mut store) = ctx.data_and_store_mut();
     let memory = unsafe { env.memory() };
     let mut table = env.state.mmaps.lock().unwrap();
-    for piece in table.overlapping(addr, len) {
-        let done = match piece.kind {
-            MapKind::Shared => memory.unmap_object(&mut store, piece.start, piece.len),
-            MapKind::Private => memory.discard(&mut store, piece.start, piece.len),
-        };
-        if let Err(err) = done {
-            return Ok(mem_errno(err));
-        }
-    }
-    table.remove(addr, len);
-    Ok(Errno::Success)
+    Ok(match unmap_range(&memory, &mut store, &mut table, addr, len) {
+        Ok(()) => Errno::Success,
+        Err(errno) => errno,
+    })
 }
 
 /// ### `mprotect()`
