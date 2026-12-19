@@ -1093,7 +1093,17 @@ mod tests {
                         .and_then(unix_timestamp_nanos)
                         .unwrap_or(0),
                     len: contents.len() as u64,
-                    mode: 0,
+                    mode: {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            metadata.permissions().mode() & 0o7777
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            0
+                        }
+                    },
                 })
             }]
         );

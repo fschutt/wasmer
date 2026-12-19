@@ -1812,7 +1812,7 @@ mod test_filesystem {
                 accessed,
                 created,
                 modified,
-                len: 0
+                len: 0,
                 mode: 0,
             }) if accessed == created && created == modified && modified > 0
         ));
@@ -1830,7 +1830,7 @@ mod test_filesystem {
                 accessed,
                 created,
                 modified,
-                len: 0
+                len: 0,
                 mode: 0,
             } if accessed == created && created == modified && modified > 0
         ));
@@ -1847,7 +1847,7 @@ mod test_filesystem {
                     accessed,
                     created,
                     modified,
-                    len: 0
+                    len: 0,
                     mode: 0,
                 }) if
                     accessed == foo_metadata.accessed &&
@@ -1864,7 +1864,7 @@ mod test_filesystem {
                     accessed,
                     created,
                     modified,
-                    len: 0
+                    len: 0,
                     mode: 0,
                 }) if
                     accessed <= foo_metadata.accessed &&
