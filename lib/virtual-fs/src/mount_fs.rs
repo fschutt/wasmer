@@ -145,6 +145,39 @@ impl MountFileSystem {
         }
     }
 
+    /// Mounts `fs` (its `source_path`) at `path` as a union with what is
+    /// already visible there. `mount_with_source` refuses a path that has a
+    /// mount and hides the directory of an outer mount; two packages that
+    /// both mount `/bin`, or one that mounts `/bin` over the commands already
+    /// written there, lost files that way. Here the files already at `path`
+    /// stay first (they win where both have a name), the new mount fills in
+    /// the rest, and writes go where they went before.
+    pub fn mount_union_with_source(
+        &self,
+        path: impl AsRef<Path>,
+        source_path: impl AsRef<Path>,
+        fs: Arc<dyn FileSystem + Send + Sync>,
+    ) -> Result<()> {
+        let existing = self.resolve_mount(path.as_ref()).filter(|resolved| {
+            resolved
+                .fs
+                .metadata(&resolved.delegated_path)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        });
+        let Some(existing) = existing else {
+            return self.mount_with_source(path, source_path, fs);
+        };
+        let upper: Arc<dyn FileSystem + Send + Sync> =
+            Arc::new(ScopedFileSystem::new(existing.fs, existing.delegated_path));
+        let lower: Arc<dyn FileSystem + Send + Sync> = Arc::new(ScopedFileSystem::new(
+            fs,
+            Self::normalize_source_path(source_path.as_ref()),
+        ));
+        let union = OverlayFileSystem::new(ArcFileSystem::new(upper), [ArcFileSystem::new(lower)]);
+        self.set_mount(path, Arc::new(union))
+    }
+
     pub fn filesystem_at(
         &self,
         path: impl AsRef<Path>,

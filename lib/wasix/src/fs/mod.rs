@@ -807,8 +807,11 @@ impl WasiFs {
                 ))?;
         }
 
+        // A package may mount where another package, or the commands already
+        // written to /bin, are: union it with what is there instead of
+        // refusing it (which also skipped the package's later mounts).
         for mount in &package_mounts.mounts {
-            self.root_fs.root().mount_with_source(
+            self.root_fs.root().mount_union_with_source(
                 &mount.guest_path,
                 &mount.source_path,
                 Self::writable_package_mount(mount.fs.clone(), self.root_fs.memory_limiter()),
@@ -3732,6 +3735,63 @@ mod tests {
         root.stack_root_filesystem(lower).unwrap();
 
         assert!(root.writable_root().is_some());
+    }
+
+    /// Two packages that mount `/bin`, over a `/bin/sh` already in the root
+    /// file system: every file stays visible. Before, the first mount hid
+    /// `/bin/sh` and the second failed with "file exists" and was dropped
+    /// (`--use` of gawk, m4 or make hid the bash of another package).
+    #[tokio::test]
+    async fn conditional_union_keeps_files_of_packages_sharing_a_directory() {
+        let inodes = WasiInodes::new();
+        let fs_backing =
+            WasiFsRoot::from_filesystem(Arc::new(RootFileSystemBuilder::default().build_tmp()));
+        let wasi_fs = WasiFs::new_init(fs_backing, &inodes, FS_ROOT_INO).unwrap();
+        let _ = wasi_fs.root_fs.create_dir(Path::new("/bin"));
+        wasi_fs
+            .root_fs
+            .new_open_options()
+            .create(true)
+            .write(true)
+            .open(Path::new("/bin/sh"))
+            .unwrap();
+
+        let package = |name: &str, file: &str| {
+            let bin = TmpFileSystem::new();
+            bin.new_open_options()
+                .create(true)
+                .write(true)
+                .open(Path::new("/").join(file))
+                .unwrap();
+            BinaryPackage {
+                id: PackageId::new_named(name, "0.1.0".parse().unwrap()),
+                package_ids: vec![],
+                webc_version: webc::Version::V3,
+                when_cached: None,
+                entrypoint_cmd: None,
+                hash: OnceCell::new(),
+                package_mounts: Some(Arc::new(BinaryPackageMounts {
+                    root_layer: None,
+                    mounts: vec![BinaryPackageMount {
+                        guest_path: PathBuf::from("/bin"),
+                        fs: Arc::new(bin),
+                        source_path: PathBuf::from("/"),
+                    }],
+                })),
+                commands: vec![],
+                uses: vec![],
+                additional_host_mapped_directories: vec![],
+            }
+        };
+
+        wasi_fs.conditional_union(&package("ns/gawk", "gawk")).await.unwrap();
+        wasi_fs.conditional_union(&package("ns/make", "make")).await.unwrap();
+        for file in ["/bin/sh", "/bin/gawk", "/bin/make"] {
+            assert!(
+                wasi_fs.root_fs.metadata(Path::new(file)).unwrap().is_file(),
+                "{file} is not visible"
+            );
+        }
     }
 
     #[tokio::test]
