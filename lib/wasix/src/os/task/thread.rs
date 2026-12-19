@@ -407,6 +407,11 @@ impl WasiThread {
         }
     }
 
+    /// Whether a signal waits to be processed.
+    pub fn has_signals(&self) -> bool {
+        !self.state.signals.lock().unwrap().0.is_empty()
+    }
+
     /// Returns all the signals that are waiting to be processed
     pub fn has_signals_or_subscribe(&self, waker: &Waker) -> bool {
         let mut guard = self.state.signals.lock().unwrap();

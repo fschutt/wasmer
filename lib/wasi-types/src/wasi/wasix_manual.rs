@@ -402,6 +402,19 @@ impl From<ExitCode> for i32 {
     }
 }
 
+wai_bindgen_rust::bitflags::bitflags! {
+    /// What `proc_sigaction` reports for one signal: the libc's disposition after
+    /// sigaction() or signal() changed it.
+    #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
+    #[derive(Default)]
+    pub struct SigactionFlags : u32 {
+        /// A function handles the signal (not SIG_DFL, not SIG_IGN).
+        const HANDLER = 1 << 0;
+        /// The handler has SA_RESTART: waitpid, read and accept go on after it.
+        const RESTART = 1 << 1;
+    }
+}
+
 // TODO: if necessary, must be implemented in wit-bindgen
 unsafe impl ValueType for EpollType {
     #[inline]

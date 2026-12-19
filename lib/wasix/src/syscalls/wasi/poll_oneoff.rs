@@ -483,6 +483,7 @@ where
     // We use asyncify with a deep sleep to wait on new IO events
     let res = __asyncify_with_deep_sleep::<M, Result<Vec<EventResult>, Errno>, _>(
         ctx,
+        AfterHandler::Interrupt,
         Box::pin(trigger),
     )?;
     match res {

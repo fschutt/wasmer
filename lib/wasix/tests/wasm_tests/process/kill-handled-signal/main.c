@@ -3,10 +3,11 @@
 // registered. The handler exits with 40 + signal, so the parent sees a normal exit with
 // that code, not a termination by the signal.
 //
-// A handler that only sets a flag and returns must end a blocking poll(-1), nanosleep
-// or waitpid with EINTR, as on Linux; the call must not go on waiting. The parent sends
-// the signal again every 50 ms, since one that lands before the call starts is handled
-// at its entry and does not interrupt it (Linux has the same window).
+// A handler that only sets a flag and returns must end a blocking poll(-1) or
+// nanosleep with EINTR, as on Linux, also with SA_RESTART; the call must not go on
+// waiting. The parent sends the signal again every 50 ms, since one that lands before
+// the call starts is handled at its entry and does not interrupt it (Linux has the same
+// window). waitpid, read and accept follow SA_RESTART: signal/sigaction-restart.
 #include <errno.h>
 #include <poll.h>
 #include <signal.h>
@@ -37,33 +38,17 @@ static int flag_child(int sig, const char *how) {
   int quiet[2];
   if (pipe(quiet) != 0) return 9;
   struct pollfd pfd = {quiet[0], POLLIN, 0};
-  pid_t grandchild = -1;
-  if (!strcmp(how, "waitpid")) {
-    char *argv[] = {"main.wasm", "sleep", NULL};
-    if (posix_spawn(&grandchild, "./main-not-asyncified.wasm", NULL, NULL, argv, environ) != 0)
-      return 4;
-  }
   if (write(1, "r", 1) != 1) return 3;
   for (;;) {
     int r;
     if (!strcmp(how, "poll")) {
       r = poll(&pfd, 1, -1);
-    } else if (!strcmp(how, "sleep")) {
+    } else {
       struct timespec ts = {1000, 0};
       r = nanosleep(&ts, NULL);
-    } else {
-      int st;
-      r = waitpid(grandchild, &st, 0);
     }
     if (r == -1 && errno == EINTR && flagged == sig) break;
     if (r != -1 || errno != EINTR) return 5;
-  }
-  if (grandchild > 0) {
-    // EINTR reaped nothing: the grandchild is still a child and waitpid finds it.
-    int st = 0;
-    if (kill(grandchild, SIGKILL) != 0) return 6;
-    if (waitpid(grandchild, &st, 0) != grandchild) return 7;
-    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL) return 8;
   }
   return 0;
 }
@@ -161,9 +146,6 @@ static int run_child(int sig) {
 }
 
 int main(int argc, char **argv) {
-  if (argc >= 2 && !strcmp(argv[1], "sleep")) {
-    for (;;) sleep(1);
-  }
   if (argc >= 4 && !strcmp(argv[1], "flag")) return flag_child(atoi(argv[2]), argv[3]);
   if (argc >= 3 && !strcmp(argv[1], "child")) {
     int sig = atoi(argv[2]);
@@ -179,7 +161,7 @@ int main(int argc, char **argv) {
   int fails = 0;
   const int sigs[] = {SIGINT, SIGQUIT, SIGABRT, SIGTERM};
   for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) fails += run_child(sigs[i]);
-  const char *hows[] = {"poll", "sleep", "waitpid"};
+  const char *hows[] = {"poll", "sleep"};
   for (unsigned i = 0; i < sizeof hows / sizeof hows[0]; i++) {
     fails += run_flag_child(SIGINT, hows[i]);
     fails += run_flag_child(SIGTERM, hows[i]);
