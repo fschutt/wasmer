@@ -163,7 +163,10 @@ impl BinFactory {
                             );
                         }
                         commit_script_args(&env, rewritten_args);
-                        return spawn_exec_wasm(data, name.as_str(), env, &self.runtime).await;
+                        let exe = ExePathGuard::set(&env, &name);
+                        let spawned =
+                            spawn_exec_wasm(data, name.as_str(), env, &self.runtime).await;
+                        return exe.keep_if_ok(spawned);
                     }
                     Executable::Module(module) => {
                         commit_script_args(&env, rewritten_args);
@@ -178,7 +181,9 @@ impl BinFactory {
                             env.prepare_spawn(cmd);
                         }
 
-                        return spawn_exec(pkg, name.as_str(), env, &self.runtime).await;
+                        let exe = ExePathGuard::set(&env, &name);
+                        let spawned = spawn_exec(pkg, name.as_str(), env, &self.runtime).await;
+                        return exe.keep_if_ok(spawned);
                     }
                     Executable::Script(script) => {
                         let script_path = invoked_as.unwrap_or_else(|| name.clone());
@@ -336,6 +341,31 @@ impl BinFactory {
                 Ok(None)
             }
         }
+    }
+}
+
+/// Points `/proc/self/exe` of a process being spawned at the program it
+/// loads. A spawn that fails puts the previous path back: on `proc_exec4`'s
+/// non-vfork path the caller shares this state and keeps running its own
+/// program.
+struct ExePathGuard {
+    state: Arc<crate::state::WasiState>,
+    previous: Option<String>,
+}
+
+impl ExePathGuard {
+    fn set(env: &WasiEnv, path: &str) -> Self {
+        let state = env.state.clone();
+        let previous = state.fs.exe_path();
+        state.fs.set_exe_path(path);
+        Self { state, previous }
+    }
+
+    fn keep_if_ok<T, E>(self, result: Result<T, E>) -> Result<T, E> {
+        if result.is_err() {
+            self.state.fs.replace_exe_path(self.previous);
+        }
+        result
     }
 }
 

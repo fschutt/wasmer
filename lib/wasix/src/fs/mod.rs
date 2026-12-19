@@ -558,6 +558,14 @@ impl WasiFsRoot {
             .map(|node| node.map(|node| proc_mounts::proc_metadata(node, &self.root)))
     }
 
+    /// Whether `path` is `/proc/self/exe` of the `/proc` view.
+    pub(crate) fn is_proc_self_exe(&self, path: &Path) -> bool {
+        matches!(
+            self.proc_node(path),
+            Some(Ok(proc_mounts::ProcNode::SelfExe))
+        )
+    }
+
     /// Writes below `/proc` are refused: the view is read-only.
     fn refuse_in_proc(&self, path: &Path) -> virtual_fs::Result<()> {
         match self.proc_path(path) {
@@ -570,8 +578,10 @@ impl WasiFsRoot {
 impl FileSystem for WasiFsRoot {
     fn readlink(&self, path: &Path) -> virtual_fs::Result<PathBuf> {
         if let Some(node) = self.proc_node(path) {
-            node?;
-            return Err(FsError::InvalidInput);
+            return match node? {
+                proc_mounts::ProcNode::SelfExe => Err(FsError::EntryNotFound),
+                _ => Err(FsError::InvalidInput),
+            };
         }
         self.root.readlink(path)
     }
@@ -582,7 +592,9 @@ impl FileSystem for WasiFsRoot {
                 proc_mounts::ProcNode::Dir => Ok(virtual_fs::ReadDir::new(
                     proc_mounts::proc_dir_entries(&self.proc_path(path).unwrap(), &self.root),
                 )),
-                proc_mounts::ProcNode::Mounts => Err(FsError::BaseNotDirectory),
+                proc_mounts::ProcNode::Mounts | proc_mounts::ProcNode::SelfExe => {
+                    Err(FsError::BaseNotDirectory)
+                }
             };
         }
         let entries = self.root.read_dir(path)?;
@@ -639,6 +651,10 @@ impl FileSystem for WasiFsRoot {
     }
 
     fn metadata(&self, path: &Path) -> virtual_fs::Result<virtual_fs::Metadata> {
+        if self.is_proc_self_exe(path) {
+            // Following the link: the shared view has no program to point at.
+            return Err(FsError::EntryNotFound);
+        }
         if let Some(md) = self.proc_metadata(path) {
             return md;
         }
@@ -685,6 +701,7 @@ impl virtual_fs::FileOpener for WasiFsRoot {
                     proc_mounts::render_mounts(&self.root).into_bytes(),
                 ))),
                 proc_mounts::ProcNode::Dir => Err(FsError::NotAFile),
+                proc_mounts::ProcNode::SelfExe => Err(FsError::EntryNotFound),
             };
         }
         self.root
@@ -713,6 +730,10 @@ pub struct WasiFs {
     pub root_inode: InodeGuard,
     pub has_unioned: Mutex<HashSet<PackageId>>,
     ephemeral_symlinks: Arc<RwLock<HashMap<PathBuf, EphemeralSymlinkEntry>>>,
+    /// The guest path of the program this process runs, the target of
+    /// `/proc/self/exe`. Each process has its own: a fork copies it, and a
+    /// spawn or exec sets the path of the program it loads.
+    exe_path: RwLock<Option<String>>,
     /// Rights each preopen was configured with. Every path operation is capped
     /// by the ceiling of the preopen that owns what it resolves to, however
     /// the path got there. Keyed by inode identity: inode numbers derive from
@@ -772,6 +793,36 @@ impl WasiFs {
                 relative_path,
             },
         );
+    }
+
+    /// The guest path of the program this process runs (`/proc/self/exe`).
+    pub fn exe_path(&self) -> Option<String> {
+        self.exe_path.read().unwrap().clone()
+    }
+
+    /// Sets the guest path of the program this process runs. It should be
+    /// absolute: `/proc/self/exe` points at it as given.
+    pub fn set_exe_path(&self, path: impl Into<String>) {
+        *self.exe_path.write().unwrap() = Some(path.into());
+    }
+
+    /// Replaces the program path, `None` included.
+    pub(crate) fn replace_exe_path(&self, path: Option<String>) {
+        *self.exe_path.write().unwrap() = path;
+    }
+
+    /// `/proc/self/exe` of this process as a virtual symlink, like an
+    /// ephemeral one: the link's key and its target. `None` when `full_path` is
+    /// not that node or the process has no program path.
+    fn proc_self_exe_at(&self, full_path: &Path) -> Option<(PathBuf, PathBuf)> {
+        if !self.root_fs.is_proc_self_exe(full_path) {
+            return None;
+        }
+        let exe = self.exe_path()?;
+        let key = PosixPath::from_path(full_path)
+            .normalize_virtual_symlink_key()
+            .into_path_buf();
+        Some((key, PathBuf::from(exe)))
     }
 
     pub(crate) fn ephemeral_symlink_at(&self, full_path: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -852,6 +903,7 @@ impl WasiFs {
             root_inode: self.root_inode.clone(),
             has_unioned: Mutex::new(self.has_unioned.lock().unwrap().clone()),
             ephemeral_symlinks: self.ephemeral_symlinks.clone(),
+            exe_path: RwLock::new(self.exe_path.read().unwrap().clone()),
             preopen_ceilings: RwLock::new(self.preopen_ceilings.read().unwrap().clone()),
             init_preopens: self.init_preopens.clone(),
             init_vfs_preopens: self.init_vfs_preopens.clone(),
@@ -1058,6 +1110,7 @@ impl WasiFs {
             root_inode,
             has_unioned: Mutex::new(HashSet::new()),
             ephemeral_symlinks: Arc::new(RwLock::new(HashMap::new())),
+            exe_path: RwLock::new(None),
             preopen_ceilings: RwLock::new(Vec::new()),
             init_preopens: Default::default(),
             init_vfs_preopens: Default::default(),
@@ -1610,8 +1663,9 @@ impl WasiFs {
                             // call from symlink resolution branch.
                             let entry_path = entry_path_buf.to_string_lossy().to_string();
 
-                            if let Some((path_to_symlink, relative_path)) =
-                                self.ephemeral_symlink_at(&entry_path_buf)
+                            if let Some((path_to_symlink, relative_path)) = self
+                                .ephemeral_symlink_at(&entry_path_buf)
+                                .or_else(|| self.proc_self_exe_at(&entry_path_buf))
                             {
                                 // Ephemeral symlink are transient records; they
                                 // are virtual, and they are not persisted in
@@ -2981,6 +3035,16 @@ impl WasiFs {
                     .join(&PosixPath::from_path(path_to_symlink))
                     .into_path_buf();
 
+                // The shared /proc view knows no target, so its size is this
+                // process's.
+                if self.proc_self_exe_at(&symlink_path).is_some() {
+                    return Ok(Filestat {
+                        st_filetype: Filetype::SymbolicLink,
+                        st_size: relative_path.as_os_str().len() as u64,
+                        ..Filestat::default()
+                    });
+                }
+
                 match self.root_fs.symlink_metadata(&symlink_path) {
                     Ok(md) => md,
                     Err(FsError::EntryNotFound)
@@ -4248,6 +4312,73 @@ mod tests {
             }
             _ => panic!("expected the parent of /link to be a directory"),
         }
+    }
+
+    #[tokio::test]
+    async fn proc_self_exe_links_to_each_process_program() {
+        let inodes = WasiInodes::new();
+        let fs_backing =
+            WasiFsRoot::from_filesystem(Arc::new(RootFileSystemBuilder::default().build_tmp()));
+        let wasi_fs =
+            WasiFs::new_with_preopen(&inodes, &[], &["/".to_string()], fs_backing).unwrap();
+        let exe_link = |fs: &WasiFs, follow: bool| {
+            fs.get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "/proc/self/exe", follow)
+        };
+        let target_of = |inode: &InodeGuard| match inode.read().deref() {
+            Kind::Symlink { relative_path, .. } => Some(relative_path.clone()),
+            _ => None,
+        };
+
+        // Without a program path the link does not resolve, as for a process
+        // that runs no program file.
+        assert!(matches!(exe_link(&wasi_fs, false), Err(Errno::Noent)));
+
+        wasi_fs.root_fs.create_dir(Path::new("/bin")).unwrap();
+        wasi_fs
+            .root_fs
+            .new_open_options()
+            .write(true)
+            .create_new(true)
+            .open(Path::new("/bin/sh"))
+            .unwrap();
+        wasi_fs.set_exe_path("/bin/sh");
+        let link = exe_link(&wasi_fs, false).unwrap();
+        assert_eq!(target_of(&link), Some(PathBuf::from("/bin/sh")));
+        let stat = *link.stat.read().unwrap();
+        assert_eq!(stat.st_filetype, Filetype::SymbolicLink);
+        assert_eq!(stat.st_size, "/bin/sh".len() as u64);
+        // Following it reaches the program file.
+        let program = exe_link(&wasi_fs, true).unwrap();
+        assert_eq!(
+            program.stat.read().unwrap().st_filetype,
+            Filetype::RegularFile
+        );
+
+        // A fork keeps the path, and the program it loads next is its own.
+        let child = wasi_fs.fork();
+        assert_eq!(child.exe_path().as_deref(), Some("/bin/sh"));
+        child.set_exe_path("/usr/bin/python3");
+        assert_eq!(
+            target_of(&exe_link(&child, false).unwrap()),
+            Some(PathBuf::from("/usr/bin/python3"))
+        );
+        assert_eq!(
+            target_of(&exe_link(&wasi_fs, false).unwrap()),
+            Some(PathBuf::from("/bin/sh"))
+        );
+
+        // /proc/self lists it.
+        let names: Vec<_> = wasi_fs
+            .root_fs
+            .read_dir(Path::new("/proc/self"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path)
+            .collect();
+        assert!(
+            names.contains(&PathBuf::from("/proc/self/exe")),
+            "{names:?}"
+        );
     }
 
     #[tokio::test]
