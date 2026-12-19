@@ -133,6 +133,9 @@ pub fn spawn_exec_module(
 
     // Create the signaler
     let pid = env.pid();
+    // A new program in this process (exec): its own libc says again whether
+    // it can take SIGCHLD when it registers its signal callback.
+    env.process.set_signal_defaults_safe(false);
 
     let join_handle = env.thread.join_handle();
     {
