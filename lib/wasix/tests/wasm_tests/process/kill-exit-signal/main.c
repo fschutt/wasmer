@@ -5,7 +5,8 @@
 //   when the child does not block but keeps making calls (the "spin" child).
 // - A negative exit code is a normal exit with its low 8 bits, as on Linux:
 //   proc_exit(-241) is exited(15), never signaled(SIGTERM), and proc_exit(-1) is 255.
-// - waitpid(WNOHANG) on a running child reaps nothing; waitpid(-1) finds it later.
+// - waitpid(WNOHANG) on a running child reaps nothing and gives 0; waitpid(-1) finds
+//   it later. (waitpid(-1, WNOHANG) is process/waitpid-wnohang, fschutt/wasmer#38.)
 // - Every other default action runs in the libc, which registers its signal callback
 //   at startup and ends the process with proc_exit_signal(sig). The children here call
 //   proc_exit_signal directly, so the engine half is tested with any libc.
@@ -87,6 +88,7 @@ int main(int argc, char **argv) {
 
   int fails = 0;
   pid_t pid;
+  int st = 0;
 
   if (spawn_child("sleep", NULL, &pid) != 0) {
     printf("spawn failed\n");
@@ -94,7 +96,6 @@ int main(int argc, char **argv) {
   }
   struct timespec ts = {0, 100 * 1000 * 1000};
   nanosleep(&ts, NULL);
-  int st = 0;
   if (waitpid(pid, &st, WNOHANG) != 0) {
     printf("waitpid(WNOHANG) on a running child did not give 0\n");
     fails++;
