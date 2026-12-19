@@ -169,12 +169,14 @@ pub struct ModuleInfo {
     /// Whether local function entry points take a hidden memory #0 base parameter (used by LLVM).
     pub m0_pass_param_enabled: bool,
 
-    /// The imported functions that may start an unwind of the wasm stack.
+    /// The imported functions through which the wasm stack may unwind.
     ///
     /// The compiler fills this in when it instruments the module for unwind
-    /// and rewind. An empty list means the code is not instrumented, and the
-    /// host must not start an unwind in it.
-    pub unwind_imports: Vec<FunctionIndex>,
+    /// and rewind. `None` means the code is not instrumented: the host must
+    /// not start an unwind in it, and no unwind may pass through it. The
+    /// list can be empty in an instrumented module that only calls through
+    /// its table.
+    pub unwind_imports: Option<Vec<FunctionIndex>>,
 
     /// WebAssembly functions (imported and local).
     pub functions: PrimaryMap<FunctionIndex, SignatureIndex>,
@@ -230,7 +232,7 @@ pub struct ArchivableModuleInfo {
     signatures: PrimaryMap<SignatureIndex, FunctionType>,
     signature_hashes: PrimaryMap<SignatureIndex, SignatureHash>,
     m0_pass_param_enabled: bool,
-    unwind_imports: Vec<FunctionIndex>,
+    unwind_imports: Option<Vec<FunctionIndex>>,
     functions: PrimaryMap<FunctionIndex, SignatureIndex>,
     tables: PrimaryMap<TableIndex, TableType>,
     memories: PrimaryMap<MemoryIndex, MemoryType>,

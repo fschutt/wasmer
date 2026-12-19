@@ -78,7 +78,7 @@ fn rewind(store: &mut Store, instance: &Instance, snapshot: &UnwindSnapshot) -> 
 fn run_suspended(wat: &str, arg: i32) -> i32 {
     let mut store = new_store();
     let module = Module::new(&store, wat).unwrap();
-    assert!(!module.info().unwind_imports.is_empty());
+    assert!(module.info().unwind_imports.is_some());
     let instance = instantiate(&mut store, &module);
     let snapshot = unwind(&mut store, &instance, arg);
     assert!(!snapshot.frames().is_empty());
@@ -415,7 +415,7 @@ fn a_module_without_the_import_is_compiled_as_before() {
 "#;
     let mut store = new_store();
     let module = Module::new(&store, wat).unwrap();
-    assert!(module.info().unwind_imports.is_empty());
+    assert!(module.info().unwind_imports.is_none());
 
     // Nothing saves a frame, so the unwind ends with an empty stack.
     let instance = instantiate(&mut store, &module);
@@ -434,7 +434,7 @@ fn a_module_with_asyncify_exports_is_not_instrumented() {
 "#;
     let store = new_store();
     let module = Module::new(&store, wat).unwrap();
-    assert!(module.info().unwind_imports.is_empty());
+    assert!(module.info().unwind_imports.is_none());
 }
 
 #[test]

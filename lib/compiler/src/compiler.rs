@@ -288,12 +288,13 @@ pub trait Compiler: Send + std::fmt::Debug {
         false
     }
 
-    /// Get the imported functions of `module` that may unwind the wasm stack.
+    /// Get the imported functions of `module` through which the wasm stack
+    /// may unwind.
     ///
-    /// The result is kept in [`ModuleInfo::unwind_imports`]. It is empty when
-    /// the compiler adds no unwind code to the module.
-    fn unwind_imports(&self, _module: &ModuleInfo) -> Vec<FunctionIndex> {
-        Vec::new()
+    /// The result is kept in [`ModuleInfo::unwind_imports`]. It is `None`
+    /// when the compiler adds no unwind code to the module.
+    fn unwind_imports(&self, _module: &ModuleInfo) -> Option<Vec<FunctionIndex>> {
+        None
     }
 
     /// Get the CpuFeatures used by the compiler

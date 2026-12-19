@@ -45,19 +45,19 @@ struct FunctionSummary {
 }
 
 impl UnwindPlan {
-    /// Analyses `module`. Returns `None` when the module has no unwind
-    /// import: it is then compiled as before.
+    /// Analyses `module`. Returns `None` when the module is not to be
+    /// instrumented: it is then compiled as before.
     pub(crate) fn analyze(
         module: &ModuleInfo,
         bodies: &PrimaryMap<LocalFunctionIndex, FunctionBodyData<'_>>,
     ) -> WasmResult<Option<Self>> {
-        if module.unwind_imports.is_empty() {
+        let Some(roots) = module.unwind_imports.as_ref() else {
             return Ok(None);
-        }
+        };
         let num_functions = module.functions.len();
         let mut may_unwind = vec![false; num_functions];
         let mut work = Vec::new();
-        for root in &module.unwind_imports {
+        for root in roots {
             if let Some(flag) = may_unwind.get_mut(root.index()) {
                 *flag = true;
                 work.push(root.index());
@@ -148,7 +148,7 @@ fn module_tag(module: &ModuleInfo) -> u32 {
             add(&(module.signatures.len() as u64).to_le_bytes());
         }
     }
-    for root in &module.unwind_imports {
+    for root in module.unwind_imports.iter().flatten() {
         add(&root.as_u32().to_le_bytes());
     }
     hash

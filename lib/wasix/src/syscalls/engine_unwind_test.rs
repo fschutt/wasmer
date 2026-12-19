@@ -61,6 +61,6 @@ fn a_module_that_does_not_import_proc_fork_is_left_alone() {
   (func (export "_start")))
 "#;
     let module = Module::new(&engine_with_unwind_imports(), wat).unwrap();
-    assert!(module.info().unwind_imports.is_empty());
+    assert!(module.info().unwind_imports.is_none());
     assert!(!engine_unwinds_through(&module, "proc_fork"));
 }

@@ -46,13 +46,21 @@ pub const UNWIND_FRAME_MAX_PAYLOAD: u32 = 1 << 26;
 /// recognised. Such a module unwinds itself and is not instrumented again.
 pub const ASYNCIFY_START_UNWIND_EXPORT: &str = "asyncify_start_unwind";
 
-/// An imported function that may start an unwind of the wasm stack.
+/// Imported functions through which the wasm stack may unwind.
+///
+/// A call of such an import may come back with the stack unwinding: the
+/// import started the unwind, or it leads to code that did.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct UnwindImport {
     /// The module namespace of the import.
     pub module: String,
-    /// The name of the import.
-    pub name: String,
+    /// The name of the import. `None` stands for every function import of
+    /// the namespace.
+    pub name: Option<String>,
+    /// When set, the entry counts only in a module that has a custom section
+    /// of this name. Such a module is instrumented even when it imports no
+    /// function of the namespace.
+    pub custom_section: Option<String>,
 }
 
 impl UnwindImport {
@@ -60,8 +68,39 @@ impl UnwindImport {
     pub fn new(module: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             module: module.into(),
-            name: name.into(),
+            name: Some(name.into()),
+            custom_section: None,
         }
+    }
+
+    /// Describes every function import of the namespace `module`, in the
+    /// modules that have the custom section `custom_section`.
+    ///
+    /// This fits a module that is linked to other modules at run time. Each
+    /// of its function imports may lead to code of another module, and so to
+    /// an unwind. Its own code may also be entered from another module while
+    /// it imports nothing, so it is always instrumented.
+    pub fn namespace_in_modules_with(
+        module: impl Into<String>,
+        custom_section: impl Into<String>,
+    ) -> Self {
+        Self {
+            module: module.into(),
+            name: None,
+            custom_section: Some(custom_section.into()),
+        }
+    }
+
+    /// Whether the entry counts in `module`.
+    fn applies_to(&self, module: &ModuleInfo) -> bool {
+        self.custom_section
+            .as_ref()
+            .is_none_or(|section| module.custom_sections.contains_key(section))
+    }
+
+    /// Whether the entry names the import `namespace.field`.
+    fn names(&self, namespace: &str, field: &str) -> bool {
+        self.module == namespace && self.name.as_ref().is_none_or(|name| name == field)
     }
 }
 
@@ -73,21 +112,30 @@ pub fn unwind_frame_ident(module_tag: u32, func_index: u32) -> u64 {
     u64::from(module_tag) | (u64::from(func_index) << 32)
 }
 
-/// The function imports of `module` that are named in `imports`.
+/// The function imports of `module` that are named in `imports`, when the
+/// module is to be instrumented.
 ///
-/// The result is empty when the module carries binaryen's asyncify exports:
-/// that module unwinds itself.
-pub fn resolve_unwind_imports(module: &ModuleInfo, imports: &[UnwindImport]) -> Vec<FunctionIndex> {
-    if imports.is_empty() {
-        return Vec::new();
-    }
+/// The result is `None` when no entry of `imports` asks for unwind code in
+/// this module. It is also `None` when the module carries binaryen's asyncify
+/// exports: that module unwinds itself.
+pub fn resolve_unwind_imports(
+    module: &ModuleInfo,
+    imports: &[UnwindImport],
+) -> Option<Vec<FunctionIndex>> {
     let has_asyncify = matches!(
         module.exports.get(ASYNCIFY_START_UNWIND_EXPORT),
         Some(ExportIndex::Function(_))
     );
     if has_asyncify {
-        return Vec::new();
+        return None;
     }
+    let imports: Vec<&UnwindImport> = imports
+        .iter()
+        .filter(|import| import.applies_to(module))
+        .collect();
+    // An entry that is bound to a custom section asks for unwind code in
+    // every module that has the section.
+    let always = imports.iter().any(|import| import.custom_section.is_some());
     let mut roots = Vec::new();
     for (key, index) in module.imports.iter() {
         let ImportIndex::Function(func_index) = index else {
@@ -95,25 +143,25 @@ pub fn resolve_unwind_imports(module: &ModuleInfo, imports: &[UnwindImport]) -> 
         };
         let listed = imports
             .iter()
-            .any(|import| import.module == key.module && import.name == key.field);
+            .any(|import| import.names(&key.module, &key.field));
         if listed && !roots.contains(func_index) {
             roots.push(*func_index);
         }
     }
-    roots
+    (always || !roots.is_empty()).then_some(roots)
 }
 
 /// Whether `module` was instrumented so that its import `namespace.name` can
 /// start an unwind.
 pub fn module_unwinds_through(module: &ModuleInfo, namespace: &str, name: &str) -> bool {
-    if module.unwind_imports.is_empty() {
+    let Some(roots) = module.unwind_imports.as_ref() else {
         return false;
-    }
+    };
     module.imports.iter().any(|(key, index)| {
         let ImportIndex::Function(func_index) = index else {
             return false;
         };
-        key.module == namespace && key.field == name && module.unwind_imports.contains(func_index)
+        key.module == namespace && key.field == name && roots.contains(func_index)
     })
 }
 

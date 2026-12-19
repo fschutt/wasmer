@@ -52,10 +52,28 @@ fn a_module_without_unwind_imports_has_no_plan() {
 }
 
 #[test]
+fn a_module_instrumented_without_imports_saves_frames_at_indirect_calls() {
+    // A module of a linked tree can import no function and still be on the
+    // stack when another module starts an unwind.
+    let mut module = module(1, 3);
+    module.unwind_imports = Some(Vec::new());
+    let bodies = bodies(&[
+        CALL_INDIRECT, // 1 calls a target that is not known
+        CALL_1,        // 2 calls 1
+        CALL_0,        // 3 calls the import, which is no unwind import
+    ]);
+    let plan = UnwindPlan::analyze(&module, &bodies).unwrap().unwrap();
+
+    assert!(!plan.call_may_unwind(function(0)));
+    let instrumented: Vec<bool> = (1..4).map(|i| plan.instruments(function(i))).collect();
+    assert_eq!(instrumented, [true, true, false]);
+}
+
+#[test]
 fn only_functions_that_reach_an_unwind_import_are_instrumented() {
     // 0: import, may start an unwind. 1: import, may not.
     let mut module = module(2, 6);
-    module.unwind_imports = vec![function(0)];
+    module.unwind_imports = Some(vec![function(0)]);
     let bodies = bodies(&[
         CALL_0,        // 2 calls the unwind import
         CALL_2,        // 3 calls 2
@@ -75,7 +93,7 @@ fn only_functions_that_reach_an_unwind_import_are_instrumented() {
 #[test]
 fn calls_inside_nested_blocks_are_seen() {
     let mut module = module(2, 2);
-    module.unwind_imports = vec![function(0)];
+    module.unwind_imports = Some(vec![function(0)]);
     let bodies = bodies(&[CALL_0, CALL_2_IN_BLOCKS]);
     let plan = UnwindPlan::analyze(&module, &bodies).unwrap().unwrap();
     assert!(plan.instruments(function(3)));
@@ -85,7 +103,7 @@ fn calls_inside_nested_blocks_are_seen() {
 fn a_cycle_of_callers_is_instrumented_once_one_of_them_unwinds() {
     // 2 calls 3 and 3 calls 2. Neither reaches the unwind import.
     let mut module = module(2, 2);
-    module.unwind_imports = vec![function(0)];
+    module.unwind_imports = Some(vec![function(0)]);
     let cycle: &[u8] = &[0x00, 0x10, 0x03, 0x0b];
     let plan = UnwindPlan::analyze(&module, &bodies(&[cycle, CALL_2]))
         .unwrap()
@@ -105,7 +123,7 @@ fn a_cycle_of_callers_is_instrumented_once_one_of_them_unwinds() {
 #[test]
 fn a_function_that_handles_host_references_binds_its_frames() {
     let mut module = module(2, 6);
-    module.unwind_imports = vec![function(0)];
+    module.unwind_imports = Some(vec![function(0)]);
     let bodies = bodies(&[
         CALL_0,
         FUNCREF_LOCAL,
@@ -125,7 +143,7 @@ fn a_function_that_handles_host_references_binds_its_frames() {
 #[test]
 fn a_call_that_returns_a_host_reference_binds_the_frames_of_its_caller() {
     let mut module = module(2, 1);
-    module.unwind_imports = vec![function(0)];
+    module.unwind_imports = Some(vec![function(0)]);
     let returns_funcref = module
         .signatures
         .push(FunctionType::new(vec![], vec![Type::FuncRef]));
@@ -142,11 +160,11 @@ fn a_call_that_returns_a_host_reference_binds_the_frames_of_its_caller() {
 #[test]
 fn the_frame_ident_differs_between_sets_of_unwind_imports() {
     let mut module = module(2, 1);
-    module.unwind_imports = vec![function(0)];
+    module.unwind_imports = Some(vec![function(0)]);
     let first = UnwindPlan::analyze(&module, &bodies(&[EMPTY]))
         .unwrap()
         .unwrap();
-    module.unwind_imports = vec![function(0), function(1)];
+    module.unwind_imports = Some(vec![function(0), function(1)]);
     let second = UnwindPlan::analyze(&module, &bodies(&[EMPTY]))
         .unwrap()
         .unwrap();

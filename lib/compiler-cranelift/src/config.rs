@@ -343,7 +343,11 @@ impl Cranelift {
         };
         for import in &self.unwind_imports {
             add(import.module.as_bytes());
-            add(import.name.as_bytes());
+            for part in [&import.name, &import.custom_section] {
+                // A missing part differs from an empty one.
+                add(&[u8::from(part.is_some())]);
+                add(part.as_deref().unwrap_or_default().as_bytes());
+            }
         }
         hash
     }

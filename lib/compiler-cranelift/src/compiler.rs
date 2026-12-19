@@ -775,7 +775,7 @@ impl Compiler for CraneliftCompiler {
         id
     }
 
-    fn unwind_imports(&self, module: &ModuleInfo) -> Vec<FunctionIndex> {
+    fn unwind_imports(&self, module: &ModuleInfo) -> Option<Vec<FunctionIndex>> {
         resolve_unwind_imports(module, &self.config.unwind_imports)
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::CustomSectionIndex;
 use crate::ImportKey;
 use crate::entity::EntityRef;
 
@@ -20,7 +21,47 @@ fn module_with_imports(imports: &[(&str, &str)]) -> ModuleInfo {
 #[test]
 fn an_empty_list_names_no_import() {
     let module = module_with_imports(&[("wasix_32v1", "proc_fork")]);
-    assert!(resolve_unwind_imports(&module, &[]).is_empty());
+    assert!(resolve_unwind_imports(&module, &[]).is_none());
+}
+
+#[test]
+fn a_module_without_a_listed_import_is_not_instrumented() {
+    let module = module_with_imports(&[("wasix_32v1", "fd_write")]);
+    let list = [UnwindImport::new("wasix_32v1", "proc_fork")];
+    assert!(resolve_unwind_imports(&module, &list).is_none());
+}
+
+#[test]
+fn a_namespace_entry_counts_only_with_its_custom_section() {
+    let mut module = module_with_imports(&[
+        ("env", "puts"),
+        ("wasix_32v1", "fd_write"),
+        ("env", "fork"),
+    ]);
+    let list = [UnwindImport::namespace_in_modules_with("env", "dylink.0")];
+    assert!(resolve_unwind_imports(&module, &list).is_none());
+
+    module
+        .custom_sections
+        .insert("dylink.0".to_string(), CustomSectionIndex::new(0));
+    let roots = resolve_unwind_imports(&module, &list);
+    assert_eq!(
+        roots,
+        Some(vec![FunctionIndex::new(0), FunctionIndex::new(2)])
+    );
+}
+
+#[test]
+fn a_module_with_the_custom_section_is_instrumented_without_imports() {
+    let mut module = module_with_imports(&[("wasix_32v1", "fd_write")]);
+    module
+        .custom_sections
+        .insert("dylink.0".to_string(), CustomSectionIndex::new(0));
+    let list = [
+        UnwindImport::new("wasix_32v1", "proc_fork"),
+        UnwindImport::namespace_in_modules_with("env", "dylink.0"),
+    ];
+    assert_eq!(resolve_unwind_imports(&module, &list), Some(Vec::new()));
 }
 
 #[test]
@@ -32,7 +73,7 @@ fn a_listed_import_is_found_by_namespace_and_name() {
     ]);
     let list = [UnwindImport::new("wasix_32v1", "proc_fork")];
     let roots = resolve_unwind_imports(&module, &list);
-    assert_eq!(roots, vec![FunctionIndex::new(1)]);
+    assert_eq!(roots, Some(vec![FunctionIndex::new(1)]));
 }
 
 #[test]
@@ -43,7 +84,7 @@ fn a_module_with_asyncify_exports_is_left_alone() {
         ExportIndex::Function(FunctionIndex::new(7)),
     );
     let list = [UnwindImport::new("wasix_32v1", "proc_fork")];
-    assert!(resolve_unwind_imports(&module, &list).is_empty());
+    assert!(resolve_unwind_imports(&module, &list).is_none());
 }
 
 #[test]
@@ -51,7 +92,7 @@ fn a_module_reports_the_imports_it_unwinds_through() {
     let mut module =
         module_with_imports(&[("wasix_32v1", "fd_write"), ("wasix_32v1", "proc_fork")]);
     assert!(!module_unwinds_through(&module, "wasix_32v1", "proc_fork"));
-    module.unwind_imports = vec![FunctionIndex::new(1)];
+    module.unwind_imports = Some(vec![FunctionIndex::new(1)]);
     assert!(module_unwinds_through(&module, "wasix_32v1", "proc_fork"));
     assert!(!module_unwinds_through(&module, "wasix_32v1", "fd_write"));
     assert!(!module_unwinds_through(&module, "other", "proc_fork"));
