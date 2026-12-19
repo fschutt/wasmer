@@ -44,7 +44,6 @@ web-time = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
-  "Win32_System_SystemInformation",
 ] }
 
 [dev-dependencies]
