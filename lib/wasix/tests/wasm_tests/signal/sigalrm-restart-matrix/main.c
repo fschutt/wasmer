@@ -26,6 +26,14 @@
 // itself and tests both halves with any libc.)
 #define XFAIL_G3_PLAIN 1
 
+// Also expected to fail for now: G2 nanosleep. The libc's clock_nanosleep
+// turns every error of its poll_oneoff into ENOTSUP, so no sleep through the
+// libc returns EINTR. That is a libc bug; the engine half is tested by the G2
+// poll case, which reaches the same poll_oneoff clock wait. Set
+// XFAIL_NANOSLEEP to 0 when the libc in the harness returns EINTR. The helpers
+// below sleep with poll for the same reason.
+#define XFAIL_NANOSLEEP 1
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
@@ -74,9 +82,24 @@ static double now(void) {
   return t.tv_sec + t.tv_nsec / 1e9;
 }
 
+// Sleeps ms milliseconds whatever signals arrive, with poll: a nanosleep
+// that a signal interrupts fails with ENOTSUP in this libc and gives no
+// remaining time.
+static void sleep_ms(int ms) {
+  double end = now() + ms / 1000.0;
+  for (;;) {
+    int left = (int)((end - now()) * 1000.0 + 0.5);
+    if (left <= 0) {
+      return;
+    }
+    poll(NULL, 0, left);
+  }
+}
+
 static void report(const char *group, const char *name, int restart, int ok,
                    const char *what) {
-  int xfail = XFAIL_G3_PLAIN && !restart && strcmp(group, "G3") == 0;
+  int xfail = (XFAIL_G3_PLAIN && !restart && strcmp(group, "G3") == 0) ||
+              (XFAIL_NANOSLEEP && strcmp(name, "nanosleep") == 0);
   const char *verdict = xfail ? (ok ? "XPASS" : "XFAIL") : (ok ? "ok" : "WRONG");
   fprintf(stderr, "%s %s %s: %s %s\n", group, name,
           restart ? "SA_RESTART" : "plain", verdict, what);
@@ -89,9 +112,7 @@ static void report(const char *group, const char *name, int restart, int ok,
 static pid_t later(int ms, void (*fn)(int), int arg) {
   pid_t p = fork();
   if (p == 0) {
-    struct timespec d = {ms / 1000, (ms % 1000) * 1000000L};
-    while (nanosleep(&d, &d) != 0 && errno == EINTR) {
-    }
+    sleep_ms(ms);
     if (fn) {
       fn(arg);
     }
@@ -120,8 +141,7 @@ static void connect_to(int port) {
   a.sin_port = htons(port);
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   connect(s, (struct sockaddr *)&a, sizeof a);
-  struct timespec d = {0, 300000000L};
-  nanosleep(&d, NULL);
+  sleep_ms(300);
   close(s);
 }
 
@@ -165,14 +185,17 @@ static void g2(int restart) {
   int r = nanosleep(&d, NULL);
   int e = errno;
   double dt = now() - t0;
-  report("G2", "nanosleep", restart, r == -1 && e == EINTR && dt < 2.0,
-         r == -1 && e == EINTR ? "EINTR" : "no EINTR");
+  char got[64];
+  snprintf(got, sizeof got, "%s after %.2f s",
+           r == 0 ? "returned 0" : strerror(e), dt);
+  report("G2", "nanosleep", restart, r == -1 && e == EINTR && dt < 2.0, got);
   t0 = now();
   r = poll(NULL, 0, 3000);
   e = errno;
   dt = now() - t0;
-  report("G2", "poll", restart, r == -1 && e == EINTR && dt < 2.0,
-         r == -1 && e == EINTR ? "EINTR" : "no EINTR");
+  snprintf(got, sizeof got, "%s after %.2f s",
+           r == 0 ? "returned 0" : strerror(e), dt);
+  report("G2", "poll", restart, r == -1 && e == EINTR && dt < 2.0, got);
   timer(0);
 }
 
