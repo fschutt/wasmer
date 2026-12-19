@@ -125,6 +125,24 @@ pub(crate) struct WasiFutexState {
 ///   other, concurrently running programs.  Data such as the contents
 ///   of directories are lazily loaded.
 #[derive(Debug)]
+/// The user and group id an instance runs as unless it is given others.
+pub const DEFAULT_UID: u32 = 1000;
+/// See [`DEFAULT_UID`].
+pub const DEFAULT_GID: u32 = 1000;
+/// The id a file shows for an owner the instance does not map, as Linux's
+/// `overflowuid`/`overflowgid` ("nobody").
+pub const OVERFLOW_ID: u32 = 65534;
+
+/// The credentials of an instance that runs as `uid`:`gid`.
+pub fn credentials_for(uid: u32, gid: u32) -> wasmer_wasix_types::wasi::Credentials {
+    wasmer_wasix_types::wasi::Credentials {
+        uid,
+        gid,
+        euid: uid,
+        egid: gid,
+    }
+}
+
 pub(crate) struct WasiState {
     pub secret: [u8; 32],
 
@@ -149,6 +167,8 @@ pub(crate) struct WasiState {
     /// Which signals the guest handles and which handlers have SA_RESTART, as its libc
     /// reported them through `proc_sigaction`.
     pub sigactions: Mutex<crate::os::task::signal::SigactionTable>,
+    /// The user and group the process runs as. Children inherit them.
+    pub credentials: wasmer_wasix_types::wasi::Credentials,
 
     // TODO: should not be here, since this requires active work to resolve.
     // State should only hold active runtime state that can be reproducibly re-created.
@@ -264,6 +284,7 @@ impl WasiState {
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
             // A fork keeps its parent's handlers.
             sigactions: Mutex::new(*self.sigactions.lock().unwrap()),
+            credentials: self.credentials,
             preopen: self.preopen.clone(),
         }
     }

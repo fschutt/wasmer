@@ -50,7 +50,9 @@ impl FileSystem for EmptyFileSystem {
                 created: 0,
                 modified: 0,
                 len: 0,
-                mode: 0,
+                mode: None,
+                uid: None,
+                gid: None,
             })
         } else {
             Err(FsError::EntryNotFound)

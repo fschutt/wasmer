@@ -29,6 +29,10 @@ impl FileSystem for PassthruFileSystem {
         self.fs.readlink(path)
     }
 
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        self.fs.set_mode(path, mode)
+    }
+
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
         self.fs.read_dir(path)
     }

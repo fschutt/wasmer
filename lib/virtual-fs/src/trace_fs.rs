@@ -45,6 +45,11 @@ where
     }
 
     #[tracing::instrument(level = "trace", skip(self), err)]
+    fn set_mode(&self, path: &std::path::Path, mode: u32) -> crate::Result<()> {
+        self.0.set_mode(path, mode)
+    }
+
+    #[tracing::instrument(level = "trace", skip(self), err)]
     fn read_dir(&self, path: &std::path::Path) -> crate::Result<crate::ReadDir> {
         self.0.read_dir(path)
     }

@@ -616,6 +616,12 @@ impl Run {
             .with_home_mapped(is_home_mapped)
             .with_forward_host_env(self.wasi.forward_host_env)
             .with_capabilities(self.wasi.capabilities());
+        if self.wasi.uid.is_some() || self.wasi.gid.is_some() {
+            runner.with_identity(
+                self.wasi.uid.unwrap_or(wasmer_wasix::DEFAULT_UID),
+                self.wasi.gid.unwrap_or(wasmer_wasix::DEFAULT_GID),
+            );
+        }
 
         if let Some(cwd) = self.wasi.cwd.as_ref() {
             if !cwd.starts_with("/") {
