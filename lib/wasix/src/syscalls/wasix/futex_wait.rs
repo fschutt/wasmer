@@ -162,7 +162,11 @@ pub(super) fn futex_wait_internal<M: MemorySize + 'static>(
 
     // We use asyncify on the poller and potentially go into deep sleep
     tracing::trace!("wait on {futex_idx}");
-    let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, Box::pin(poller))?;
+    let res = __asyncify_with_deep_sleep::<M, _, _>(
+        ctx,
+        AfterHandler::InterruptUnlessRestart,
+        Box::pin(poller),
+    )?;
     match res {
         AsyncifyAction::Finish(ctx, res) => {
             let mut env = ctx.data();

@@ -146,6 +146,9 @@ pub(crate) struct WasiState {
     /// no signals and apply the runtime's default disposition -- terminating a
     /// process that does in fact have a handler installed.
     pub signal_handler_registered: std::sync::atomic::AtomicBool,
+    /// Which signals the guest handles and which handlers have SA_RESTART, as its libc
+    /// reported them through `proc_sigaction`.
+    pub sigactions: Mutex<crate::os::task::signal::SigactionTable>,
 
     // TODO: should not be here, since this requires active work to resolve.
     // State should only hold active runtime state that can be reproducibly re-created.
@@ -259,6 +262,8 @@ impl WasiState {
             signals: Mutex::new(self.signals.lock().unwrap().clone()),
             // A forked process re-registers from its own instance.
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
+            // A fork keeps its parent's handlers.
+            sigactions: Mutex::new(*self.sigactions.lock().unwrap()),
             preopen: self.preopen.clone(),
         }
     }

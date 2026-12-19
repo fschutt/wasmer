@@ -18,6 +18,31 @@ use crate::{WasiEnv, state::LinkError};
 
 use super::Linker;
 
+/// The guest's signal callback, as `callback_signal` names it.
+#[derive(Debug, Clone)]
+pub(crate) enum SignalCallback {
+    /// `void (int sig)`: the engine cannot tell whether a handler ran, so it goes by what
+    /// `proc_sigaction` reported for the signal.
+    Plain(TypedFunction<i32, ()>),
+    /// `int (int sig)`: returns 1 when a handler ran, 0 when none did (the signal was
+    /// blocked, ignored or took its default action).
+    Reporting(TypedFunction<i32, i32>),
+}
+
+impl SignalCallback {
+    /// The export `name` as a signal callback, preferring the form that reports.
+    pub(crate) fn lookup(instance: &Instance, store: &impl AsStoreRef, name: &str) -> Option<Self> {
+        if let Ok(f) = instance.exports.get_typed_function(store, name) {
+            return Some(SignalCallback::Reporting(f));
+        }
+        instance
+            .exports
+            .get_typed_function(store, name)
+            .ok()
+            .map(SignalCallback::Plain)
+    }
+}
+
 /// Various [`TypedFunction`] and [`Global`] handles for an active WASI(X) instance.
 ///
 /// Used to access and modify runtime state.
@@ -64,7 +89,7 @@ pub struct WasiModuleInstanceHandles {
     /// Represents the callback for signals (name = "__wasm_signal")
     /// Signals are triggered asynchronously at idle times of the process
     // TODO: why is this here? It can exist in WasiEnv
-    pub(crate) signal: Option<TypedFunction<i32, ()>>,
+    pub(crate) signal: Option<SignalCallback>,
 
     /// Flag that indicates if the signal callback has been set by the WASM
     /// process - if it has not been set then the runtime behaves differently
@@ -114,10 +139,7 @@ impl WasiModuleInstanceHandles {
                 .exports
                 .get_typed_function(store, "wasi_thread_start")
                 .ok(),
-            signal: instance
-                .exports
-                .get_typed_function(&store, "__wasm_signal")
-                .ok(),
+            signal: SignalCallback::lookup(&instance, store, "__wasm_signal"),
             has_stack_checkpoint,
             signal_set: false,
             asyncify,

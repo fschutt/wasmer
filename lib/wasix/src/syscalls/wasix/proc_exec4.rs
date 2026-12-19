@@ -314,16 +314,21 @@ pub(crate) fn proc_exec4_impl<M: MemorySize>(
                 let thread = env.thread.clone();
 
                 // The poller will wait for the process to actually finish. A signal
-                // handler that runs meanwhile does not end the wait: exec does not return.
+                // handler that runs meanwhile does not end the wait (exec does not return):
+                // AfterHandler::Restart keeps it going; the loop only keeps the match total.
                 loop {
                     let mut process = process.clone();
-                    match __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
-                        process
-                            .wait_finished()
-                            .await
-                            .unwrap_or_else(|_| Errno::Child.into())
-                            .to_native()
-                    })? {
+                    match __asyncify_with_deep_sleep::<M, _, _>(
+                        ctx,
+                        AfterHandler::Restart,
+                        async move {
+                            process
+                                .wait_finished()
+                                .await
+                                .unwrap_or_else(|_| Errno::Child.into())
+                                .to_native()
+                        },
+                    )? {
                         AsyncifyAction::Interrupted(again) => ctx = again,
                         AsyncifyAction::Finish(mut ctx, result) => {
                             // When we arrive here the process should already be terminated

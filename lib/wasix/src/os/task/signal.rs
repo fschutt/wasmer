@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use wasmer_wasix_types::types::Signal;
+use wasmer_wasix_types::{types::Signal, wasi::SigactionFlags};
 
 #[derive(thiserror::Error, Debug)]
 #[error("Signal could not be delivered")]
@@ -16,6 +16,97 @@ where
 }
 
 pub type DynSignalHandlerAbi = dyn SignalHandlerAbi + Send + Sync + 'static;
+
+/// What the guest's libc reported through `proc_sigaction`: which signals a function
+/// handles, and which of those handlers have SA_RESTART. Process-wide; a fork copies
+/// it, an exec starts from the default again.
+///
+/// Until the first report, every signal counts as handled with SA_RESTART (a libc
+/// without `proc_sigaction` dispatches every signal itself). From the first report
+/// on, a signal that was never reported has no handler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SigactionTable {
+    reported: bool,
+    handler: u64,
+    restart: u64,
+}
+
+impl SigactionTable {
+    fn bit(sig: Signal) -> u64 {
+        1u64 << (sig as u8 as u32 % 64)
+    }
+
+    /// Records the disposition the libc reported for `sig`.
+    pub fn set(&mut self, sig: Signal, flags: SigactionFlags) {
+        let bit = Self::bit(sig);
+        self.reported = true;
+        self.handler &= !bit;
+        self.restart &= !bit;
+        if flags.contains(SigactionFlags::HANDLER) {
+            self.handler |= bit;
+            if flags.contains(SigactionFlags::RESTART) {
+                self.restart |= bit;
+            }
+        }
+    }
+
+    /// Whether a function handles `sig`.
+    pub fn has_handler(&self, sig: Signal) -> bool {
+        !self.reported || self.handler & Self::bit(sig) != 0
+    }
+
+    /// Whether the handler of `sig` has SA_RESTART.
+    pub fn restarts(&self, sig: Signal) -> bool {
+        !self.reported || self.restart & Self::bit(sig) != 0
+    }
+}
+
+/// Which guest handlers ran while signals were processed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HandlerRun {
+    /// No handler ran: no signal, only ignored ones, or host-only wake-ups.
+    #[default]
+    None,
+    /// Handlers ran, and every one has SA_RESTART.
+    Restarting,
+    /// At least one handler without SA_RESTART ran.
+    Interrupting,
+}
+
+impl HandlerRun {
+    /// This run plus one more handler, with or without SA_RESTART.
+    pub fn and(self, restarts: bool) -> Self {
+        match (self, restarts) {
+            (HandlerRun::Interrupting, _) | (_, false) => HandlerRun::Interrupting,
+            _ => HandlerRun::Restarting,
+        }
+    }
+}
+
+/// What a blocking call does after a guest signal handler ran (Linux's rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterHandler {
+    /// It goes on waiting: thread_join, exec, a CPU backoff (and in #28 resolve,
+    /// proc_spawn, sock_send_file).
+    Restart,
+    /// It ends with EINTR, also with SA_RESTART: poll, select, epoll_wait, nanosleep.
+    Interrupt,
+    /// It ends with EINTR unless every handler that ran has SA_RESTART: waitpid,
+    /// read on a pipe, socket or terminal, accept, recv, futex_wait.
+    InterruptUnlessRestart,
+}
+
+impl AfterHandler {
+    /// Whether the call ends with EINTR after `run`.
+    pub fn interrupts(self, run: HandlerRun) -> bool {
+        match (self, run) {
+            (_, HandlerRun::None) | (AfterHandler::Restart, _) => false,
+            (AfterHandler::Interrupt, _) => true,
+            (AfterHandler::InterruptUnlessRestart, HandlerRun::Interrupting) => true,
+            (AfterHandler::InterruptUnlessRestart, HandlerRun::Restarting) => false,
+        }
+    }
+}
 
 /// Whether the POSIX default action of `sig` ends the process (the "T" and "A" rows of
 /// signal(7)). SIGCHLD, SIGURG, SIGWINCH and SIGCONT are ignored by default; the stop
@@ -86,4 +177,48 @@ pub fn default_signal_handler() -> Arc<DynSignalHandlerAbi> {
         }
     }
     Arc::new(DefaultHandler {})
+}
+
+#[cfg(test)]
+mod sigaction_tests {
+    use super::*;
+
+    #[test]
+    fn a_table_without_reports_handles_and_restarts_every_signal() {
+        let table = SigactionTable::default();
+        assert!(table.has_handler(Signal::Sigalrm) && table.restarts(Signal::Sigalrm));
+    }
+
+    #[test]
+    fn after_the_first_report_an_unreported_signal_has_no_handler() {
+        let mut table = SigactionTable::default();
+        table.set(Signal::Sigint, SigactionFlags::HANDLER);
+        assert!(table.has_handler(Signal::Sigint) && !table.restarts(Signal::Sigint));
+        assert!(!table.has_handler(Signal::Sigalrm) && !table.restarts(Signal::Sigalrm));
+        table.set(
+            Signal::Sigalrm,
+            SigactionFlags::HANDLER | SigactionFlags::RESTART,
+        );
+        assert!(table.has_handler(Signal::Sigalrm) && table.restarts(Signal::Sigalrm));
+        // SIG_IGN or SIG_DFL again: no handler, no restart.
+        table.set(Signal::Sigalrm, SigactionFlags::RESTART);
+        assert!(!table.has_handler(Signal::Sigalrm) && !table.restarts(Signal::Sigalrm));
+    }
+
+    #[test]
+    fn calls_follow_linux_after_a_handler() {
+        use AfterHandler::*;
+        use HandlerRun::*;
+        let restarting = HandlerRun::None.and(true);
+        let interrupting = restarting.and(false);
+        assert_eq!((restarting, interrupting), (Restarting, Interrupting));
+        assert_eq!(interrupting.and(true), Interrupting);
+        for after in [Restart, Interrupt, InterruptUnlessRestart] {
+            assert!(!after.interrupts(HandlerRun::None));
+        }
+        assert!(!Restart.interrupts(Interrupting));
+        assert!(Interrupt.interrupts(Restarting) && Interrupt.interrupts(Interrupting));
+        assert!(!InterruptUnlessRestart.interrupts(Restarting));
+        assert!(InterruptUnlessRestart.interrupts(Interrupting));
+    }
 }
