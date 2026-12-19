@@ -212,6 +212,7 @@ impl MountFileSystem {
             created: ts,
             modified: ts,
             len: 0,
+            mode: 0,
         }
     }
 

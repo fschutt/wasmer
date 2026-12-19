@@ -307,6 +307,18 @@ fn file_type_of(filetype: std::fs::FileType) -> FileType {
     }
 }
 
+/// The permission bits of a host file, or 0 where the host has none.
+#[cfg(unix)]
+fn mode_of(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn mode_of(_meta: &std::fs::Metadata) -> u32 {
+    0
+}
+
 impl TryInto<Metadata> for std::fs::Metadata {
     type Error = io::Error;
 
@@ -326,6 +338,7 @@ impl TryInto<Metadata> for std::fs::Metadata {
                 .and_then(|time| time.duration_since(UNIX_EPOCH).map_err(io::Error::other))
                 .map_or(0, |time| time.as_nanos() as u64),
             len: self.len(),
+            mode: mode_of(&self),
         })
     }
 }
@@ -1410,6 +1423,24 @@ mod tests {
             std::fs::read(temp.path().join("source_alias")).unwrap(),
             b"updated",
         );
+    }
+
+    /// The metadata of a host file carries its permission bits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn metadata_carries_the_host_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+
+        let host = temp.path().join("tool");
+        std::fs::write(&host, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(fs.metadata(Path::new("/tool")).unwrap().mode, 0o750);
+
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(fs.metadata(Path::new("/tool")).unwrap().mode, 0o640);
     }
 
     #[tokio::test]
