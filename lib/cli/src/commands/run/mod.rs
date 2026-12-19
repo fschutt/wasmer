@@ -206,6 +206,7 @@ impl Run {
     }
 
     pub fn execute(self, output: Output) -> ! {
+        watch_for_host_panics();
         let result = self.execute_inner(output);
         exit_with_wasi_exit_code(result);
     }
@@ -819,6 +820,37 @@ fn generate_coredump(err: &Error, source_name: String, coredump_path: &Path) -> 
     Ok(())
 }
 
+/// The exit code of a run in which a host thread panicked, as of a process
+/// that aborts (128 + SIGABRT).
+const HOST_PANIC_EXIT_CODE: i32 = 134;
+
+/// Set by the hook of [`watch_for_host_panics`] when any thread of the
+/// runtime panics.
+static HOST_PANICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records every panic of a host thread during the run. The task managers
+/// catch the panics of their worker threads (tokio, thread pools), and a
+/// guest thread whose host side panicked used to finish with success: the
+/// run then ended with exit code 0 after a host panic. The default hook still
+/// prints the panic.
+fn watch_for_host_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        HOST_PANICKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        previous(info);
+    }));
+}
+
+/// The exit code of the run: [`HOST_PANIC_EXIT_CODE`] when a host thread
+/// panicked, whatever the guest returned, else `exit_code`.
+fn run_exit_code(exit_code: i32, host_panicked: bool) -> i32 {
+    if host_panicked {
+        HOST_PANIC_EXIT_CODE
+    } else {
+        exit_code
+    }
+}
+
 /// Exit the current process, using the WASI exit code if the error contains
 /// one.
 fn exit_with_wasi_exit_code(result: Result<(), Error>) -> ! {
@@ -835,6 +867,14 @@ fn exit_with_wasi_exit_code(result: Result<(), Error>) -> ! {
             }
         }
     };
+    let host_panicked = HOST_PANICKED.load(std::sync::atomic::Ordering::SeqCst);
+    if host_panicked {
+        eprintln!(
+            "error: a host thread of the runtime panicked during the run (see above); \
+             the run failed with exit code {HOST_PANIC_EXIT_CODE}"
+        );
+    }
+    let exit_code = run_exit_code(exit_code, host_panicked);
 
     std::io::stdout().flush().ok();
     std::io::stderr().flush().ok();
@@ -853,6 +893,21 @@ fn get_exit_code(
     }
 
     None
+}
+
+#[cfg(test)]
+mod exit_code_tests {
+    use super::{HOST_PANIC_EXIT_CODE, run_exit_code};
+
+    /// A host panic fails the run whatever the guest returned; without one
+    /// the guest's exit code stands.
+    #[test]
+    fn a_host_panic_fails_the_run_whatever_the_guest_returned() {
+        assert_eq!(run_exit_code(0, false), 0);
+        assert_eq!(run_exit_code(3, false), 3);
+        assert_eq!(run_exit_code(0, true), HOST_PANIC_EXIT_CODE);
+        assert_eq!(run_exit_code(3, true), HOST_PANIC_EXIT_CODE);
+    }
 }
 
 #[cfg(all(test, feature = "wasm-c-api"))]
