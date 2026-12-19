@@ -957,22 +957,14 @@ mod tests {
                             None
                         }
                     },
-                    uid: {
+                    owner: {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::MetadataExt;
-                            Some(metadata.uid())
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            None
-                        }
-                    },
-                    gid: {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::MetadataExt;
-                            Some(metadata.gid())
+                            Some(virtual_fs::Owner::Host {
+                                uid: metadata.uid(),
+                                gid: metadata.gid(),
+                            })
                         }
                         #[cfg(not(unix))]
                         {

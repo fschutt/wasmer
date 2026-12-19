@@ -118,13 +118,6 @@ pub(crate) struct WasiFutexState {
     pub futexes: HashMap<u64, WasiFutex>,
 }
 
-/// Top level data type containing all* the state with which WASI can
-/// interact.
-///
-/// * The contents of files are not stored and may be modified by
-///   other, concurrently running programs.  Data such as the contents
-///   of directories are lazily loaded.
-#[derive(Debug)]
 /// The user and group id an instance runs as unless it is given others.
 pub const DEFAULT_UID: u32 = 1000;
 /// See [`DEFAULT_UID`].
@@ -145,6 +138,13 @@ pub fn credentials_for(uid: u32, gid: u32) -> wasmer_wasix_types::wasi::Credenti
     }
 }
 
+/// Top level data type containing all* the state with which WASI can
+/// interact.
+///
+/// * The contents of files are not stored and may be modified by
+///   other, concurrently running programs.  Data such as the contents
+///   of directories are lazily loaded.
+#[derive(Debug)]
 pub(crate) struct WasiState {
     pub secret: [u8; 32],
 
