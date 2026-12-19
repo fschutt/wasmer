@@ -831,27 +831,6 @@ impl WasiProcess {
         self.finished.status().into_finished()
     }
 
-    /// Reaps one child that has finished, without waiting (`waitpid(-1, WNOHANG)`):
-    /// `Ok(None)` while every child still runs, `Err(Errno::Child)` when there is none.
-    pub fn try_join_any_child(&self) -> Result<Option<(WasiProcessId, ExitCode)>, Errno> {
-        let mut inner = self.inner.0.lock().unwrap();
-        if inner.children.is_empty() {
-            return Err(Errno::Child);
-        }
-        let finished = inner
-            .children
-            .iter()
-            .enumerate()
-            .find_map(|(idx, child)| child.try_join().map(|res| (idx, res)));
-        let Some((idx, res)) = finished else {
-            return Ok(None);
-        };
-        let child = inner.children.remove(idx);
-        let code =
-            res.unwrap_or_else(|e| e.as_exit_code().unwrap_or_else(|| Errno::Canceled.into()));
-        Ok(Some((child.pid, code)))
-    }
-
     /// Waits for all the children to be finished
     pub async fn join_children(&mut self) -> Option<Result<ExitCode, Arc<WasiRuntimeError>>> {
         let _guard = WasiProcessWait::new(self);
@@ -1018,44 +997,5 @@ impl SignalHandlerAbi for WasiProcess {
         } else {
             Err(SignalDeliveryError)
         }
-    }
-}
-
-#[cfg(test)]
-mod try_join_any_child_tests {
-    use super::*;
-    use crate::os::task::{
-        control_plane::{ControlPlaneConfig, WasiControlPlane},
-        thread::WasiMemoryLayout,
-    };
-    use wasmer_wasix_types::wasix::ThreadStartType;
-
-    /// waitpid(-1, WNOHANG): ECHILD without a child, nothing while the child runs, the
-    /// child's exit once it ended, and then the child is gone.
-    #[test]
-    fn waitpid_any_nohang_reaps_only_a_finished_child() {
-        let plane = WasiControlPlane::new(ControlPlaneConfig {
-            max_task_count: None,
-            enable_asynchronous_threading: false,
-            enable_exponential_cpu_backoff: None,
-        });
-        let parent = plane.new_process(ModuleHash::random()).unwrap();
-        assert_eq!(parent.try_join_any_child(), Err(Errno::Child));
-
-        let child = plane.new_process(ModuleHash::random()).unwrap();
-        let _main = child
-            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
-            .unwrap();
-        parent.lock().children.push(child.clone());
-        assert_eq!(parent.try_join_any_child(), Ok(None));
-        assert_eq!(parent.lock().children.len(), 1);
-
-        child.terminate(ExitCode::from(7));
-        assert_eq!(
-            parent.try_join_any_child(),
-            Ok(Some((child.pid(), ExitCode::from(7))))
-        );
-        assert!(parent.lock().children.is_empty());
-        assert_eq!(parent.try_join_any_child(), Err(Errno::Child));
     }
 }
