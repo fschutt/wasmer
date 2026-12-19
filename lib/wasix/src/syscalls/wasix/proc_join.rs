@@ -125,15 +125,6 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
 
     // If the ID is maximum then it means wait for any of the children
     let pid = match option_pid {
-        None if flags.contains(JoinFlags::NON_BLOCKING) => {
-            // waitpid(-1, WNOHANG): reap a child that has finished, never wait.
-            let result = match ctx.data().process.try_join_any_child() {
-                Ok(Some((pid, exit_code))) => JoinStatusResult::Exited(pid, exit_code),
-                Ok(None) => JoinStatusResult::Running,
-                Err(err) => JoinStatusResult::Err(err),
-            };
-            return ret_result(ctx, result);
-        }
         None => {
             let mut process = ctx.data_mut().process.clone();
 
