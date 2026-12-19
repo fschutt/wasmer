@@ -27,6 +27,7 @@ const GUEST: &str = r#"
   (import "wasi_snapshot_preview1" "fd_prestat_get" (func $fd_prestat_get (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $fd_prestat_dir_name (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_renumber" (func $fd_renumber (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_create_directory" (func $path_create_directory (param i32 i32 i32) (result i32)))
@@ -42,6 +43,7 @@ const GUEST: &str = r#"
   (export "fd_prestat_get" (func $fd_prestat_get))
   (export "fd_prestat_dir_name" (func $fd_prestat_dir_name))
   (export "fd_read" (func $fd_read))
+  (export "fd_renumber" (func $fd_renumber))
   (export "fd_readdir" (func $fd_readdir))
   (export "path_open" (func $path_open))
   (export "path_create_directory" (func $path_create_directory))
@@ -730,4 +732,36 @@ fn fd_prestat_get_on_stdio_is_badf() {
         guest.call("fd_prestat_get", &[Value::I32(input), Value::I32(OUT as i32)]),
         Errno::Success
     );
+}
+
+/// fd 3 is the root preopen, and a guest may replace it like any other fd.
+/// libuv's posix_spawn file actions park a stdio fd at fd 3 with dup2, and
+/// CMake started no child while the engine refused that with ENOTSUP. After
+/// the replacement fd 3 is no longer a preopen. Absolute paths still
+/// resolve, because the engine finds the root by a handle no guest can use.
+#[test]
+fn fd_renumber_onto_the_root_preopen() {
+    let mut guest = Guest::new();
+    let input = guest.preopen("input");
+    assert_eq!(
+        guest.call(
+            "fd_renumber",
+            &[Value::I32(0), Value::I32(VIRTUAL_ROOT_FD)]
+        ),
+        Errno::Success
+    );
+    assert_eq!(
+        guest.call(
+            "fd_prestat_get",
+            &[Value::I32(VIRTUAL_ROOT_FD), Value::I32(OUT as i32)]
+        ),
+        Errno::Badf
+    );
+    assert_eq!(
+        guest.path_open(input, "/input/target.txt", Oflags::empty(), Rights::FD_READ),
+        Errno::Success
+    );
+    let fd = guest.opened_fd();
+    assert_eq!(guest.fd_read(fd), Errno::Success);
+    assert_eq!(guest.read_u32(OUT) as usize, TARGET_CONTENTS.len());
 }
