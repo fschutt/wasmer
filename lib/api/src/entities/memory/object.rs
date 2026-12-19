@@ -83,6 +83,26 @@ impl MemoryObject {
         }
     }
 
+    /// Write `bytes` into the object at `offset`; its mappings see them.
+    pub fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+        #[cfg(feature = "sys")]
+        {
+            let offset = usize::try_from(offset).map_err(|_| MemoryError::InvalidMemory {
+                reason: "the offset does not fit the host".to_string(),
+            })?;
+            self.inner
+                .write_at(offset, bytes)
+                .map_err(|reason| MemoryError::InvalidMemory { reason })
+        }
+        #[cfg(not(feature = "sys"))]
+        {
+            let _ = (offset, bytes);
+            Err(MemoryError::UnsupportedOperation {
+                message: "memory objects need the sys backend".to_string(),
+            })
+        }
+    }
+
     /// Whether the object can shrink under its mappings (a file).
     pub fn may_shrink(&self) -> bool {
         #[cfg(feature = "sys")]

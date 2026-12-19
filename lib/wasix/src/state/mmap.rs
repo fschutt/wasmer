@@ -24,6 +24,19 @@ pub(crate) enum MapKind {
     Shared,
 }
 
+/// Where a mapping's bytes come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MapSource {
+    /// Zero pages (`MAP_ANONYMOUS`, System V segments).
+    Anonymous,
+    /// A host file, mapped directly: its pages can fault where the file
+    /// shrinks, and `msync` writes them back.
+    File,
+    /// A copy of a file that lives only in the engine, taken at `mmap`
+    /// time. Read-only when shared: the file would not see writes.
+    Snapshot,
+}
+
 /// One mapping, or the part of it that is still mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Region {
@@ -32,6 +45,7 @@ pub(crate) struct Region {
     pub kind: MapKind,
     /// The guest's `PROT_*` bits, as last set by `mmap` or `mprotect`.
     pub prot: u32,
+    pub source: MapSource,
 }
 
 impl Region {
