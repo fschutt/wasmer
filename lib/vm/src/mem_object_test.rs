@@ -748,3 +748,40 @@ fn bench_fault_and_grow() {
         }
     }
 }
+
+/// The lock-free `size` and `vmmemory` of a shared memory follow grow,
+/// reset, copies and copy-on-write forks (after wasmerio/wasmer#7254).
+#[test]
+fn shared_size_and_definition_follow_growth() {
+    for backing in BACKINGS {
+        let ty = MemoryType::new(1, Some(8), true);
+        let mut memory = VMSharedMemory::new_with_backing(&ty, &dynamic(), backing).unwrap();
+        let length = |m: &dyn LinearMemory| unsafe { m.vmmemory().as_ref().current_length };
+        assert_eq!(memory.size(), Pages(1));
+        assert_eq!(length(&memory), WP);
+
+        memory.grow(Pages(1)).unwrap();
+        assert_eq!(memory.size(), Pages(2));
+        assert_eq!(memory.ty().minimum, Pages(2));
+        assert_eq!(length(&memory), 2 * WP);
+
+        let mut copy = memory.copy().unwrap();
+        assert_ne!(copy.vmmemory(), memory.vmmemory());
+        copy.grow(Pages(1)).unwrap();
+        assert_eq!(copy.size(), Pages(3));
+        assert_eq!(memory.size(), Pages(2));
+
+        let mut cow = LinearMemory::copy_on_write(&memory, DirtyScan::Auto).unwrap();
+        assert_ne!(cow.vmmemory(), memory.vmmemory());
+        cow.grow(Pages(2)).unwrap();
+        assert_eq!(cow.size(), Pages(4));
+        assert_eq!(length(&*cow), 4 * WP);
+        assert_eq!(memory.size(), Pages(2));
+
+        memory.reset().unwrap();
+        assert_eq!(memory.size(), Pages(0));
+        assert_eq!(length(&memory), 0);
+        assert_eq!(copy.size(), Pages(3));
+        assert_eq!(cow.size(), Pages(4));
+    }
+}

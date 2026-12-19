@@ -22,6 +22,7 @@ use std::cell::UnsafeCell;
 use std::convert::TryInto;
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use wasmer_types::{Bytes, DirtyScan, MemoryError, MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
@@ -1176,11 +1177,7 @@ impl VMOwnedMemory {
 
     /// Converts this owned memory into shared memory
     pub fn to_shared(self) -> VMSharedMemory {
-        VMSharedMemory {
-            mmap: Arc::new(RwLock::new(self.mmap)),
-            config: self.config,
-            conditions: ThreadConditions::new(),
-        }
+        VMSharedMemory::from_mmap(self.mmap, self.config)
     }
 
     /// Copies this memory to a new memory
@@ -1304,9 +1301,36 @@ pub struct VMSharedMemory {
     config: VMMemoryConfig,
     // waiters list for this memory
     conditions: ThreadConditions,
+    // The definition generated code reads. It never moves while `mmap`
+    // lives, so `size` and `vmmemory` read it without the lock.
+    definition: SharedDefinition,
 }
 
+/// The [`VMMemoryDefinition`] of a [`VMSharedMemory`]'s allocation: a host
+/// box or the instance's slot, neither of which moves while the allocation
+/// lives. Growing and resetting only write through it.
+///
+/// Adapted from wasmerio/wasmer#7254 by @mydd7.
+#[derive(Debug, Clone, Copy)]
+struct SharedDefinition(NonNull<VMMemoryDefinition>);
+
+// SAFETY: the pointer itself never changes and points into the allocation
+// that the `VMSharedMemory` (`Send + Sync`) keeps alive.
+unsafe impl Send for SharedDefinition {}
+unsafe impl Sync for SharedDefinition {}
+
 impl VMSharedMemory {
+    /// Wrap `mmap`, keeping a pointer to its definition.
+    fn from_mmap(mmap: WasmMmap, config: VMMemoryConfig) -> Self {
+        let definition = SharedDefinition(mmap.vm_memory_definition.as_ptr());
+        Self {
+            mmap: Arc::new(RwLock::new(mmap)),
+            config,
+            conditions: ThreadConditions::new(),
+            definition,
+        }
+    }
+
     /// Create a new linear memory instance with specified minimum and maximum number of wasm pages.
     ///
     /// This creates a `Memory` with owned metadata: this can be used to create a memory
@@ -1407,29 +1431,30 @@ impl VMSharedMemory {
 
     /// Copies this memory to a new memory
     pub fn copy(&self) -> Result<Self, MemoryError> {
-        let guard = self.mmap.read().unwrap();
-        Ok(Self {
-            mmap: Arc::new(RwLock::new(guard.copy()?)),
-            config: self.config.clone(),
-            conditions: ThreadConditions::new(),
-        })
+        let copied = self.mmap.read().unwrap().copy()?;
+        Ok(Self::from_mmap(copied, self.config.clone()))
     }
 }
 
 impl LinearMemory for VMSharedMemory {
     /// Returns the type for this memory.
     fn ty(&self) -> MemoryType {
-        let minimum = {
-            let guard = self.mmap.read().unwrap();
-            guard.size()
-        };
-        self.config.ty(minimum)
+        self.config.ty(self.size())
     }
 
     /// Returns the size of the memory in pages
     fn size(&self) -> Pages {
-        let guard = self.mmap.read().unwrap();
-        guard.size()
+        // `grow` and `reset` write `current_length` under the write lock;
+        // the definition does not move, so read it without the lock.
+        // SAFETY: `definition` points into the allocation `self` keeps
+        // alive, and the field is an aligned `usize`.
+        let current_length = unsafe {
+            AtomicUsize::from_ptr(std::ptr::addr_of_mut!(
+                (*self.definition.0.as_ptr()).current_length
+            ))
+            .load(Ordering::Acquire)
+        };
+        Bytes::from(current_length).try_into().unwrap()
     }
 
     /// Returns the memory style for this memory.
@@ -1462,8 +1487,7 @@ impl LinearMemory for VMSharedMemory {
 
     /// Return a `VMMemoryDefinition` for exposing the memory to compiled wasm code.
     fn vmmemory(&self) -> NonNull<VMMemoryDefinition> {
-        let guard = self.mmap.read().unwrap();
-        guard.vm_memory_definition.as_ptr()
+        self.definition.0
     }
 
     /// Shared memory can always be cloned
@@ -1514,11 +1538,7 @@ impl LinearMemory for VMSharedMemory {
         scan: DirtyScan,
     ) -> Result<Box<dyn LinearMemory + Send + Sync + 'static>, MemoryError> {
         let copied = self.mmap.write().unwrap().cow_copy(scan)?;
-        Ok(Box::new(Self {
-            mmap: Arc::new(RwLock::new(copied)),
-            config: self.config.clone(),
-            conditions: ThreadConditions::new(),
-        }))
+        Ok(Box::new(Self::from_mmap(copied, self.config.clone())))
     }
 
     fn map_object(
