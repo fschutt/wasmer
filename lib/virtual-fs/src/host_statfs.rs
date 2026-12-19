@@ -28,8 +28,17 @@ mod imp {
             }
             s
         };
+        // statfs(2) has the mount flags too, but libc's struct statfs does not
+        // name that field on every target; statvfs(3) carries them as f_flag.
+        // SAFETY: c is a valid C string; v is written by statvfs before it is read.
+        let f = unsafe {
+            let mut v: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(c.as_ptr(), &mut v) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            v.f_flag as u64
+        };
         let mut st_flags = 0;
-        let f = s.f_flags as u64;
         for (linux, ours) in [
             (libc::ST_RDONLY, flags::RDONLY),
             (libc::ST_NOSUID, flags::NOSUID),
