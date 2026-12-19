@@ -961,11 +961,19 @@ fn netmask_prefix_counts_leading_ones() {
     use crate::host::netmask_prefix;
     use std::net::{IpAddr, Ipv6Addr};
     assert_eq!(netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 0, 0, 0))), 8);
-    assert_eq!(netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0))), 24);
-    assert_eq!(netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))), 32);
+    assert_eq!(
+        netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0))),
+        24
+    );
+    assert_eq!(
+        netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))),
+        32
+    );
     assert_eq!(netmask_prefix(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0);
     assert_eq!(
-        netmask_prefix(IpAddr::V6(Ipv6Addr::new(0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0))),
+        netmask_prefix(IpAddr::V6(Ipv6Addr::new(
+            0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0
+        ))),
         64
     );
 }
