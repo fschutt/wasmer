@@ -357,7 +357,8 @@ where
             };
             val.zero_padding_bytes(data);
             let data = unsafe { slice::from_raw_parts(data.as_ptr() as *const _, data.len()) };
-            self.ptr.buffer.write(self.ptr.offset, data).unwrap()
+            // A page that faults loses the write; `WasmRef::write` reports it.
+            let _ = self.ptr.buffer.write(self.ptr.offset, data);
         } else {
             // Note: Zero padding is not required here as its a typed copy which does
             //       not leak the bytes into the memory

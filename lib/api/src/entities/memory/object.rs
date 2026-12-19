@@ -60,6 +60,53 @@ impl MemoryObject {
         }
     }
 
+    /// An object for an open host file, to map it into memories
+    /// (`mmap` of a file). The file can shrink later; the pages past its
+    /// new end then fault: in wasm code that is a trap, and the engine's
+    /// own accesses to such a memory fail with an error instead.
+    #[cfg(unix)]
+    pub fn from_fd(fd: std::os::fd::OwnedFd) -> Result<Self, MemoryError> {
+        #[cfg(feature = "sys")]
+        {
+            let inner = wasmer_vm::MemObject::from_fd(fd).map_err(MemoryError::Region)?;
+            Ok(Self {
+                inner: Arc::new(inner),
+                _private: (),
+            })
+        }
+        #[cfg(not(feature = "sys"))]
+        {
+            let _ = fd;
+            Err(MemoryError::UnsupportedOperation {
+                message: "memory objects need the sys backend".to_string(),
+            })
+        }
+    }
+
+    /// Whether the object can shrink under its mappings (a file).
+    pub fn may_shrink(&self) -> bool {
+        #[cfg(feature = "sys")]
+        return self.inner.may_shrink();
+        #[cfg(not(feature = "sys"))]
+        false
+    }
+
+    /// Record that a guest can now shrink the object (it holds a
+    /// descriptor of it, as with `shm_open`).
+    pub fn set_may_shrink(&self) {
+        #[cfg(feature = "sys")]
+        self.inner.set_may_shrink();
+    }
+
+    /// A new host descriptor of the object.
+    #[cfg(unix)]
+    pub fn try_clone_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        #[cfg(feature = "sys")]
+        return self.inner.try_clone_fd();
+        #[cfg(not(feature = "sys"))]
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
     /// The size of the object in bytes.
     pub fn len(&self) -> u64 {
         #[cfg(feature = "sys")]

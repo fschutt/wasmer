@@ -290,7 +290,17 @@ impl std::cmp::Eq for Memory {}
 pub(crate) struct MemoryBuffer<'a> {
     pub(crate) base: *mut u8,
     pub(crate) len: usize,
+    /// The memory maps a file that may shrink, so its pages can fault:
+    /// every access copies, guarded (`wasmer_vm::guarded_copy`), and a
+    /// fault is a `HeapOutOfBounds` error of that access.
+    pub(crate) guarded: bool,
     pub(crate) marker: PhantomData<&'a MemoryView<'a>>,
+}
+
+/// Copy `len` bytes with the guarded copy; a fault is an access error.
+unsafe fn guarded(dst: *mut u8, src: *const u8, len: usize) -> Result<(), MemoryAccessError> {
+    unsafe { wasmer_vm::guarded_copy::guarded_copy(dst, src, len) }
+        .map_err(|_| MemoryAccessError::HeapOutOfBounds)
 }
 
 impl MemoryBuffer<'_> {
@@ -306,6 +316,15 @@ impl MemoryBuffer<'_> {
                 self.len
             );
             return Err(MemoryAccessError::HeapOutOfBounds);
+        }
+        if self.guarded {
+            return unsafe {
+                guarded(
+                    buf.as_mut_ptr(),
+                    self.base.add(offset as usize),
+                    buf.len(),
+                )
+            };
         }
         unsafe {
             volatile_memcpy_read(self.base.add(offset as usize), buf.as_mut_ptr(), buf.len());
@@ -331,8 +350,12 @@ impl MemoryBuffer<'_> {
             return Err(MemoryAccessError::HeapOutOfBounds);
         }
         let buf_ptr = buf.as_mut_ptr() as *mut u8;
-        unsafe {
-            volatile_memcpy_read(self.base.add(offset as usize), buf_ptr, buf.len());
+        if self.guarded {
+            unsafe { guarded(buf_ptr, self.base.add(offset as usize), buf.len())? };
+        } else {
+            unsafe {
+                volatile_memcpy_read(self.base.add(offset as usize), buf_ptr, buf.len());
+            }
         }
 
         Ok(unsafe { slice::from_raw_parts_mut(buf_ptr, buf.len()) })
@@ -350,6 +373,15 @@ impl MemoryBuffer<'_> {
                 self.len
             );
             return Err(MemoryAccessError::HeapOutOfBounds);
+        }
+        if self.guarded {
+            return unsafe {
+                guarded(
+                    self.base.add(offset as usize),
+                    data.as_ptr(),
+                    data.len(),
+                )
+            };
         }
         unsafe {
             volatile_memcpy_write(data.as_ptr(), self.base.add(offset as usize), data.len());
@@ -383,3 +415,7 @@ impl crate::Memory {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "guarded_test.rs"]
+mod guarded_tests;

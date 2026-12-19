@@ -116,6 +116,20 @@ impl<'a, T: ValueType> WasmRef<'a, T> {
     /// Writes to the location pointed to by this `WasmRef`.
     #[inline]
     pub fn write(self, val: T) -> Result<(), MemoryAccessError> {
+        if self.buffer.is_owned() {
+            // A copied access: write the bytes here, so that a failed
+            // write (a page that faults) is this call's error.
+            let mut data = MaybeUninit::new(val);
+            let data = unsafe {
+                slice::from_raw_parts_mut(
+                    data.as_mut_ptr() as *mut MaybeUninit<u8>,
+                    mem::size_of::<T>(),
+                )
+            };
+            val.zero_padding_bytes(data);
+            let data = unsafe { slice::from_raw_parts(data.as_ptr() as *const u8, data.len()) };
+            return self.buffer.write(self.offset, data);
+        }
         self.access()?.write(val);
         Ok(())
     }
