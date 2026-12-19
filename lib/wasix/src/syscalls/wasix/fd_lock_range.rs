@@ -90,7 +90,7 @@ pub fn fd_lock_range<M: MemorySize>(
             let answer = match env
                 .control_plane
                 .file_locks()
-                .range_conflict(key, pid, kind, range)
+                .range_conflict(&key, pid, kind, range)
             {
                 Some(holder) => {
                     let (start, len) = holder.range.start_and_len();
@@ -138,7 +138,7 @@ pub fn fd_lock_range<M: MemorySize>(
     };
 
     let inode = Some(fd_entry.inode.ino().as_u64());
-    match table.range_try(key, pid, kind, range, inode) {
+    match table.range_try(&key, pid, kind, range, inode) {
         Ok(()) => return Ok(Errno::Success),
         Err(Errno::Again) if cmd == SETLKW => {}
         Err(errno) => return Ok(errno),
@@ -155,7 +155,7 @@ pub fn fd_lock_range<M: MemorySize>(
     let res = __asyncify(
         &mut ctx,
         None,
-        table.range_wait(key, pid, kind, range, inode),
+        table.range_wait(&key, pid, kind, range, inode),
     )?;
     drop(fd_entry);
     Ok(match res {

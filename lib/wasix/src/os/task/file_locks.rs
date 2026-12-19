@@ -240,7 +240,7 @@ impl FileLockTable {
     /// One flock attempt without waiting: EAGAIN on a conflict, ENOLCK when
     /// the table is full. A conversion drops the old lock first (Linux), so a
     /// failed conversion leaves the description with no lock.
-    pub fn flock_try(&self, key: FileKey, ofd: u64, kind: FlockKind) -> Result<(), Errno> {
+    pub fn flock_try(&self, key: &FileKey, ofd: u64, kind: FlockKind) -> Result<(), Errno> {
         let mut wakers = Vec::new();
         let result = {
             let mut state = self.lock_state();
@@ -257,10 +257,10 @@ impl FileLockTable {
     }
 
     /// A flock request that waits until it is granted.
-    pub fn flock_wait(self: &Arc<Self>, key: FileKey, ofd: u64, kind: FlockKind) -> LockWait {
+    pub fn flock_wait(self: &Arc<Self>, key: &FileKey, ofd: u64, kind: FlockKind) -> LockWait {
         LockWait {
             table: self.clone(),
-            key,
+            key: key.clone(),
             request: Request::Flock { ofd, kind },
             waiter: None,
         }
@@ -268,7 +268,7 @@ impl FileLockTable {
 
     /// Removes the flock lock of description `ofd` on `key` (LOCK_UN, and
     /// the last close of the description).
-    pub fn flock_unlock(&self, key: FileKey, ofd: u64) {
+    pub fn flock_unlock(&self, key: &FileKey, ofd: u64) {
         let mut wakers = Vec::new();
         {
             let mut state = self.lock_state();
@@ -283,7 +283,7 @@ impl FileLockTable {
     /// cap. `inode` is the WASIX inode the lock was set through.
     pub fn range_try(
         &self,
-        key: FileKey,
+        key: &FileKey,
         pid: LockPid,
         kind: Option<RangeKind>,
         range: LockRange,
@@ -317,7 +317,7 @@ impl FileLockTable {
     /// fails with EDEADLK when waiting would close a cycle of processes.
     pub fn range_wait(
         self: &Arc<Self>,
-        key: FileKey,
+        key: &FileKey,
         pid: LockPid,
         kind: RangeKind,
         range: LockRange,
@@ -325,7 +325,7 @@ impl FileLockTable {
     ) -> LockWait {
         LockWait {
             table: self.clone(),
-            key,
+            key: key.clone(),
             request: Request::Range {
                 pid,
                 kind,
@@ -340,7 +340,7 @@ impl FileLockTable {
     /// on `range`.
     pub fn range_conflict(
         &self,
-        key: FileKey,
+        key: &FileKey,
         pid: LockPid,
         kind: RangeKind,
         range: LockRange,
@@ -349,11 +349,11 @@ impl FileLockTable {
     }
 
     /// The record locks `pid` holds on `key`, sorted by start.
-    pub fn ranges_of(&self, key: FileKey, pid: LockPid) -> Vec<RangeLock> {
+    pub fn ranges_of(&self, key: &FileKey, pid: LockPid) -> Vec<RangeLock> {
         let state = self.lock_state();
         state
             .files
-            .get(&key)
+            .get(key)
             .map(|file| {
                 file.ranges
                     .iter()
@@ -389,14 +389,14 @@ impl FileLockTable {
                 .inode_keys
                 .get(&pid)
                 .and_then(|keys| keys.get(&inode))
-                .copied();
-            if let Some(key) = key {
+                .cloned();
+            if let Some(key) = &key {
                 state.release_ranges(pid, key, &mut wakers);
             }
             if let Some(alias) = alias
-                && Some(alias) != key
+                && Some(&alias) != key.as_ref()
             {
-                state.release_ranges(pid, alias, &mut wakers);
+                state.release_ranges(pid, &alias, &mut wakers);
             }
         }
         wake_all(wakers);
@@ -411,9 +411,9 @@ impl FileLockTable {
                 .files
                 .iter()
                 .filter(|(_, file)| file.ranges.iter().any(|lock| lock.pid == pid))
-                .map(|(key, _)| *key)
+                .map(|(key, _)| key.clone())
                 .collect();
-            for key in keys {
+            for key in &keys {
                 state.release_ranges(pid, key, &mut wakers);
             }
             state.fcntl_records.remove(&pid);
@@ -426,13 +426,13 @@ impl FileLockTable {
 impl TableState {
     fn flock(
         &mut self,
-        key: FileKey,
+        key: &FileKey,
         ofd: u64,
         kind: FlockKind,
         limits: Limits,
         wakers: &mut Vec<Waker>,
     ) -> Result<(), Refusal> {
-        let file = self.files.entry(key).or_default();
+        let file = self.files.entry(key.clone()).or_default();
         if let Some(pos) = file.flocks.iter().position(|r| r.ofd == ofd) {
             if file.flocks[pos].kind == kind {
                 return Ok(());
@@ -457,8 +457,8 @@ impl TableState {
         Ok(())
     }
 
-    fn flock_unlock(&mut self, key: FileKey, ofd: u64, wakers: &mut Vec<Waker>) {
-        if let Some(file) = self.files.get_mut(&key)
+    fn flock_unlock(&mut self, key: &FileKey, ofd: u64, wakers: &mut Vec<Waker>) {
+        if let Some(file) = self.files.get_mut(key)
             && let Some(pos) = file.flocks.iter().position(|r| r.ofd == ofd)
         {
             file.flocks.swap_remove(pos);
@@ -469,12 +469,12 @@ impl TableState {
 
     fn range_conflict(
         &self,
-        key: FileKey,
+        key: &FileKey,
         pid: LockPid,
         kind: RangeKind,
         range: LockRange,
     ) -> Option<RangeLock> {
-        self.files.get(&key)?.ranges.iter().copied().find(|lock| {
+        self.files.get(key)?.ranges.iter().copied().find(|lock| {
             lock.pid != pid && lock.range.overlaps(&range) && lock.kind.conflicts_with(kind)
         })
     }
@@ -503,7 +503,7 @@ impl TableState {
     #[allow(clippy::too_many_arguments)]
     fn set_range(
         &mut self,
-        key: FileKey,
+        key: &FileKey,
         pid: LockPid,
         kind: Option<RangeKind>,
         range: LockRange,
@@ -524,7 +524,7 @@ impl TableState {
         }
 
         let held = self.fcntl_records.get(&pid).copied().unwrap_or(0);
-        let file = self.files.entry(key).or_default();
+        let file = self.files.entry(key.clone()).or_default();
         let (own, others): (Vec<RangeLock>, Vec<RangeLock>) = file
             .ranges
             .iter()
@@ -554,7 +554,10 @@ impl TableState {
             self.fcntl_records.insert(pid, held);
             if new_count > 0 {
                 if let Some(inode) = inode {
-                    self.inode_keys.entry(pid).or_default().insert(inode, key);
+                    self.inode_keys
+                        .entry(pid)
+                        .or_default()
+                        .insert(inode, key.clone());
                 }
             } else {
                 forget_key(&mut self.inode_keys, pid, key);
@@ -566,9 +569,9 @@ impl TableState {
         Ok(())
     }
 
-    fn release_ranges(&mut self, pid: LockPid, key: FileKey, wakers: &mut Vec<Waker>) {
+    fn release_ranges(&mut self, pid: LockPid, key: &FileKey, wakers: &mut Vec<Waker>) {
         let mut removed = 0;
-        if let Some(file) = self.files.get_mut(&key) {
+        if let Some(file) = self.files.get_mut(key) {
             let before = file.ranges.len();
             file.ranges.retain(|lock| lock.pid != pid);
             removed = before - file.ranges.len();
@@ -596,16 +599,16 @@ impl TableState {
     }
 
     /// Drops the entry of a file that has no locks left.
-    fn prune(&mut self, key: FileKey) {
-        if self.files.get(&key).is_some_and(FileLocks::is_empty) {
-            self.files.remove(&key);
+    fn prune(&mut self, key: &FileKey) {
+        if self.files.get(key).is_some_and(FileLocks::is_empty) {
+            self.files.remove(key);
         }
     }
 
     fn register_waiter(
         &mut self,
         waiter: &mut Option<u64>,
-        key: FileKey,
+        key: &FileKey,
         pid: Option<LockPid>,
         blocked_on: Option<LockPid>,
         waker: &Waker,
@@ -624,7 +627,7 @@ impl TableState {
         self.waiters.insert(
             id,
             Waiter {
-                key,
+                key: key.clone(),
                 pid,
                 blocked_on,
                 waker: waker.clone(),
@@ -691,9 +694,9 @@ fn apply_range(
     merged
 }
 
-fn wake_key(waiters: &HashMap<u64, Waiter>, key: FileKey, wakers: &mut Vec<Waker>) {
+fn wake_key(waiters: &HashMap<u64, Waiter>, key: &FileKey, wakers: &mut Vec<Waker>) {
     for waiter in waiters.values() {
-        if waiter.key == key {
+        if waiter.key == *key {
             wakers.push(waiter.waker.clone());
         }
     }
@@ -702,10 +705,10 @@ fn wake_key(waiters: &HashMap<u64, Waiter>, key: FileKey, wakers: &mut Vec<Waker
 fn forget_key(
     inode_keys: &mut HashMap<LockPid, HashMap<u64, FileKey>>,
     pid: LockPid,
-    key: FileKey,
+    key: &FileKey,
 ) {
     if let Some(keys) = inode_keys.get_mut(&pid) {
-        keys.retain(|_, k| *k != key);
+        keys.retain(|_, k| k != key);
         if keys.is_empty() {
             inode_keys.remove(&pid);
         }
@@ -756,7 +759,7 @@ impl Future for LockWait {
             let limits = this.table.limits;
             let (attempt, pid) = match this.request {
                 Request::Flock { ofd, kind } => {
-                    (state.flock(this.key, ofd, kind, limits, &mut wakers), None)
+                    (state.flock(&this.key, ofd, kind, limits, &mut wakers), None)
                 }
                 Request::Range {
                     pid,
@@ -765,7 +768,7 @@ impl Future for LockWait {
                     inode,
                 } => (
                     state.set_range(
-                        this.key,
+                        &this.key,
                         pid,
                         Some(kind),
                         range,
@@ -781,7 +784,7 @@ impl Future for LockWait {
                 Ok(()) => Poll::Ready(Ok(())),
                 Err(Refusal::Error(errno)) => Poll::Ready(Err(errno)),
                 Err(Refusal::Conflict { holder }) => {
-                    state.register_waiter(&mut this.waiter, this.key, pid, holder, cx.waker());
+                    state.register_waiter(&mut this.waiter, &this.key, pid, holder, cx.waker());
                     Poll::Pending
                 }
             };
@@ -790,7 +793,7 @@ impl Future for LockWait {
             {
                 state.waiters.remove(&id);
             }
-            state.prune(this.key);
+            state.prune(&this.key);
             poll
         };
         wake_all(wakers);
