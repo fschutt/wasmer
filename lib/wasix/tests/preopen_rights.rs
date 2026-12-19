@@ -28,6 +28,7 @@ const GUEST: &str = r#"
   (import "wasi_snapshot_preview1" "fd_prestat_dir_name" (func $fd_prestat_dir_name (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_read" (func $fd_read (param i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_tell" (func $fd_tell (param i32 i32) (result i32)))
   (import "wasix_32v1" "fd_pipe" (func $fd_pipe (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_renumber" (func $fd_renumber_stdio (param i32 i32) (result i32)))
@@ -47,6 +48,7 @@ const GUEST: &str = r#"
   (export "fd_prestat_dir_name" (func $fd_prestat_dir_name))
   (export "fd_read" (func $fd_read))
   (export "fd_seek" (func $fd_seek))
+  (export "fd_tell" (func $fd_tell))
   (export "fd_pipe" (func $fd_pipe))
   (export "fd_fdstat_get" (func $fd_fdstat_get))
   (export "fd_renumber_stdio" (func $fd_renumber_stdio))
@@ -752,6 +754,12 @@ fn fd_seek_on_a_pipe_is_spipe() {
                 "fd_seek({fd}, 0, {whence})"
             );
         }
+        // wasix-libc answers lseek(fd, 0, SEEK_CUR) with fd_tell
+        assert_eq!(
+            guest.call("fd_tell", &[Value::I32(fd), Value::I32(BUF as i32)]),
+            Errno::Spipe,
+            "fd_tell({fd})"
+        );
     }
     let input = guest.preopen("input");
     assert_eq!(
@@ -820,6 +828,10 @@ fn fd_fdstat_get_on_stdin_replaced_by_a_pipe() {
                 Value::I32(BUF as i32)
             ]
         ),
+        Errno::Spipe
+    );
+    assert_eq!(
+        guest.call("fd_tell", &[Value::I32(0), Value::I32(BUF as i32)]),
         Errno::Spipe
     );
 }

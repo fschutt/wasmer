@@ -62,15 +62,7 @@ pub(crate) fn fd_seek_internal(
     // (POSIX). Programs test for a pipe that way: bash's `read` builtin reads one byte at a
     // time only when lseek(fd, 0, SEEK_CUR) fails with ESPIPE, and otherwise reads ahead and
     // seeks back, which leaves the read-ahead of one here-document for the next `read`.
-    if matches!(
-        *fd_entry.inode.read(),
-        Kind::Socket { .. }
-            | Kind::PipeRx { .. }
-            | Kind::PipeTx { .. }
-            | Kind::DuplexPipe { .. }
-            | Kind::EventNotifications { .. }
-            | Kind::Epoll { .. }
-    ) {
+    if has_no_offset(&fd_entry.inode.read()) {
         return Ok(Err(Errno::Spipe));
     }
 
@@ -161,4 +153,18 @@ pub(crate) fn fd_seek_internal(
     };
 
     Ok(Ok(new_offset))
+}
+
+/// A pipe, socket or event descriptor has no file offset: `lseek()` and `tell` on it fail
+/// with `ESPIPE` (POSIX).
+pub(crate) fn has_no_offset(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Socket { .. }
+            | Kind::PipeRx { .. }
+            | Kind::PipeTx { .. }
+            | Kind::DuplexPipe { .. }
+            | Kind::EventNotifications { .. }
+            | Kind::Epoll { .. }
+    )
 }
