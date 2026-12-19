@@ -525,8 +525,13 @@ mod tests {
         args.prepare_webc_env(&mut builder, None, &annotations, None)
             .unwrap();
 
+        let args = builder
+            .get_args()
+            .iter()
+            .map(|arg| String::from_utf8_lossy(arg).into_owned())
+            .collect::<Vec<_>>();
         assert_eq!(
-            builder.get_args(),
+            args,
             [
                 // the program name from
                 "program-name",

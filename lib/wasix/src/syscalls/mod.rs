@@ -904,6 +904,30 @@ pub(crate) fn read_string_array<M: MemorySize>(
     Ok(result)
 }
 
+/// Reads an array of nul-terminated byte strings (such as `argv`) from guest
+/// memory. The bytes are returned unchanged: unlike [`read_string_array`],
+/// entries that are not valid UTF-8 are not rejected, as on a native exec.
+pub(crate) fn read_bytes_array<M: MemorySize>(
+    memory: &MemoryView,
+    ptrs: WasmPtr<WasmPtr<u8, M>, M>,
+    count: M::Offset,
+) -> Result<Vec<Vec<u8>>, Errno> {
+    if ptrs.is_null() || count == M::ZERO {
+        return Ok(vec![]);
+    }
+
+    let ptr_slice = ptrs.slice(memory, count).map_err(mem_error_to_wasi)?;
+    let capacity = from_offset::<M>(count)?;
+    let mut result = Vec::with_capacity(capacity);
+    for ptr in ptr_slice.access().map_err(mem_error_to_wasi)?.iter() {
+        let bytes = ptr
+            .read_until(memory, |&byte| byte == 0)
+            .map_err(mem_error_to_wasi)?;
+        result.push(bytes);
+    }
+    Ok(result)
+}
+
 pub(crate) fn parse_env_entries(envs: Vec<String>) -> Result<Vec<(String, String)>, Errno> {
     envs.into_iter()
         .map(|env| {
@@ -1527,7 +1551,7 @@ where
 // Function to prepare the WASI environment
 pub(crate) fn _prepare_wasi(
     wasi_env: &mut WasiEnv,
-    args: Option<Vec<String>>,
+    args: Option<Vec<Vec<u8>>>,
     envs: Option<Vec<(String, String)>>,
     signals: Option<Vec<SignalDisposition>>,
 ) {

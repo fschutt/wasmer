@@ -45,7 +45,10 @@ pub fn proc_spawn2<M: MemorySize>(
     let mut name = unsafe { get_input_str_ok!(&memory, name, name_len) };
     Span::current().record("name", name.as_str());
     let args = unsafe { get_input_str_ok!(&memory, args, args_len) };
-    let args = parse_delimited_string_list(&args);
+    let args = parse_delimited_string_list(&args)
+        .into_iter()
+        .map(String::into_bytes)
+        .collect::<Vec<_>>();
 
     let envs = if !envs.is_null() {
         let envs = unsafe { get_input_str_ok!(&memory, envs, envs_len) };

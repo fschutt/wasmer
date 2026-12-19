@@ -97,10 +97,10 @@ impl CmdWasmer {
         name: &str,
         config: &mut Option<WasiEnv>,
         what: Option<String>,
-        mut args: Vec<String>,
+        mut args: Vec<Vec<u8>>,
     ) -> Result<TaskJoinHandle, SpawnError> {
         // If the first argument is a '--' then skip it
-        if args.first().map(|a| a.as_str()) == Some("--") {
+        if args.first().map(|a| a.as_slice()) == Some(b"--".as_slice()) {
             args = args.into_iter().skip(1).collect();
         }
 
@@ -109,7 +109,7 @@ impl CmdWasmer {
 
             // Set the arguments of the environment by replacing the state
             let mut state = env.state.fork();
-            args.insert(0, what.clone());
+            args.insert(0, what.clone().into_bytes());
             state.args = std::sync::Mutex::new(args);
             env.state = Arc::new(state);
 
@@ -222,17 +222,23 @@ impl VirtualCommand for CmdWasmer {
     ) -> Result<TaskJoinHandle, SpawnError> {
         // Read the command we want to run
         let env_inner = env.as_ref().ok_or(SpawnError::UnknownError)?;
+        // The arguments are bytes. Only the sub-command and the program name
+        // are read as text; the program's own arguments pass through unchanged.
         let args = env_inner.state.args.lock().unwrap().clone();
-        let mut args = args.iter().map(|s| s.as_str());
+        let mut args = args.into_iter();
         let _alias = args.next();
-        let cmd = args.next();
+        let cmd = args
+            .next()
+            .map(|cmd| String::from_utf8_lossy(&cmd).into_owned());
 
         // Check the command
         let fut = async {
-            match cmd {
+            match cmd.as_deref() {
                 Some("run") => {
-                    let what = args.next().map(|a| a.to_string());
-                    let args = args.map(|a| a.to_string()).collect();
+                    let what = args
+                        .next()
+                        .map(|a| String::from_utf8_lossy(&a).into_owned());
+                    let args = args.collect();
                     self.run(parent_ctx, name, env, what, args).await
                 }
                 Some("--help") | None => {
@@ -254,7 +260,7 @@ impl VirtualCommand for CmdWasmer {
                 }
                 Some(what) => {
                     let what = Some(what.to_string());
-                    let args = args.map(|a| a.to_string()).collect();
+                    let args = args.collect();
                     self.run(parent_ctx, name, env, what, args).await
                 }
             }

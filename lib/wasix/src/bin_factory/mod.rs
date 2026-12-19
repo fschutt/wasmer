@@ -133,7 +133,7 @@ impl BinFactory {
             // `proc_exec4`'s non-vfork path this state is shared with a caller
             // that keeps running when the spawn fails, and a shebang rewrite
             // adds arguments that were never in its argv.
-            let mut rewritten_args: Option<Vec<String>> = None;
+            let mut rewritten_args: Option<Vec<Vec<u8>>> = None;
 
             // A shebang is handled by the kernel on Unix. WASIX's binary factory
             // fills that role for virtual filesystems, so resolve scripts here
@@ -414,7 +414,7 @@ fn parse_shebang(bytes: &[u8]) -> ShebangLine {
 
 /// Applies the argv a shebang rewrote, once the executable it named has been
 /// found. Nothing before this point may disturb the caller's argv.
-fn commit_script_args(env: &WasiEnv, args: Option<Vec<String>>) {
+fn commit_script_args(env: &WasiEnv, args: Option<Vec<Vec<u8>>>) {
     if let Some(args) = args {
         *env.state.args.lock().unwrap() = args;
     }
@@ -423,17 +423,18 @@ fn commit_script_args(env: &WasiEnv, args: Option<Vec<String>>) {
 fn script_command(
     script_name: &str,
     script: Shebang,
-    original_args: &[String],
-) -> (String, Vec<String>) {
+    original_args: &[Vec<u8>],
+) -> (String, Vec<Vec<u8>>) {
     let user_args = original_args.iter().skip(1).cloned();
 
     // As on Unix, whatever follows the interpreter on the shebang line is a
     // single argument. `/usr/bin/env` needs no special case: it resolves like
     // any other interpreter, and the `env` shipped by `wasmer/coreutils` does
     // its own `-S` splitting.
-    let args = std::iter::once(script.interpreter.clone())
-        .chain(script.argument)
-        .chain(std::iter::once(script_name.to_string()))
+    // The caller's own arguments are bytes and pass through unchanged.
+    let args = std::iter::once(script.interpreter.clone().into_bytes())
+        .chain(script.argument.map(String::into_bytes))
+        .chain(std::iter::once(script_name.as_bytes().to_vec()))
         .chain(user_args)
         .collect();
 
@@ -626,22 +627,22 @@ mod tests {
         // execv("./tool", ...) on Linux hands the interpreter "./tool", not the
         // path the kernel resolved it to.
         let script = expect_parsed(parse_shebang(b"#!/bin/interp\n"));
-        let original = vec!["./tool".to_string(), "arg".to_string()];
+        let original = vec![b"./tool".to_vec(), b"arg".to_vec()];
         let (interpreter, args) = script_command("./tool", script, &original);
 
         assert_eq!(interpreter, "/bin/interp");
-        assert_eq!(args, ["/bin/interp", "./tool", "arg"]);
+        assert_eq!(as_strs(&args), ["/bin/interp", "./tool", "arg"]);
     }
 
     #[test]
     fn env_shebang_execs_env_itself() {
         let script = expect_parsed(parse_shebang(b"#!/usr/bin/env node\n"));
-        let original = vec!["next".to_string(), "dev".to_string()];
+        let original = vec![b"next".to_vec(), b"dev".to_vec()];
         let (interpreter, args) = script_command("/workspace/.bin/next", script, &original);
 
         assert_eq!(interpreter, "/usr/bin/env");
         assert_eq!(
-            args,
+            as_strs(&args),
             ["/usr/bin/env", "node", "/workspace/.bin/next", "dev"]
         );
     }
@@ -649,12 +650,12 @@ mod tests {
     #[test]
     fn env_split_string_stays_one_argument() {
         let script = expect_parsed(parse_shebang(b"#!/usr/bin/env -S node --no-warnings\n"));
-        let original = vec!["tool".to_string(), "input.js".to_string()];
+        let original = vec![b"tool".to_vec(), b"input.js".to_vec()];
         let (interpreter, args) = script_command("/workspace/tool", script, &original);
 
         assert_eq!(interpreter, "/usr/bin/env");
         assert_eq!(
-            args,
+            as_strs(&args),
             [
                 "/usr/bin/env",
                 "-S node --no-warnings",
@@ -667,11 +668,37 @@ mod tests {
     #[test]
     fn direct_shebang_inserts_optional_argument_before_script() {
         let script = expect_parsed(parse_shebang(b"#!/bin/bash -e\n"));
-        let original = vec!["script".to_string(), "hello".to_string()];
+        let original = vec![b"script".to_vec(), b"hello".to_vec()];
         let (interpreter, args) = script_command("/workspace/script", script, &original);
 
         assert_eq!(interpreter, "/bin/bash");
-        assert_eq!(args, ["/bin/bash", "-e", "/workspace/script", "hello"]);
+        assert_eq!(
+            as_strs(&args),
+            ["/bin/bash", "-e", "/workspace/script", "hello"]
+        );
+    }
+
+    #[test]
+    fn script_passes_non_utf8_arguments_through() {
+        // Linux hands argv bytes to the interpreter unchanged.
+        let script = expect_parsed(parse_shebang(b"#!/bin/bash\n"));
+        let original = vec![b"script".to_vec(), vec![0x61, 0x80, 0x62]];
+        let (_, args) = script_command("/workspace/script", script, &original);
+
+        assert_eq!(
+            args,
+            vec![
+                b"/bin/bash".to_vec(),
+                b"/workspace/script".to_vec(),
+                vec![0x61, 0x80, 0x62],
+            ]
+        );
+    }
+
+    fn as_strs(args: &[Vec<u8>]) -> Vec<&str> {
+        args.iter()
+            .map(|arg| std::str::from_utf8(arg).unwrap())
+            .collect()
     }
 
     #[tokio::test]
