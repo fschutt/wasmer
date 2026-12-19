@@ -170,6 +170,69 @@ impl BackendMemory {
         })
     }
 
+    /// See [`crate::Memory::share_range`].
+    #[inline]
+    pub fn share_range(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.share_range(store, start, len),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, start, len);
+                Err(MemoryError::UnsupportedOperation {
+                    message: "shared page ranges need the sys backend".to_string(),
+                })
+            }
+        }
+    }
+
+    /// See [`crate::Memory::unshare_range`].
+    #[inline]
+    pub fn unshare_range(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.unshare_range(store, start, len),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, start, len);
+                Err(MemoryError::UnsupportedOperation {
+                    message: "shared page ranges need the sys backend".to_string(),
+                })
+            }
+        }
+    }
+
+    /// See [`crate::Memory::shared_region_attachment`].
+    #[inline]
+    pub fn shared_region_attachment<T>(
+        &self,
+        store: &impl AsStoreRef,
+        offset: u64,
+    ) -> Option<(std::sync::Arc<T>, u64)>
+    where
+        T: std::any::Any + Send + Sync + Default,
+    {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.shared_region_attachment::<T>(store, offset),
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = (store, offset);
+                None
+            }
+        }
+    }
+
     /// Attempts to duplicate shared memory in a new store with a byte-for-byte copy.
     /// Returns [`MemoryError::MemoryNotShared`] for non-shared memory.
     #[inline]

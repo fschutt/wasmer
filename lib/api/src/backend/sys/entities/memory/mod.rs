@@ -144,6 +144,43 @@ impl Memory {
     pub(crate) fn to_vm_extern(&self) -> VMExtern {
         VMExtern::Sys(wasmer_vm::VMExtern::Memory(self.handle.internal_handle()))
     }
+
+    pub(crate) fn share_range(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .share_range(start, len)
+    }
+
+    pub(crate) fn unshare_range(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.handle
+            .get_mut(store.objects_mut().as_sys_mut())
+            .unshare_range(start, len)
+    }
+
+    pub(crate) fn shared_region_attachment<T>(
+        &self,
+        store: &impl AsStoreRef,
+        offset: u64,
+    ) -> Option<(Arc<T>, u64)>
+    where
+        T: std::any::Any + Send + Sync + Default,
+    {
+        let (region, offset) = self
+            .handle
+            .get(store.as_store_ref().objects().as_sys())
+            .shared_region_at(offset)?;
+        Some((region.attachment::<T>()?, offset))
+    }
 }
 
 impl SharedMemoryOps for ThreadConditionsHandle {

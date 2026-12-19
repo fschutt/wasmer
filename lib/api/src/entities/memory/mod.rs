@@ -161,6 +161,56 @@ impl Memory {
         self.0.reset(store)
     }
 
+    /// Back the bytes `start..start + len` with a host shared object,
+    /// keeping their contents (a WASIX `mmap(MAP_SHARED)`).
+    ///
+    /// [`Memory::copy`] (used by WASIX `fork`) does not copy such a range:
+    /// the copy maps the same host object at the same offset, so writes on
+    /// either side are seen by the other. The range must be a non-empty
+    /// run of whole host pages inside the memory and must not overlap
+    /// another shared range.
+    ///
+    /// Errors: [`MemoryError::InvalidMemory`] for a bad range,
+    /// [`MemoryError::UnsupportedOperation`] off the `sys` backend or on a
+    /// non-Unix host, [`MemoryError::Region`] when the host refuses.
+    pub fn share_range(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.0.share_range(store, start, len)
+    }
+
+    /// Undo [`Memory::share_range`] for the bytes `start..start + len`
+    /// (a `munmap`): where they are shared they become private zero pages;
+    /// the rest of a cut shared range stays shared.
+    pub fn unshare_range(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.0.unshare_range(store, start, len)
+    }
+
+    /// If the byte at `offset` lies in a shared range: an object of type
+    /// `T` that belongs to the host shared object (created with
+    /// `T::default()` on first use, the same for every memory that maps
+    /// the object) and the byte's offset inside the object. WASIX keys its
+    /// futexes in shared ranges with this, so processes that share the
+    /// range wake each other.
+    pub fn shared_region_attachment<T>(
+        &self,
+        store: &impl AsStoreRef,
+        offset: u64,
+    ) -> Option<(std::sync::Arc<T>, u64)>
+    where
+        T: std::any::Any + Send + Sync + Default,
+    {
+        self.0.shared_region_attachment::<T>(store, offset)
+    }
+
     /// Attempts to duplicate shared memory in a new store with a byte-for-byte copy.
     /// Returns [`MemoryError::MemoryNotShared`] for non-shared memory.
     ///
