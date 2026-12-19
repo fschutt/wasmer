@@ -223,6 +223,24 @@ impl ControlStackFrame {
         stack.truncate(self.original_stack_size() - num_duplicated_params);
     }
 
+    /// The size of the value stack below this frame: what
+    /// `truncate_value_stack_to_original_size()` leaves.
+    pub(crate) fn value_stack_size_after_end(&self) -> usize {
+        let num_duplicated_params = match self {
+            &Self::If {
+                num_param_values, ..
+            } => num_param_values,
+            _ => 0,
+        };
+        self.original_stack_size()
+            .saturating_sub(num_duplicated_params)
+    }
+
+    /// The size of the value stack below the parameters of this frame.
+    pub(crate) fn value_stack_size_at_start(&self) -> usize {
+        self.original_stack_size()
+    }
+
     /// Restore exception handler state and seal catch blocks when exiting a
     /// try-table scope.
     pub fn restore_catch_handlers(

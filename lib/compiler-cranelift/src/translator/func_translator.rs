@@ -123,6 +123,7 @@ impl FuncTranslator {
         );
 
         parse_local_decls(reader, &mut builder, num_params, environ)?;
+        environ.unwind_begin_function(&mut builder)?;
         parse_function_body(
             module_translation_state,
             reader,
@@ -131,6 +132,7 @@ impl FuncTranslator {
             environ,
             self.allow_unaligned_memory_accesses,
         )?;
+        environ.unwind_finish_function(&mut builder)?;
 
         builder.finalize(environ.target_config());
         Ok(())
@@ -259,6 +261,7 @@ fn parse_function_body(
     while !state.control_stack.is_empty() {
         builder.set_srcloc(cur_srcloc(reader));
         let op = reader.read_operator()?;
+        let unwind = environ.unwind_before_operator(&op, builder, state);
         translate_operator(
             module_translation_state,
             &op,
@@ -267,6 +270,7 @@ fn parse_function_body(
             environ,
             allow_unaligned_memory_accesses,
         )?;
+        environ.unwind_after_operator(&op, unwind, builder, state);
     }
 
     // The final `End` operator left us in the exit block where we need to manually add a return

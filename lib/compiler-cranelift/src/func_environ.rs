@@ -34,6 +34,8 @@ use wasmer_types::{
     vmctx_offset,
 };
 
+mod unwind_sites;
+
 fn insert_mem_flags(func: &mut Function, flags: ir::MemFlagsData) -> ir::MemFlags {
     func.dfg.mem_flags.insert(flags).unwrap()
 }
@@ -196,6 +198,9 @@ pub struct FuncEnvironment<'module_environment> {
     tables: SecondaryMap<TableIndex, Option<TableData>>,
 
     table_styles: &'module_environment PrimaryMap<TableIndex, TableStyle>,
+
+    /// State for unwinding and rewinding the wasm stack of the function.
+    unwind: unwind_sites::UnwindCodegen<'module_environment>,
 }
 
 impl<'module_environment> FuncEnvironment<'module_environment> {
@@ -248,6 +253,7 @@ impl<'module_environment> FuncEnvironment<'module_environment> {
             memory_styles,
             tables: Default::default(),
             table_styles,
+            unwind: Default::default(),
         })
     }
 

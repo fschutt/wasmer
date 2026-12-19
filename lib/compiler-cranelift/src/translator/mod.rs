@@ -18,5 +18,5 @@ pub(crate) use self::unwind::compiled_function_unwind_info;
 pub(crate) use self::code_translator::{MemoryAliasRegion, set_memflags_alias_region};
 pub(crate) use {
     self::code_translator::EXN_REF_TYPE, self::code_translator::TAG_TYPE,
-    self::func_state::LandingPad,
+    self::func_state::FuncTranslationState, self::func_state::LandingPad,
 };

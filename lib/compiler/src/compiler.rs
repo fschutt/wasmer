@@ -31,7 +31,8 @@ use object::{
 use std::{boxed::Box, sync::Arc};
 use target_lexicon::BinaryFormat;
 use wasmer_types::{
-    CompilationProgressCallback, Features, FunctionIndex, LocalFunctionIndex,
+    CompilationProgressCallback, Features, FunctionIndex, LocalFunctionIndex, ModuleInfo,
+    UnwindImport,
     entity::{EntityRef, PrimaryMap},
     error::CompileError,
     target::{CpuFeature, Target, UserCompilerOptimizations},
@@ -160,6 +161,17 @@ pub trait CompilerConfig {
         // in case they create an IR that they can verify.
     }
 
+    /// Name the imported functions that may unwind the wasm stack.
+    ///
+    /// A backend with this feature adds code to the functions that can be on
+    /// the stack when one of these imports is called. The host can then take
+    /// the frames of these functions off the stack and put them back later.
+    /// A module that imports none of them is compiled as before.
+    fn unwind_imports(&mut self, _imports: Vec<UnwindImport>) {
+        // By default we do nothing, so the modules of this backend cannot be
+        // unwound by the engine.
+    }
+
     /// For the LLVM compiler, enable m0 optimization that passes pointer to first memory as a hidden argument.
     fn enable_m0_pass_param(&mut self, _enable: bool) {
         // By default we do nothing, each backend will need to customize this
@@ -274,6 +286,14 @@ pub trait Compiler: Send + std::fmt::Debug {
     /// Get whether translation-time readonly funcref table analysis should run.
     fn enable_readonly_funcref_table(&self) -> bool {
         false
+    }
+
+    /// Get the imported functions of `module` that may unwind the wasm stack.
+    ///
+    /// The result is kept in [`ModuleInfo::unwind_imports`]. It is empty when
+    /// the compiler adds no unwind code to the module.
+    fn unwind_imports(&self, _module: &ModuleInfo) -> Vec<FunctionIndex> {
+        Vec::new()
     }
 
     /// Get the CpuFeatures used by the compiler

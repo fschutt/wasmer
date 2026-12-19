@@ -22,6 +22,7 @@ use crate::{
         FuncTranslator, compiled_function_unwind_info, irlibcall_to_libcall,
         irreloc_to_relocationkind, signature_to_cranelift_ir,
     },
+    unwind_plan::UnwindPlan,
 };
 use cranelift_codegen::{
     Context, FinalizedMachReloc, FinalizedRelocTarget, MachTrap,
@@ -69,7 +70,7 @@ use wasmer_types::target::CallingConvention;
 use wasmer_types::target::Target;
 use wasmer_types::{
     CompilationProgressCallback, CompileError, FunctionIndex, LocalFunctionIndex, ModuleInfo,
-    SignatureIndex, TrapCode, TrapInformation,
+    SignatureIndex, TrapCode, TrapInformation, resolve_unwind_imports,
 };
 
 pub struct CraneliftCompiledFunction {
@@ -154,6 +155,11 @@ impl CraneliftCompiler {
             .collect::<PrimaryMap<SignatureIndex, ir::Signature>>();
         let signature_hashes = &module.signature_hashes;
 
+        // The functions that can be on the wasm stack when an unwind import
+        // unwinds it. Only they are instrumented.
+        let unwind_plan = UnwindPlan::analyze(module, &function_body_inputs)?;
+        let unwind_plan = unwind_plan.as_ref();
+
         let total_function_call_trampolines = module.signatures.len();
         let total_dynamic_trampolines = module.num_imported_functions;
         let total_steps = WASM_TRAMPOLINE_ESTIMATED_BODY_SIZE
@@ -216,6 +222,9 @@ impl CraneliftCompiler {
                 memory_styles,
                 table_styles,
             )?;
+            if let Some(plan) = unwind_plan {
+                func_env.set_unwind_plan(plan, *i);
+            }
             context.func.name = match get_function_name(&mut context.func, func_index) {
                 ExternalName::User(nameref) => {
                     if context.func.params.user_named_funcs().is_valid(nameref) {
@@ -750,11 +759,24 @@ impl Compiler for CraneliftCompiler {
             components.push(Component::ExperimentalUnalignedMemoryAccesses);
         }
 
-        components
+        let mut id = components
             .into_iter()
             .map(|component| component.to_string())
             .collect_vec()
-            .join("-")
+            .join("-");
+        if !self.config.unwind_imports.is_empty() {
+            // Code compiled for another set of unwind imports is instrumented
+            // in another way.
+            id.push_str(&format!(
+                "-unwind{:016x}",
+                self.config.unwind_imports_hash()
+            ));
+        }
+        id
+    }
+
+    fn unwind_imports(&self, module: &ModuleInfo) -> Vec<FunctionIndex> {
+        resolve_unwind_imports(module, &self.config.unwind_imports)
     }
 
     fn artifact_format(&self) -> String {
