@@ -36,7 +36,9 @@ pub fn proc_spawn3<M: MemorySize>(
     let memory = unsafe { ctx.data().memory_view(&ctx) };
     let mut name = unsafe { get_input_str_ok!(&memory, name, name_len) };
     Span::current().record("name", name.as_str());
-    let args = wasi_try_ok!(read_string_array(&memory, args, args_len));
+    // argv is passed on as raw bytes: bytes that are not valid UTF-8 are not
+    // an error, as on a native posix_spawn.
+    let args = wasi_try_ok!(read_bytes_array(&memory, args, args_len));
 
     let envs = if !envs.is_null() {
         let envs = wasi_try_ok!(read_string_array(&memory, envs, envs_len));
@@ -89,7 +91,7 @@ pub fn proc_spawn3<M: MemorySize>(
 pub(crate) fn proc_spawn3_impl<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     name: &mut String,
-    args: Vec<String>,
+    args: Vec<Vec<u8>>,
     envs: Option<Vec<(String, String)>>,
     fd_ops: Vec<ProcSpawnFdOp<M>>,
     signals: Option<Vec<SignalDisposition>>,

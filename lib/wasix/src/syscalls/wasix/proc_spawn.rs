@@ -122,7 +122,8 @@ pub fn proc_spawn_internal(
     let tasks = child_env.tasks().clone();
     if let Some(args) = args {
         let mut child_state = env.state.fork();
-        child_state.args = std::sync::Mutex::new(args);
+        child_state.args =
+            std::sync::Mutex::new(args.into_iter().map(String::into_bytes).collect());
         child_env.state = Arc::new(child_state);
     }
 

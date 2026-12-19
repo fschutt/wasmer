@@ -19,24 +19,16 @@ pub fn args_get<M: MemorySize>(
     let env = ctx.data();
     let (memory, mut state) = unsafe { env.get_memory_and_wasi_state(&ctx, 0) };
 
-    let args = state
-        .args
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|a| a.as_bytes().to_vec())
-        .collect::<Vec<_>>();
+    // Arguments are raw bytes, as on a native exec: they reach the guest
+    // unchanged, whether or not they are valid UTF-8.
+    let args = state.args.lock().unwrap().clone();
     let result = write_buffer_array(&memory, &args, argv, argv_buf);
 
     debug!(
         "args:\n{}",
-        state
-            .args
-            .lock()
-            .unwrap()
-            .iter()
+        args.iter()
             .enumerate()
-            .map(|(i, v)| format!("{i:>20}: {v}"))
+            .map(|(i, v)| format!("{i:>20}: {}", String::from_utf8_lossy(v)))
             .collect::<Vec<String>>()
             .join("\n")
     );

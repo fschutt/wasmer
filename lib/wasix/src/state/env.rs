@@ -1398,14 +1398,14 @@ impl WasiEnv {
             }
 
             if let Some(main_args) = main_args {
-                let mut args: std::sync::MutexGuard<'_, Vec<String>> =
+                let mut args: std::sync::MutexGuard<'_, Vec<Vec<u8>>> =
                     self.state.args.lock().unwrap();
                 // Insert main-args before user args
-                args.splice(1..1, main_args);
+                args.splice(1..1, main_args.into_iter().map(String::into_bytes));
             }
 
             if let Some(exec_name) = exec_name {
-                self.state.args.lock().unwrap()[0] = exec_name;
+                self.state.args.lock().unwrap()[0] = exec_name.into_bytes();
             }
         }
     }
@@ -1494,10 +1494,15 @@ mod tests {
             }
             // `prepare_spawn` mutates the env's args, so apply it only once.
             env.prepare_spawn(installed[0].get_entrypoint_command().unwrap());
-            assert_eq!(
-                *env.state.args.lock().unwrap(),
-                ["pi", "/opt/pi/cli.js", "--provider", "openai"]
-            );
+            let args = env
+                .state
+                .args
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(args, ["pi", "/opt/pi/cli.js", "--provider", "openai"]);
         }
     }
 
