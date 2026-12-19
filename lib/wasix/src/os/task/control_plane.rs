@@ -217,6 +217,58 @@ mod tests {
 
     use super::*;
 
+    /// An interval timer that expires raises its signal in the process's own
+    /// threads while it is the timer that was set last; a one-shot timer ends
+    /// after one signal, and a timer of a process without threads ends.
+    #[test]
+    fn an_expired_interval_timer_signals_the_threads_of_its_process() {
+        use std::time::Duration;
+        use wasmer_wasix_types::types::Signal;
+
+        use crate::os::task::{process::raise_signal_interval, signal::WasiSignalInterval};
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let set = |generation: u64, repeat: bool| {
+            process.inner.0.lock().unwrap().signal_intervals.insert(
+                Signal::Sigalrm,
+                WasiSignalInterval {
+                    signal: Signal::Sigalrm,
+                    interval: Duration::from_millis(1),
+                    repeat,
+                    generation,
+                },
+            );
+        };
+
+        // no threads: the timer ends without a signal
+        set(1, true);
+        assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 1));
+        assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
+
+        let main = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        set(2, true);
+        assert!(raise_signal_interval(&process.inner, Signal::Sigalrm, 2));
+        assert_eq!(main.as_thread().pop_signals(), vec![Signal::Sigalrm]);
+
+        // set again: the task of generation 2 ends without a signal
+        set(3, true);
+        assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 2));
+        assert!(main.as_thread().pop_signals().is_empty());
+
+        // a one-shot timer raises once and is gone
+        set(4, false);
+        assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 4));
+        assert_eq!(main.as_thread().pop_signals(), vec![Signal::Sigalrm]);
+        assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {
