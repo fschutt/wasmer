@@ -40,7 +40,7 @@ use crate::{
 use futures::{Future, future::BoxFuture};
 use tracing::{debug, trace, warn};
 use virtual_fs::{
-    ArcFileSystem, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
+    ArcFileSystem, FileKey, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
     TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
 };
 use wasmer_config::package::PackageId;
@@ -53,7 +53,7 @@ use wasmer_wasix_types::{
 };
 
 pub(crate) use self::fd::VirtualFileLock;
-pub use self::fd::{Fd, FdInner, InodeVal, Kind, SymlinkKind};
+pub use self::fd::{Fd, FdInner, InodeVal, Kind, OpenFileDescription, SymlinkKind};
 pub(crate) use self::fd_list::FdList;
 pub(crate) use self::inode_guard::{
     InodeValFilePollGuard, InodeValFilePollGuardJoin, InodeValFilePollGuardMode,
@@ -61,7 +61,12 @@ pub(crate) use self::inode_guard::{
 };
 pub use self::notification::NotificationInner;
 pub(crate) use self::path_posix::{PosixPath, PosixPathBuf, PosixPathComponent};
-use crate::{ALL_RIGHTS, bin_factory::BinaryPackage, state::PreopenedDir};
+use crate::{
+    ALL_RIGHTS,
+    bin_factory::BinaryPackage,
+    os::task::file_locks::{FcntlLockOwner, FileLockTable},
+    state::PreopenedDir,
+};
 
 // POSIX bounds descriptor numbers by the process fd limit (`OPEN_MAX`,
 // `RLIMIT_NOFILE` on Linux). Other OSes commonly override the default, so
@@ -557,6 +562,10 @@ impl FileSystem for WasiFsRoot {
     fn new_open_options(&self) -> OpenOptions<'_> {
         self.root.new_open_options()
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        self.root.lock_key_at(path)
+    }
 }
 
 /// Warning, modifying these fields directly may cause invariants to break and
@@ -591,6 +600,11 @@ pub struct WasiFs {
     pub(crate) init_preopens: Vec<PreopenedDir>,
     // The virtual file system preopens when this was initialized
     pub(crate) init_vfs_preopens: Vec<String>,
+
+    /// The process whose fcntl record locks a close in this fd table
+    /// releases. Set by the process's first fd_lock_range; a forked table
+    /// starts without one, as the child is another process.
+    fcntl_lock_owner: Mutex<Option<FcntlLockOwner>>,
 }
 
 impl WasiFs {
@@ -717,6 +731,7 @@ impl WasiFs {
             preopen_ceilings: RwLock::new(self.preopen_ceilings.read().unwrap().clone()),
             init_preopens: self.init_preopens.clone(),
             init_vfs_preopens: self.init_vfs_preopens.clone(),
+            fcntl_lock_owner: Mutex::new(None),
         }
     }
 
@@ -740,7 +755,7 @@ impl WasiFs {
                 .collect();
             let mut flush_targets = Vec::new();
             for fd in to_close {
-                let outcome = Self::close_fd_locked(&mut fd_map, fd);
+                let outcome = self.close_fd_locked(&mut fd_map, fd);
                 if let Some(target) = outcome.flush_target {
                     flush_targets.push(target);
                 }
@@ -763,7 +778,7 @@ impl WasiFs {
 
             let mut flush_targets = Vec::new();
             for fd in fds {
-                let outcome = Self::close_fd_locked(&mut fd_map, fd);
+                let outcome = self.close_fd_locked(&mut fd_map, fd);
                 if let Some(target) = outcome.flush_target {
                     flush_targets.push(target);
                 }
@@ -878,6 +893,7 @@ impl WasiFs {
             preopen_ceilings: RwLock::new(Vec::new()),
             init_preopens: Default::default(),
             init_vfs_preopens: Default::default(),
+            fcntl_lock_owner: Mutex::new(None),
         };
         wasi_fs.create_stdin(inodes);
         wasi_fs.create_stdout(inodes);
@@ -2113,6 +2129,7 @@ impl WasiFs {
                 flags: fs_flags,
                 offset: Arc::new(AtomicU64::new(0)),
                 fd_flags,
+                ofd: Arc::new(OpenFileDescription::default()),
             },
             open_flags,
             inode,
@@ -2181,6 +2198,7 @@ impl WasiFs {
                     rights_inheriting: fd.inner.rights_inheriting,
                     flags: fd.inner.flags,
                     offset: fd.inner.offset.clone(),
+                    ofd: fd.inner.ofd.clone(),
                     fd_flags: match cloexec {
                         None => fd.inner.fd_flags,
                         Some(cloexec) => {
@@ -2219,6 +2237,7 @@ impl WasiFs {
                 flags: Fdflags::empty(),
                 offset: Arc::new(AtomicU64::new(0)),
                 fd_flags: Fdflagsext::empty(),
+                ofd: Arc::new(OpenFileDescription::default()),
             },
             open_flags: 0,
             inode: root_inode,
@@ -2294,6 +2313,7 @@ impl WasiFs {
             let new_fd_entry = Fd {
                 inner: FdInner {
                     offset: fd_entry.inner.offset.clone(),
+                    ofd: fd_entry.inner.ofd.clone(),
                     // dup2 aliases an existing descriptor; it does not open a
                     // child beneath it. Preserve the descriptor's active
                     // rights just like clone_fd does. In particular, stdio's
@@ -2314,7 +2334,10 @@ impl WasiFs {
                 .get(dst)
                 .and_then(|fd| Self::file_flush_target(&fd.inode));
 
-            fd_map.remove(dst);
+            // dup2 over an open fd closes it: fcntl locks follow the close.
+            if let Some(replaced) = fd_map.remove(dst) {
+                self.release_fcntl_locks_on_close(&replaced, flush_target.as_ref());
+            }
 
             if !fd_map.insert(true, dst, new_fd_entry) {
                 panic!("Internal error: expected FD {dst} to be free after remove in dup2_at");
@@ -2726,6 +2749,7 @@ impl WasiFs {
                     flags: fd_flags,
                     offset: Arc::new(AtomicU64::new(0)),
                     fd_flags: Fdflagsext::empty(),
+                    ofd: Arc::new(OpenFileDescription::default()),
                 },
                 // since we're not calling open on this, we don't need open flags
                 open_flags: 0,
@@ -2801,11 +2825,14 @@ impl WasiFs {
     /// Lock order: `fd_map` write, then inode read (never the reverse).
     pub(crate) fn close_fd_and_capture_flush(&self, fd: WasiFd) -> CloseFdOutcome {
         let mut fd_map = self.fd_map.write().unwrap();
-        Self::close_fd_locked(&mut fd_map, fd)
+        self.close_fd_locked(&mut fd_map, fd)
     }
 
     /// Closes an open FD in an already write-locked fd map.
-    fn close_fd_locked(fd_map: &mut FdList, fd: WasiFd) -> CloseFdOutcome {
+    ///
+    /// The fd's open file description drops its flock lock when this was
+    /// its last fd; the process drops its fcntl record locks on the file.
+    fn close_fd_locked(&self, fd_map: &mut FdList, fd: WasiFd) -> CloseFdOutcome {
         let Some(fd_ref) = fd_map.get(fd) else {
             trace!(%fd, "closing file descriptor failed - {}", Errno::Badf);
             return CloseFdOutcome::not_found();
@@ -2830,6 +2857,7 @@ impl WasiFs {
                 } else {
                     trace!(%fd, %inode, %ref_cnt, "weakening file descriptor");
                 }
+                self.release_fcntl_locks_on_close(&fd_ref, flush_target.as_ref());
             }
             None => {
                 trace!(%fd, "closing file descriptor failed - {}", Errno::Badf);
@@ -2871,6 +2899,96 @@ impl WasiFs {
     pub(crate) fn close_fd(&self, fd: WasiFd) -> Result<(), Errno> {
         let _ = self.close_fd_and_capture_flush(fd);
         Ok(())
+    }
+
+    /// Makes `pid` the owner whose fcntl record locks the closes of this fd
+    /// table release.
+    pub(crate) fn bind_fcntl_lock_owner(&self, table: &Arc<FileLockTable>, pid: u32) {
+        let mut owner = self
+            .fcntl_lock_owner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let bound = matches!(
+            owner.as_ref(),
+            Some(current) if current.pid == pid && Arc::ptr_eq(&current.table, table)
+        );
+        if !bound {
+            *owner = Some(FcntlLockOwner {
+                table: table.clone(),
+                pid,
+            });
+        }
+    }
+
+    /// POSIX: a process that closes any fd of a file loses all its record
+    /// locks on that file. `file` is the closed fd's open file, captured
+    /// before the close. The key is read only if the file is not busy, so a
+    /// close never waits under the fd map lock; the table also finds the key
+    /// through the fd's inode.
+    fn release_fcntl_locks_on_close(&self, closed: &Fd, file: Option<&VirtualFileLock>) {
+        let owner = {
+            let owner = self
+                .fcntl_lock_owner
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match owner.as_ref() {
+                Some(owner) => owner.clone(),
+                None => return,
+            }
+        };
+        if !owner.table.holds_range_locks(owner.pid) {
+            return;
+        }
+        let key = match file {
+            Some(file) => file.try_read().ok().and_then(|file| file.lock_key()),
+            None => {
+                let path = match closed.inode.read().deref() {
+                    Kind::Dir { path, .. } => Some(path.clone()),
+                    _ => None,
+                };
+                path.and_then(|path| self.root_fs.lock_key_at(&path))
+            }
+        };
+        owner
+            .table
+            .release_ranges_on_close(owner.pid, key, closed.inode.ino().as_u64());
+    }
+
+    /// The lock key of the file behind `fd` and the file's size (for
+    /// whence END). EBADF for a closed handle, EINVAL for an fd with no key:
+    /// pipes, sockets, stdio and files of a filesystem without identities.
+    pub(crate) fn lock_target(&self, fd: &Fd) -> Result<(FileKey, u64), Errno> {
+        enum Target {
+            File(VirtualFileLock),
+            Dir(PathBuf),
+        }
+        let target = {
+            let guard = fd.inode.read();
+            match guard.deref() {
+                // Special files (stdio) have one shared handle that a
+                // blocked read may hold; they have no key anyway.
+                Kind::File { fd: Some(_), .. } => return Err(Errno::Inval),
+                Kind::File {
+                    handle: Some(handle),
+                    ..
+                } => Target::File(handle.clone()),
+                Kind::File { handle: None, .. } => return Err(Errno::Badf),
+                Kind::Dir { path, .. } => Target::Dir(path.clone()),
+                _ => return Err(Errno::Inval),
+            }
+        };
+        match target {
+            Target::File(handle) => {
+                let file = handle.read().unwrap_or_else(|p| p.into_inner());
+                let key = file.lock_key().ok_or(Errno::Inval)?;
+                Ok((key, file.size()))
+            }
+            Target::Dir(path) => {
+                let key = self.root_fs.lock_key_at(&path).ok_or(Errno::Inval)?;
+                let size = self.root_fs.metadata(&path).map(|m| m.len).unwrap_or(0);
+                Ok((key, size))
+            }
+        }
     }
 }
 

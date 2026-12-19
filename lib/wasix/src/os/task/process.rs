@@ -863,6 +863,16 @@ impl WasiProcess {
         tracing::trace!(%pid, %exit_code, "process-terminate");
         // FIXME: this is wrong, threads might still be running!
         // Need special logic for the main thread.
+
+        // Exit and kill end the process's fcntl record locks. Every exit
+        // path (exit, a fatal signal, the vfork child, a failed exec) ends
+        // here. Release them before the exit status is visible, so a parent
+        // that waited for the exit finds the locks gone. The flock locks go
+        // with the process's fds.
+        if let Some(plane) = self.compute.upgrade() {
+            plane.file_locks().release_process(pid.raw());
+        }
+
         let guard = self.inner.0.lock().unwrap();
         for thread in guard.threads.values() {
             thread.set_status_finished(Ok(exit_code))
