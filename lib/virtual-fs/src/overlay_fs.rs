@@ -77,6 +77,10 @@ where
         self.inner.size()
     }
 
+    fn lock_key(&self) -> Option<crate::FileKey> {
+        self.inner.lock_key()
+    }
+
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         self.inner.set_len(new_size)
     }
@@ -681,6 +685,29 @@ where
         stats.fs_type = crate::fs_stats::fs_type::OVERLAYFS;
         Ok(stats)
     }
+
+    /// The key from the layer that `metadata` reads the entry from.
+    fn lock_key_at(&self, path: &Path) -> Option<crate::FileKey> {
+        if ops::is_white_out(path).is_some() {
+            return None;
+        }
+        match self.primary.metadata(path) {
+            Ok(_) => return self.primary.lock_key_at(path),
+            Err(e) if should_continue(e) => {}
+            Err(_) => return None,
+        }
+        if ops::has_white_out(&self.primary, path) {
+            return None;
+        }
+        for fs in self.secondaries.filesystems() {
+            match fs.metadata(path) {
+                Ok(_) => return fs.lock_key_at(path),
+                Err(e) if should_continue(e) => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
 }
 
 impl<P, S> FileOpener for OverlayFileSystem<P, S>
@@ -1136,6 +1163,12 @@ where
 
         fn size(&self) -> u64 {
             self.state.as_ref().size()
+        }
+
+        /// The key of the file it reads or writes now: the lower file until
+        /// the first write copies it up, then the copy in the upper layer.
+        fn lock_key(&self) -> Option<crate::FileKey> {
+            self.state.as_ref().lock_key()
         }
 
         fn set_len(&mut self, new_size: u64) -> crate::Result<()> {

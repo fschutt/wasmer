@@ -304,6 +304,15 @@ impl VirtualFile for FileHandle {
         Ok(())
     }
 
+    /// The filesystem instance and this file's slot in it. The slot stays
+    /// taken while the file is open, also after an unlink.
+    fn lock_key(&self) -> Option<crate::FileKey> {
+        Some(crate::FileKey::virtual_file(
+            &self.filesystem.inner,
+            self.inode as u64,
+        ))
+    }
+
     fn get_special_fd(&self) -> Option<u32> {
         let fs = match self.filesystem.inner.read() {
             Ok(a) => a,

@@ -36,6 +36,7 @@ pub mod cow_file;
 pub mod dual_write_file;
 pub mod empty_fs;
 pub mod fs_stats;
+mod file_key;
 #[cfg(feature = "host-fs")]
 pub mod host_fs;
 #[cfg(feature = "host-fs")]
@@ -71,6 +72,7 @@ pub use combine_file::*;
 pub use cow_file::*;
 pub use dual_write_file::*;
 pub use empty_fs::*;
+pub use file_key::FileKey;
 pub use filesystems::FileSystems;
 pub use fs_stats::FsStats;
 pub use mount_fs::*;
@@ -172,6 +174,17 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
         let _ = path;
         Err(FsError::Unsupported)
     }
+
+    /// The [`FileKey`] of the file or directory at `path`, if this
+    /// filesystem gives its entries a stable identity.
+    ///
+    /// WASIX uses it for directories, which have no open [`VirtualFile`].
+    /// Files use [`VirtualFile::lock_key`], which follows the open file
+    /// rather than the path.
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        let _ = path;
+        None
+    }
 }
 
 impl dyn FileSystem + 'static {
@@ -253,6 +266,10 @@ where
 
     fn statfs(&self, path: &Path) -> Result<FsStats> {
         (**self).statfs(path)
+    }
+
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        (**self).lock_key_at(path)
     }
 }
 
@@ -529,6 +546,13 @@ pub trait VirtualFile:
     /// Always returns the same file descriptor (0, 1 or 2). Returns `None`
     /// on normal files
     fn get_special_fd(&self) -> Option<u32> {
+        None
+    }
+
+    /// The identity of the file behind this handle, the same for every open
+    /// of the file. Advisory locks are keyed on it. `None` (the default)
+    /// means the file has no stable identity, and WASIX refuses to lock it.
+    fn lock_key(&self) -> Option<FileKey> {
         None
     }
 
