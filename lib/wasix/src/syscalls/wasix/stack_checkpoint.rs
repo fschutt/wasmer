@@ -105,13 +105,9 @@ pub fn stack_checkpoint<M: MemorySize>(
         }
 
         /// Add a snapshot to the stack
-        ctx.data().thread.add_snapshot(
-            &memory_stack[..],
-            &memory_stack_corrected[..],
-            hash,
-            &rewind_stack[..],
-            &store_data[..],
-        );
+        ctx.data()
+            .thread
+            .add_snapshot(&memory_stack[..], hash, &rewind_stack[..], &store_data[..]);
         trace!(hash = snapshot.hash(), user = snapshot.user);
 
         // Save the stack snapshot
