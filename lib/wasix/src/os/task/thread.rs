@@ -314,13 +314,9 @@ impl WasiThread {
     /// Note: if the exit code was already set earlier this method will
     /// just return that earlier set exit code
     pub fn set_or_get_exit_code_for_signal(&self, sig: Signal) -> ExitCode {
-        let default_exitcode: ExitCode = match sig {
-            Signal::Sigquit => Errno::Success.into(),
-            // Match the POSIX shell convention for signal termination.
-            Signal::Sigabrt => ExitCode::from(128 + sig as i32),
-            Signal::Sigpipe => Errno::Pipe.into(),
-            _ => Errno::Intr.into(),
-        };
+        // The process ends by the signal: the parent's waitpid sees WIFSIGNALED with `sig`,
+        // and the host's exit status is 128 + sig (ExitCode::raw).
+        let default_exitcode = ExitCode::signaled(sig);
         // This will only set the status code if its not already set
         self.set_status_finished(Ok(default_exitcode));
         self.try_join()
