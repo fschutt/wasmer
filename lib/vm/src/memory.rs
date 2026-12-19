@@ -47,6 +47,10 @@ struct WasmMmap {
     /// Whether pagemap finds the written pages on this host: probed at the
     /// first fork that wants it, then kept (and inherited by copies).
     scan: Option<bool>,
+    /// An object that may shrink was mapped into this memory once (a host
+    /// file): its pages can fault, so the engine copies this memory's
+    /// bytes with `guarded_copy`. Kept for good, and by copies.
+    may_fault: bool,
 }
 
 /// What holds the private bytes of a memory (the bytes no segment covers).
@@ -195,8 +199,7 @@ impl WasmMmap {
             for s in &self.segments {
                 Self::map_segment(&mut new_mmap, s)?;
                 if s.sharing == Sharing::Private {
-                    new_mmap.as_mut_slice()[s.start..s.end()]
-                        .copy_from_slice(&self.alloc.as_slice()[s.start..s.end()]);
+                    copy_private_segment(&self.alloc, &mut new_mmap, s);
                 }
             }
 
@@ -272,20 +275,27 @@ impl WasmMmap {
             }
             _ => Private::Anonymous,
         };
-        let shared: Vec<Segment> = self
+        // Shared segments map the same objects. A private segment of an
+        // object that may shrink (a `MAP_PRIVATE` file) maps the file
+        // privately again and gets the bytes this memory wrote over it:
+        // its pages can fault, so the plain copy below must not read them.
+        let segments: Vec<Segment> = self
             .segments
             .iter()
-            .filter(|s| s.sharing == Sharing::Shared)
+            .filter(|s| s.sharing == Sharing::Shared || s.object.may_shrink())
             .cloned()
             .collect();
-        let spans: Vec<(usize, usize)> = shared.iter().map(|s| (s.start, s.len)).collect();
+        let spans: Vec<(usize, usize)> = segments.iter().map(|s| (s.start, s.len)).collect();
         copy_gaps(
             self.alloc.as_slice_arbitary(accessible),
             alloc.as_mut_slice_arbitrary(accessible),
             &spans,
         );
-        for s in &shared {
+        for s in &segments {
             Self::map_segment(&mut alloc, s)?;
+            if s.sharing == Sharing::Private {
+                copy_private_segment(&self.alloc, &mut alloc, s);
+            }
         }
         let base_ptr = alloc.as_mut_ptr();
         Ok(Self {
@@ -299,9 +309,14 @@ impl WasmMmap {
             size: self.size,
             bound: self.bound,
             private,
-            segments: shared,
+            segments,
             scan: self.scan,
+            may_fault: self.may_fault,
         })
+    }
+
+    fn may_fault(&self) -> bool {
+        self.may_fault
     }
 
     fn backing(&self) -> MemoryBacking {
@@ -451,6 +466,12 @@ impl WasmMmap {
                 "this memory would hold more than {MAX_SEGMENTS} segments"
             )));
         }
+        if object.may_shrink() && !crate::guarded_copy::SUPPORTED {
+            return Err(MemoryError::UnsupportedOperation {
+                message: "mapping a file needs a guarded copy, which this host lacks".to_string(),
+            });
+        }
+        let may_shrink = object.may_shrink();
         let segment = Segment {
             start,
             len,
@@ -461,6 +482,7 @@ impl WasmMmap {
         Self::map_segment(&mut self.alloc, &segment).map_err(|e| MemoryError::InvalidMemory {
             reason: e.to_string(),
         })?;
+        self.may_fault |= may_shrink;
         self.cut_segments(start, start + len);
         let at = self.segments.partition_point(|s| s.end() <= start);
         self.segments.insert(at, segment);
@@ -634,8 +656,7 @@ impl WasmMmap {
         for s in &self.segments {
             Self::map_segment(&mut alloc, s)?;
             if s.sharing == Sharing::Private {
-                alloc.as_mut_slice()[s.start..s.end()]
-                    .copy_from_slice(&self.alloc.as_slice()[s.start..s.end()]);
+                copy_private_segment(&self.alloc, &mut alloc, s);
             }
         }
         let base_ptr = alloc.as_mut_ptr();
@@ -652,6 +673,7 @@ impl WasmMmap {
             private: Private::Layered(runs),
             segments: self.segments.clone(),
             scan: self.scan,
+            may_fault: self.may_fault,
         })
     }
 
@@ -776,6 +798,27 @@ impl WasmMmap {
 }
 
 /// The spans of `[start, end)` that no segment covers.
+/// Copy the bytes `from` holds over the private segment `s` into `to`,
+/// which maps the same object there already. Pages of an object that may
+/// shrink are copied one by one, guarded: a page that faults (the file no
+/// longer reaches it) is left as `to` maps it, which faults the same way.
+fn copy_private_segment(from: &Mmap, to: &mut Mmap, s: &Segment) {
+    let src = &from.as_slice()[s.start..s.end()];
+    let dst = &mut to.as_mut_slice()[s.start..s.end()];
+    if s.object.may_shrink() {
+        unsafe {
+            crate::guarded_copy::guarded_copy_pages(
+                dst.as_mut_ptr(),
+                src.as_ptr(),
+                s.len,
+                region::page::size(),
+            );
+        }
+    } else {
+        dst.copy_from_slice(src);
+    }
+}
+
 fn gaps_of(segments: &[Segment], start: usize, end: usize) -> Vec<(usize, usize)> {
     let mut gaps = Vec::new();
     let mut at = start;
@@ -1161,6 +1204,7 @@ impl VMOwnedMemory {
                 private,
                 segments: Vec::new(),
                 scan: None,
+                may_fault: false,
             };
 
             Ok(Self {
@@ -1265,6 +1309,10 @@ impl LinearMemory for VMOwnedMemory {
 
     fn backing(&self) -> MemoryBacking {
         self.mmap.backing()
+    }
+
+    fn may_fault(&self) -> bool {
+        self.mmap.may_fault()
     }
 
     fn map_object(
@@ -1533,6 +1581,10 @@ impl LinearMemory for VMSharedMemory {
         self.mmap.read().unwrap().backing()
     }
 
+    fn may_fault(&self) -> bool {
+        self.mmap.read().unwrap().may_fault()
+    }
+
     fn copy_on_write(
         &self,
         scan: DirtyScan,
@@ -1671,6 +1723,10 @@ impl LinearMemory for VMMemory {
 
     fn backing(&self) -> MemoryBacking {
         self.0.backing()
+    }
+
+    fn may_fault(&self) -> bool {
+        self.0.may_fault()
     }
 
     fn copy_on_write(
@@ -1931,6 +1987,13 @@ where
     /// What backs the bytes of this memory.
     fn backing(&self) -> MemoryBacking {
         MemoryBacking::Anonymous
+    }
+
+    /// Whether pages of this memory can fault on access (it maps a host
+    /// file that may shrink). The engine then reads and writes the memory
+    /// with `guarded_copy` only.
+    fn may_fault(&self) -> bool {
+        false
     }
 
     /// Copies this memory for a fork. Where the host can, parent and copy

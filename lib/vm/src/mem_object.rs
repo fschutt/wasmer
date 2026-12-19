@@ -11,7 +11,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// What backs the bytes of a linear memory.
@@ -52,6 +52,13 @@ pub struct MemObject {
     #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
     len: AtomicUsize,
+    /// Someone other than the engine can shrink the object (a host file,
+    /// or an object a guest holds a descriptor of): a mapping of it can
+    /// fault past the new end.
+    may_shrink: AtomicBool,
+    /// The descriptor is open for reading only (a file): shared mappings
+    /// of it can only be read.
+    read_only: bool,
     /// One object of the embedder's choice, created on first use and
     /// dropped with the object (WASIX keeps the futex waiters of the
     /// object's words here).
@@ -76,10 +83,71 @@ impl MemObject {
         let object = Self {
             fd,
             len: AtomicUsize::new(0),
+            may_shrink: AtomicBool::new(false),
+            read_only: false,
             attachment: Mutex::new(None),
         };
         object.set_len(len)?;
         Ok(object)
+    }
+
+    /// An object for an open host file (or any descriptor that `mmap`
+    /// takes). Its size is the file's size now; the file may shrink later,
+    /// so the object counts as [`MemObject::may_shrink`].
+    #[cfg(unix)]
+    pub fn from_fd(fd: std::os::fd::OwnedFd) -> Result<Self, String> {
+        use std::os::fd::AsRawFd;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(format!(
+                "cannot read the size of a file: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let len = usize::try_from(st.st_size).map_err(|e| e.to_string())?;
+        let mode = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if mode < 0 {
+            return Err(format!(
+                "cannot read the mode of a file: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(Self {
+            fd,
+            len: AtomicUsize::new(len),
+            may_shrink: AtomicBool::new(true),
+            read_only: mode & libc::O_ACCMODE == libc::O_RDONLY,
+            attachment: Mutex::new(None),
+        })
+    }
+
+    /// Objects for host files need a Unix host.
+    #[cfg(not(unix))]
+    pub fn from_fd(_fd: std::convert::Infallible) -> Result<Self, String> {
+        Err("memory objects need a Unix host".to_string())
+    }
+
+    /// Whether something other than the engine can shrink the object, so
+    /// that a mapping of it can fault ([`crate::guarded_copy`]).
+    pub fn may_shrink(&self) -> bool {
+        self.may_shrink.load(Ordering::Acquire)
+    }
+
+    /// Whether the object's descriptor is open for reading only.
+    pub fn read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Record that a guest now holds a descriptor of the object and can
+    /// shrink it (`shm_open` objects).
+    pub fn set_may_shrink(&self) {
+        self.may_shrink.store(true, Ordering::Release);
+    }
+
+    /// A new descriptor of the object, for a guest that opens it as a file.
+    #[cfg(unix)]
+    pub fn try_clone_fd(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        self.fd.try_clone()
     }
 
     /// Memory objects need a Unix host.

@@ -8,6 +8,7 @@ fn region(start: u64, len: u64, kind: MapKind) -> Region {
         len,
         kind,
         prot: 3,
+        source: MapSource::Anonymous,
     }
 }
 

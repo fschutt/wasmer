@@ -59,6 +59,11 @@ impl BackendMemoryBuffer<'_> {
         match self {
             #[cfg(feature = "js")]
             Self::Js(_) => true,
+            // A memory whose pages can fault is never handed out as a
+            // slice: accesses copy, guarded.
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.guarded,
+            #[allow(unreachable_patterns)]
             _ => false,
         }
     }

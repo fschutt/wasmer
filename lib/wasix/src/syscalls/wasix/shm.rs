@@ -8,7 +8,7 @@ use wasmer::{ObjectSharing, ValueType};
 
 use super::mmap::{mem_errno, reserve, unmap_range, unreserve};
 use super::*;
-use crate::state::mmap::{MAP_PAGE, MapKind, Region};
+use crate::state::mmap::{MAP_PAGE, MapKind, MapSource, Region};
 use crate::state::sysv_shm::{
     Caller, IPC_RMID, IPC_SET, IPC_STAT, SHM_LOCK, SHM_RDONLY, SHM_REMAP, SHM_RND, SHM_UNLOCK,
     ShmMeta,
@@ -188,6 +188,7 @@ pub fn shm_at<M: MemorySize>(
             len,
             kind: MapKind::Shared,
             prot,
+            source: MapSource::Anonymous,
         },
         attachment,
     );

@@ -14,6 +14,7 @@ fn anonymous_requests_are_rounded_to_pages() {
             noreplace: false,
             len: MAP_PAGE,
             prot: RW,
+            file: false,
         }
     );
     let req = check_map(123, MAP_PAGE + 1, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS).unwrap();
@@ -48,9 +49,8 @@ fn bad_requests_are_refused() {
         Err(Errno::Inval),
         "no type"
     );
-    assert_eq!(
-        check_map(0, 1, RW, MAP_SHARED),
-        Err(Errno::Nodev),
+    assert!(
+        check_map(0, 1, RW, MAP_SHARED).unwrap().file,
         "a file mapping"
     );
     assert_eq!(
@@ -96,4 +96,68 @@ fn advice_is_sorted() {
         "MADV_REMOVE is not supported yet"
     );
     assert_eq!(check_advice(1000), Err(Errno::Inval));
+}
+
+#[test]
+fn host_files_are_mapped_themselves() {
+    for kind in [MapKind::Shared, MapKind::Private] {
+        assert_eq!(
+            plan_file_map(kind, RW, 2 * MAP_PAGE, true, true, true),
+            Ok(FilePlan::Host)
+        );
+    }
+    assert_eq!(
+        plan_file_map(MapKind::Shared, RW, 4096, true, true, true),
+        Err(Errno::Inval),
+        "the offset is not a 64 KiB page"
+    );
+    assert_eq!(
+        plan_file_map(MapKind::Private, PROT_READ, 0, false, true, true),
+        Err(Errno::Access),
+        "not readable"
+    );
+    assert_eq!(
+        plan_file_map(MapKind::Shared, RW, 0, true, false, true),
+        Err(Errno::Access),
+        "shared and writable needs a writable descriptor"
+    );
+    assert_eq!(
+        plan_file_map(MapKind::Private, RW, 0, true, false, true),
+        Ok(FilePlan::Host),
+        "private writes stay in the process"
+    );
+}
+
+#[test]
+fn engine_files_are_copied_unless_shared_and_writable() {
+    assert_eq!(
+        plan_file_map(MapKind::Private, RW, 0, true, true, false),
+        Ok(FilePlan::Snapshot)
+    );
+    assert_eq!(
+        plan_file_map(MapKind::Shared, PROT_READ, 0, true, true, false),
+        Ok(FilePlan::Snapshot)
+    );
+    assert_eq!(
+        plan_file_map(MapKind::Shared, RW, 0, true, true, false),
+        Err(Errno::Nodev)
+    );
+}
+
+#[test]
+fn a_shared_snapshot_cannot_become_writable() {
+    let r = |kind, source| Region {
+        start: 0,
+        len: MAP_PAGE,
+        kind,
+        prot: PROT_READ,
+        source,
+    };
+    let snap = [r(MapKind::Shared, MapSource::Snapshot)];
+    assert_eq!(check_protect(&snap, RW), Err(Errno::Access));
+    assert_eq!(check_protect(&snap, PROT_READ), Ok(()));
+    let private = [r(MapKind::Private, MapSource::Snapshot)];
+    assert_eq!(check_protect(&private, RW), Ok(()));
+    let file = [r(MapKind::Shared, MapSource::File)];
+    assert_eq!(check_protect(&file, RW), Ok(()));
 }

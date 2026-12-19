@@ -21,6 +21,7 @@ mod export;
 mod extern_ref;
 mod function_env;
 mod global;
+pub mod guarded_copy;
 mod imports;
 mod instance;
 mod mem_object;
