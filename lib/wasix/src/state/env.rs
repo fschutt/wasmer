@@ -157,6 +157,8 @@ impl WasiEnvInit {
                 envs: std::sync::Mutex::new(self.state.envs.lock().unwrap().deref().clone()),
                 signals: std::sync::Mutex::new(self.state.signals.lock().unwrap().deref().clone()),
                 signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
+                credentials: std::sync::Mutex::new(self.state.credentials()),
+                instance_ids: self.state.instance_ids,
                 preopen: self.state.preopen.clone(),
             },
             runtime: self.runtime.clone(),

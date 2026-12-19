@@ -109,6 +109,15 @@ pub struct Wasi {
     #[clap(long, env)]
     pub(crate) forward_host_env: bool,
 
+    /// The user id the guest runs as (getuid, and the owner its files show).
+    /// Default 1000; 0 runs it as root.
+    #[clap(long = "uid", name = "UID")]
+    pub(crate) uid: Option<u32>,
+
+    /// The group id the guest runs as. Default 1000.
+    #[clap(long = "gid", name = "GID")]
+    pub(crate) gid: Option<u32>,
+
     /// List of other containers this module depends on
     #[clap(long = "use", name = "USE")]
     pub(crate) uses: Vec<String>,

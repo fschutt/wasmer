@@ -950,11 +950,25 @@ mod tests {
                         #[cfg(unix)]
                         {
                             use std::os::unix::fs::PermissionsExt;
-                            metadata.permissions().mode() & 0o7777
+                            Some(metadata.permissions().mode() & 0o7777)
                         }
                         #[cfg(not(unix))]
                         {
-                            0
+                            None
+                        }
+                    },
+                    owner: {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::MetadataExt;
+                            Some(virtual_fs::Owner::Host {
+                                uid: metadata.uid(),
+                                gid: metadata.gid(),
+                            })
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            None
                         }
                     },
                 })

@@ -510,9 +510,62 @@ fn find_writable_root(fs: &(dyn FileSystem + Send + Sync)) -> Option<TmpFileSyst
     None
 }
 
+/// The guest id of a file owner: `owner` as the backend has it, `own` the
+/// engine process's own id on the host, `instance` the id the guest runs as.
+pub(crate) fn guest_owner_id(owner: Option<u32>, own: Option<u32>, instance: u32) -> u32 {
+    match owner {
+        None => instance,
+        Some(id) if Some(id) == own => instance,
+        Some(_) => crate::OVERFLOW_ID,
+    }
+}
+
+/// The guest (uid, gid) of a file: an owner the guest recorded as it is, a
+/// host owner mapped with [`guest_owner_id`], and no owner as the instance's
+/// own (`instance`, the ids the instance started as).
+pub(crate) fn guest_owner(
+    owner: Option<virtual_fs::Owner>,
+    own: (Option<u32>, Option<u32>),
+    instance: (u32, u32),
+) -> (u32, u32) {
+    match owner {
+        Some(virtual_fs::Owner::Guest { uid, gid }) => (uid, gid),
+        Some(virtual_fs::Owner::Host { uid, gid }) => (
+            guest_owner_id(Some(uid), own.0, instance.0),
+            guest_owner_id(Some(gid), own.1, instance.1),
+        ),
+        None => instance,
+    }
+}
+
+/// The engine process's effective user and group id on the host.
+fn host_ids() -> (Option<u32>, Option<u32>) {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid and getegid have no preconditions and cannot fail.
+        unsafe { (Some(libc::geteuid()), Some(libc::getegid())) }
+    }
+    #[cfg(not(unix))]
+    {
+        (None, None)
+    }
+}
+
 impl FileSystem for WasiFsRoot {
     fn readlink(&self, path: &Path) -> virtual_fs::Result<PathBuf> {
         self.root.readlink(path)
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> virtual_fs::Result<()> {
+        self.root.set_mode(path, mode)
+    }
+
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> virtual_fs::Result<()> {
+        self.root.set_owner(path, uid, gid)
+    }
+
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> virtual_fs::Result<()> {
+        self.root.create_dir_mode(path, mode)
     }
 
     fn read_dir(&self, path: &Path) -> virtual_fs::Result<virtual_fs::ReadDir> {
@@ -2826,16 +2879,43 @@ impl WasiFs {
         })
     }
 
-    /// The permission bits (`st_mode & 0o7777`) of the file behind `kind`,
-    /// or 0 when the backend keeps no modes. Only the host filesystem keeps
-    /// them; the memory and package filesystems answer 0, and the caller
-    /// then uses its own defaults.
-    pub fn get_mode_for_kind(&self, kind: &Kind) -> u32 {
-        let path = match kind {
-            Kind::File { path, .. } | Kind::Dir { path, .. } => path,
-            _ => return 0,
+    /// What `stat` reports beyond WASI's filestat for the file behind `kind`,
+    /// in an instance that started as `instance_ids`.
+    ///
+    /// - The mode, when the backend keeps one (host files; memory files after
+    ///   a chmod).
+    /// - The owner, mapped the way a Linux user namespace maps it: a host file
+    ///   owned by the engine's own user and group shows the instance's ids,
+    ///   one owned by anybody else shows [`OVERFLOW_ID`](crate::OVERFLOW_ID),
+    ///   files the engine made (memory, packages, pipes) are the instance's
+    ///   own, and a file a process made shows that process's ids at the
+    ///   time (recorded with `set_owner`).
+    pub fn filestat_ext_for_kind(
+        &self,
+        kind: &Kind,
+        instance_ids: (u32, u32),
+    ) -> wasmer_wasix_types::wasi::Filestat2Ext {
+        use wasmer_wasix_types::wasi::Filestat2Ext;
+        let md = match kind {
+            Kind::File { path, .. } | Kind::Dir { path, .. } => self.root_fs.metadata(path).ok(),
+            _ => None,
         };
-        self.root_fs.metadata(path).map_or(0, |md| md.mode)
+        let (uid, gid) = guest_owner(
+            md.as_ref().and_then(|md| md.owner),
+            host_ids(),
+            instance_ids,
+        );
+        let mut ext = Filestat2Ext {
+            uid,
+            gid,
+            valid: Filestat2Ext::UID | Filestat2Ext::GID,
+            ..Filestat2Ext::default()
+        };
+        if let Some(mode) = md.and_then(|md| md.mode) {
+            ext.mode = mode;
+            ext.valid |= Filestat2Ext::MODE;
+        }
+        ext
     }
 
     /// Closes an open FD under `fd_map.write()`, capturing a file handle for
@@ -3076,6 +3156,104 @@ mod tests {
     use wasmer_config::package::PackageId;
 
     use crate::WasiEnvBuilder;
+
+    #[test]
+    fn a_file_owner_maps_like_a_user_namespace() {
+        // Files the engine made, and host files of the engine's own user.
+        assert_eq!(guest_owner_id(None, Some(501), 1000), 1000);
+        assert_eq!(guest_owner_id(Some(501), Some(501), 1000), 1000);
+        // Anybody else's host file is nobody's.
+        assert_eq!(guest_owner_id(Some(0), Some(501), 1000), crate::OVERFLOW_ID);
+        assert_eq!(guest_owner_id(Some(7), None, 1000), crate::OVERFLOW_ID);
+        // An engine run as root, with a root guest.
+        assert_eq!(guest_owner_id(Some(0), Some(0), 0), 0);
+    }
+
+    #[tokio::test]
+    async fn an_instance_runs_as_1000_unless_told_and_children_inherit() {
+        let env = WasiEnvBuilder::new("t")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        assert_eq!(
+            env.state.credentials(),
+            crate::state::credentials_for(1000, 1000)
+        );
+        assert_eq!(env.state.instance_ids, (1000, 1000));
+
+        let root = WasiEnvBuilder::new("t")
+            .engine(Engine::default())
+            .identity(0, 0)
+            .build()
+            .unwrap();
+        assert_eq!(
+            root.state.credentials(),
+            crate::state::credentials_for(0, 0)
+        );
+
+        // A set before a fork is inherited; exec makes the saved ids effective.
+        root.state.credentials.lock().unwrap().euid = 1234;
+        let child = root.state.fork();
+        assert_eq!(child.credentials(), root.state.credentials());
+        assert_eq!(child.instance_ids, (0, 0));
+        child.exec_credentials();
+        assert_eq!(child.credentials().suid, 1234);
+        assert_eq!(root.state.credentials().suid, 0);
+    }
+
+    #[test]
+    fn a_recorded_owner_is_shown_as_it_is() {
+        use virtual_fs::Owner;
+        let own = (Some(501), Some(20));
+        // Recorded by a guest process: no mapping.
+        let guest = Some(Owner::Guest {
+            uid: 1234,
+            gid: 4321,
+        });
+        assert_eq!(guest_owner(guest, own, (0, 0)), (1234, 4321));
+        // Host owners map; nothing recorded is the instance's.
+        let mine = Some(Owner::Host { uid: 501, gid: 20 });
+        assert_eq!(guest_owner(mine, own, (0, 0)), (0, 0));
+        let roots = Some(Owner::Host { uid: 0, gid: 0 });
+        let nobody = (crate::OVERFLOW_ID, crate::OVERFLOW_ID);
+        assert_eq!(guest_owner(roots, own, (1000, 1000)), nobody);
+        assert_eq!(guest_owner(None, own, (1000, 1000)), (1000, 1000));
+    }
+
+    #[tokio::test]
+    async fn memory_files_belong_to_the_instance_and_keep_a_chmod() {
+        use wasmer_wasix_types::wasi::Filestat2Ext;
+
+        let inodes = WasiInodes::new();
+        let fs_backing =
+            WasiFsRoot::from_filesystem(Arc::new(RootFileSystemBuilder::default().build_tmp()));
+        let wasi_fs =
+            WasiFs::new_with_preopen(&inodes, &[], &["/".to_string()], fs_backing).unwrap();
+        wasi_fs.root_fs.create_dir(Path::new("/d")).unwrap();
+        let ext_of = |path: &str| {
+            let inode = wasi_fs
+                .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, path, false)
+                .unwrap();
+            let guard = inode.read();
+            wasi_fs.filestat_ext_for_kind(guard.deref(), (1000, 1000))
+        };
+
+        // No mode yet: the libc uses its defaults.
+        let ext = ext_of("/d");
+        assert_eq!((ext.uid, ext.gid), (1000, 1000));
+        assert_eq!(ext.valid, Filestat2Ext::UID | Filestat2Ext::GID);
+
+        // A directory keeps a chmod, 0 included.
+        for mode in [0o700, 0] {
+            wasi_fs.root_fs.set_mode(Path::new("/d"), mode).unwrap();
+            let ext = ext_of("/d");
+            assert_eq!(
+                ext.valid,
+                Filestat2Ext::MODE | Filestat2Ext::UID | Filestat2Ext::GID
+            );
+            assert_eq!(ext.mode, mode);
+        }
+    }
     use crate::bin_factory::{BinaryPackage, BinaryPackageMount, BinaryPackageMounts};
 
     #[test]

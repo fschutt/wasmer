@@ -518,3 +518,79 @@ unsafe impl<M: MemorySize> ValueType for ProcSpawnFdOp<M> {
     #[inline]
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
 }
+
+/// What `fd_filestat_get2` and `path_filestat_get2` report beyond WASI's
+/// `filestat`. A field counts only when its bit is set in `valid`.
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[repr(C)]
+pub struct Filestat2Ext {
+    /// Permission bits, `st_mode & 0o7777`. With [`Filestat2Ext::MODE`] set, 0 is a real 0o000.
+    pub mode: u32,
+    /// The owner's user id as the guest sees it.
+    pub uid: u32,
+    /// The owner's group id as the guest sees it.
+    pub gid: u32,
+    /// Which fields are set: [`Filestat2Ext::MODE`], [`Filestat2Ext::UID`], [`Filestat2Ext::GID`].
+    pub valid: u32,
+}
+
+impl Filestat2Ext {
+    pub const MODE: u32 = 1;
+    pub const UID: u32 = 2;
+    pub const GID: u32 = 4;
+}
+
+unsafe impl ValueType for Filestat2Ext {
+    #[inline]
+    fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
+}
+
+/// The user and group a process runs as: real, effective and saved ids, as
+/// `getresuid`/`getresgid` report them (`proc_credentials_get`).
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[repr(C)]
+pub struct Credentials {
+    pub uid: u32,
+    pub gid: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub suid: u32,
+    pub sgid: u32,
+}
+
+unsafe impl ValueType for Credentials {
+    #[inline]
+    fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
+}
+
+#[cfg(test)]
+mod identity_layout_tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn filestat2_ext_is_four_u32s() {
+        assert_eq!(size_of::<Filestat2Ext>(), 16);
+        assert_eq!(align_of::<Filestat2Ext>(), 4);
+        assert_eq!(offset_of!(Filestat2Ext, mode), 0);
+        assert_eq!(offset_of!(Filestat2Ext, uid), 4);
+        assert_eq!(offset_of!(Filestat2Ext, gid), 8);
+        assert_eq!(offset_of!(Filestat2Ext, valid), 12);
+        assert_eq!(
+            (Filestat2Ext::MODE, Filestat2Ext::UID, Filestat2Ext::GID),
+            (1, 2, 4)
+        );
+    }
+
+    #[test]
+    fn credentials_are_six_u32s() {
+        assert_eq!(size_of::<Credentials>(), 24);
+        assert_eq!(align_of::<Credentials>(), 4);
+        assert_eq!(offset_of!(Credentials, uid), 0);
+        assert_eq!(offset_of!(Credentials, gid), 4);
+        assert_eq!(offset_of!(Credentials, euid), 8);
+        assert_eq!(offset_of!(Credentials, egid), 12);
+        assert_eq!(offset_of!(Credentials, suid), 16);
+        assert_eq!(offset_of!(Credentials, sgid), 20);
+    }
+}
