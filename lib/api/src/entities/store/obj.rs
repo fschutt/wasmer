@@ -1,4 +1,4 @@
-use wasmer_types::StoreId;
+use wasmer_types::{StoreId, UnwindError, UnwindPhase, UnwindSnapshot};
 
 use crate::{BackendStore, macros::backend::match_rt};
 
@@ -77,6 +77,84 @@ impl StoreObjects {
         })
     }
 
+    /// What the wasm stack of this store is doing.
+    ///
+    /// A host function that calls into wasm reads this when the call
+    /// returns. While the stack unwinds, the results of the call mean nothing.
+    #[inline]
+    pub fn unwind_phase(&self) -> UnwindPhase {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.unwind_phase(),
+            _ => UnwindPhase::Normal,
+        }
+    }
+
+    /// Starts an unwind of the wasm stack.
+    ///
+    /// Call it in a host function that the module imports and that the
+    /// compiler knows as an unwind import, then return. Every wasm function
+    /// on the stack saves its frame and returns to its caller. When the call
+    /// into wasm is back in the host, [`Self::unwind_finish`] ends the
+    /// unwind.
+    ///
+    /// The values that the host function and the call into wasm return
+    /// during an unwind are not used.
+    pub fn unwind_start(&mut self) -> Result<(), UnwindError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.unwind_start(),
+            _ => Err(UnwindError::Unsupported),
+        }
+    }
+
+    /// Ends an unwind and returns the saved wasm stack.
+    pub fn unwind_finish(&mut self) -> Result<UnwindSnapshot, UnwindError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.unwind_finish(),
+            _ => Err(UnwindError::Unsupported),
+        }
+    }
+
+    /// Starts a rewind of a saved wasm stack.
+    ///
+    /// Then call the wasm function again that was called when the unwind
+    /// began. Its arguments are not used. Every saved function takes its
+    /// frame back and calls on, until the host function that started the
+    /// unwind runs again. That function sees [`UnwindPhase::Rewinding`], ends
+    /// the rewind with [`Self::rewind_finish`], and returns its real results.
+    ///
+    /// The snapshot may come from another store that runs the same module.
+    /// The linear memory, the globals and the tables are not part of a
+    /// snapshot. A snapshot that holds a `funcref` or an `externref` is bound
+    /// to its store, see [`UnwindSnapshot::is_store_bound`].
+    pub fn rewind_start(&mut self, snapshot: &UnwindSnapshot) -> Result<(), UnwindError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.rewind_start(snapshot),
+            _ => Err(UnwindError::Unsupported),
+        }
+    }
+
+    /// Ends a rewind. The wasm stack runs normally again.
+    pub fn rewind_finish(&mut self) -> Result<(), UnwindError> {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.rewind_finish(),
+            _ => Err(UnwindError::Unsupported),
+        }
+    }
+
+    /// Gives up an unwind or a rewind and drops the saved frames.
+    pub fn unwind_reset(&mut self) {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.unwind_reset(),
+            _ => {}
+        }
+    }
+
     #[cfg(all(unix, feature = "experimental-host-interrupt"))]
     /// Builds an [`Interrupter`] for this store
     pub fn interrupter(&self) -> Interrupter {
@@ -122,3 +200,7 @@ impl InterrupterInner {
         }
     }
 }
+
+#[cfg(all(test, feature = "sys", feature = "cranelift", feature = "wat"))]
+#[path = "obj_test.rs"]
+mod tests;
