@@ -830,9 +830,8 @@ impl FileSystem for MountFileSystem {
         let path = self.prepare_path(path)?;
 
         if let Some(node) = self.exact_node(&path) {
-            let synthetic = || {
-                crate::FsStats::memory(crate::fs_stats::fs_type::TMPFS, 0, 0, 0).read_only()
-            };
+            let synthetic =
+                || crate::FsStats::memory(crate::fs_stats::fs_type::TMPFS, 0, 0, 0).read_only();
             return if let Some(fs) = node.fs {
                 fs.statfs(&node.source_path).or_else(|error| {
                     if Self::should_fallback_to_synthetic_dir(&error) {

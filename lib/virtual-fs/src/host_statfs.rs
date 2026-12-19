@@ -44,14 +44,22 @@ mod imp {
         Ok(FsStats {
             fs_type: s.f_type as u64,
             bsize: s.f_bsize as u64,
-            frsize: if s.f_frsize > 0 { s.f_frsize as u64 } else { s.f_bsize as u64 },
+            frsize: if s.f_frsize > 0 {
+                s.f_frsize as u64
+            } else {
+                s.f_bsize as u64
+            },
             blocks: s.f_blocks as u64,
             bfree: s.f_bfree as u64,
             bavail: s.f_bavail as u64,
             files: s.f_files as u64,
             ffree: s.f_ffree as u64,
             fsid: std::fs::metadata(path)?.dev(),
-            namemax: if s.f_namelen > 0 { s.f_namelen as u64 } else { DEFAULT_NAMEMAX },
+            namemax: if s.f_namelen > 0 {
+                s.f_namelen as u64
+            } else {
+                DEFAULT_NAMEMAX
+            },
             flags: st_flags,
         })
     }
@@ -86,14 +94,22 @@ mod imp {
         Ok(FsStats {
             fs_type: type_of(&c),
             bsize: v.f_bsize as u64,
-            frsize: if v.f_frsize > 0 { v.f_frsize as u64 } else { v.f_bsize as u64 },
+            frsize: if v.f_frsize > 0 {
+                v.f_frsize as u64
+            } else {
+                v.f_bsize as u64
+            },
             blocks: v.f_blocks as u64,
             bfree: v.f_bfree as u64,
             bavail: v.f_bavail as u64,
             files: v.f_files as u64,
             ffree: v.f_ffree as u64,
             fsid: std::fs::metadata(path)?.dev() as u64,
-            namemax: if v.f_namemax > 0 { v.f_namemax as u64 } else { DEFAULT_NAMEMAX },
+            namemax: if v.f_namemax > 0 {
+                v.f_namemax as u64
+            } else {
+                DEFAULT_NAMEMAX
+            },
             flags: st_flags,
         })
     }
@@ -191,7 +207,9 @@ mod imp {
         } != 0;
         let fs_name = if have_info {
             let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-            std::ffi::OsString::from_wide(&name[..end]).to_string_lossy().into_owned()
+            std::ffi::OsString::from_wide(&name[..end])
+                .to_string_lossy()
+                .into_owned()
         } else {
             String::new()
         };
@@ -205,8 +223,16 @@ mod imp {
             files: 0,
             ffree: 0,
             fsid: serial as u64,
-            namemax: if maxlen > 0 { maxlen as u64 } else { DEFAULT_NAMEMAX },
-            flags: if fsflags & FILE_READ_ONLY_VOLUME != 0 { flags::RDONLY } else { 0 },
+            namemax: if maxlen > 0 {
+                maxlen as u64
+            } else {
+                DEFAULT_NAMEMAX
+            },
+            flags: if fsflags & FILE_READ_ONLY_VOLUME != 0 {
+                flags::RDONLY
+            } else {
+                0
+            },
         })
     }
 }
