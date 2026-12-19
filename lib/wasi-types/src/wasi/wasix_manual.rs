@@ -309,7 +309,7 @@ pub struct ExitCode(u16);
 
 impl ExitCode {
     /// Marks a process that a signal ended. Normal exit codes are 0 to 255 (every
-    /// conversion from a guest value takes it modulo 256), so this bit never comes from a guest.
+    /// conversion from a guest value keeps only its low 8 bits), so this bit never comes from a guest.
     const SIGNALED: u16 = 0x100;
 
     /// The exit of a process that the signal `sig` ended (the default action of a terminating signal).
@@ -369,13 +369,15 @@ unsafe impl wasmer::FromToNativeWasmType for ExitCode {
 
 impl From<Errno> for ExitCode {
     fn from(val: Errno) -> Self {
-        Self((val.to_native() % 256) as u16)
+        Self((val.to_native() & 0xff) as u16)
     }
 }
 
 impl From<i32> for ExitCode {
+    /// Keeps the low 8 bits, as Linux does for `exit(val)`: `exit(-1)` is 255 and
+    /// `exit(-241)` is 15, never a signal exit.
     fn from(val: i32) -> Self {
-        Self((val % 256) as u16)
+        Self((val & 0xff) as u16)
     }
 }
 
@@ -614,14 +616,20 @@ mod join_status_tests {
     #[test]
     fn a_guest_exit_code_never_reads_as_a_signal() {
         // proc_exit(0x109) must not fake "ended by SIGKILL": guest values are taken modulo 256
-        for raw in [0x109i32, 0x10f, 265, -1, 384] {
+        for raw in [0x109i32, 0x10f, 265, -1, 384, -241, -247, -255, -224, -497] {
             let code = ExitCode::from(raw);
             assert_eq!(code.signal(), None, "{raw:#x}");
-            assert!(matches!(
-                JoinStatus::exited(code).tag,
-                JoinStatusType::ExitNormal
-            ));
+            assert_eq!(code.raw(), raw & 0xff, "{raw}");
+            let status = JoinStatus::exited(code);
+            assert!(matches!(status.tag, JoinStatusType::ExitNormal));
+            // SAFETY: the tag says the union holds exit_normal.
+            let normal = unsafe { status.u.exit_normal };
+            assert_eq!(normal, (raw & 0xff) as u16, "{raw}");
         }
+        // Linux reads exit(-1) as 255 and exit(-241) as 15, a normal exit in both cases.
+        assert_eq!(ExitCode::from(-1i32).raw(), 255);
+        assert_eq!(ExitCode::from(-241i32).raw(), 15);
+        assert_eq!(i32::from(ExitCode::from(-241i32)), 15);
         assert_eq!(ExitCode::from(0x109u16).signal(), None);
         assert!(matches!(
             JoinStatus::exited(ExitCode::from(7i32)).tag,

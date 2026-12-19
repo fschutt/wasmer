@@ -43,6 +43,10 @@ pub(crate) fn thread_sleep_internal<M: MemorySize + 'static>(
         let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
             tasks.sleep_now(duration).await;
         })?;
+        // A signal handler ran before the time was up: nanosleep gives EINTR.
+        if let AsyncifyAction::Interrupted(_) = res {
+            return Ok(Errno::Intr);
+        }
     }
     Ok(Errno::Success)
 }

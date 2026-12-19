@@ -148,9 +148,10 @@ pub fn epoll_wait<M: MemorySize + 'static>(
         ctx,
         Box::pin(trigger),
     )?;
-    if let AsyncifyAction::Finish(mut ctx, events) = res {
-        Ok(process_events(&ctx, events))
-    } else {
-        Ok(Errno::Success)
+    match res {
+        AsyncifyAction::Finish(ctx, events) => Ok(process_events(&ctx, events)),
+        // A signal handler ran before any event: epoll_wait gives EINTR.
+        AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
+        AsyncifyAction::Unwind => Ok(Errno::Success),
     }
 }

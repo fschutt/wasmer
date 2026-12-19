@@ -485,9 +485,15 @@ where
         ctx,
         Box::pin(trigger),
     )?;
-    if let AsyncifyAction::Finish(mut ctx, events) = res {
-        let events = events.map(|events| events.into_iter().map(EventResult::into_event).collect());
-        process_events(&ctx, events);
+    match res {
+        AsyncifyAction::Finish(ctx, events) => {
+            let events =
+                events.map(|events| events.into_iter().map(EventResult::into_event).collect());
+            process_events(&ctx, events);
+            Ok(Errno::Success)
+        }
+        // A signal handler ran before any event: poll and sleep give EINTR (nevents is 0).
+        AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
+        AsyncifyAction::Unwind => Ok(Errno::Success),
     }
-    Ok(Errno::Success)
 }

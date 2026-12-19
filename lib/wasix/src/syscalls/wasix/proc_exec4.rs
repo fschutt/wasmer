@@ -309,23 +309,27 @@ pub(crate) fn proc_exec4_impl<M: MemorySize>(
 
                 let thread = env.thread.clone();
 
-                // The poller will wait for the process to actually finish
-                let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
-                    process
-                        .wait_finished()
-                        .await
-                        .unwrap_or_else(|_| Errno::Child.into())
-                        .to_native()
-                })?;
-                match res {
-                    AsyncifyAction::Finish(mut ctx, result) => {
-                        // When we arrive here the process should already be terminated
-                        let exit_code = ExitCode::from_native(result);
-                        ctx.data().process.terminate(exit_code);
-                        WasiEnv::process_signals_and_exit(&mut ctx)?;
-                        Err(WasiError::Exit(Errno::Unknown.into()))
+                // The poller will wait for the process to actually finish. A signal
+                // handler that runs meanwhile does not end the wait: exec does not return.
+                loop {
+                    let mut process = process.clone();
+                    match __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
+                        process
+                            .wait_finished()
+                            .await
+                            .unwrap_or_else(|_| Errno::Child.into())
+                            .to_native()
+                    })? {
+                        AsyncifyAction::Interrupted(again) => ctx = again,
+                        AsyncifyAction::Finish(mut ctx, result) => {
+                            // When we arrive here the process should already be terminated
+                            let exit_code = ExitCode::from_native(result);
+                            ctx.data().process.terminate(exit_code);
+                            WasiEnv::process_signals_and_exit(&mut ctx)?;
+                            break Err(WasiError::Exit(Errno::Unknown.into()));
+                        }
+                        AsyncifyAction::Unwind => break Ok(Errno::Success),
                     }
-                    AsyncifyAction::Unwind => Ok(Errno::Success),
                 }
             }
             Err(err) => {

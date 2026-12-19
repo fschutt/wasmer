@@ -15,13 +15,16 @@ use crate::syscalls::*;
 /// - `Signal sig`
 ///   The signal that ends the process
 ///
-/// Returns `EINVAL` (and does not exit) when `sig` is not a signal.
+/// Returns `EINVAL` (and does not exit) when `sig` is not a signal or its default
+/// action does not end a process (SIGCHLD, SIGCONT, SIGWINCH, SIGURG, the stop
+/// signals): no POSIX system reports such a signal as the cause of an exit.
 #[instrument(level = "trace", skip(ctx))]
 pub fn proc_exit_signal<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     sig: Signal,
 ) -> Result<Errno, WasiError> {
-    if matches!(sig, Signal::Signone | Signal::Sigwakeup) {
+    // Signone and Sigwakeup are not terminating either.
+    if !crate::os::task::signal::default_action_terminates(sig) {
         return Ok(Errno::Inval);
     }
     if ctx.data().vfork.is_some() {
