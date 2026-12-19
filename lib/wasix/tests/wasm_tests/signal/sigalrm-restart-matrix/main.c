@@ -11,8 +11,9 @@
 //      accept.
 // A call that must restart gets the event it waits for 200 ms later, from a
 // forked helper; a call that must fail with EINTR gets it only after 3 s, so
-// an engine that wrongly restarts still ends the case. Each case prints one line; any wrong result ends the
-// program with exit 1.
+// an engine that wrongly restarts still ends the case. Each case prints one
+// line on stderr (the harness compares stdout exactly); any wrong result ends
+// the program with exit 1.
 //
 // Expected to fail for now (L-WASIX-SARESTART): the plain half of G3. The
 // engine learns sa_flags from proc_sigaction (wasix-vm/abi/sigaction-abi.txt),
@@ -77,8 +78,8 @@ static void report(const char *group, const char *name, int restart, int ok,
                    const char *what) {
   int xfail = XFAIL_G3_PLAIN && !restart && strcmp(group, "G3") == 0;
   const char *verdict = xfail ? (ok ? "XPASS" : "XFAIL") : (ok ? "ok" : "WRONG");
-  printf("%s %s %s: %s %s\n", group, name, restart ? "SA_RESTART" : "plain",
-         verdict, what);
+  fprintf(stderr, "%s %s %s: %s %s\n", group, name,
+          restart ? "SA_RESTART" : "plain", verdict, what);
   if (!ok && !xfail) {
     failures++;
   }
