@@ -3150,6 +3150,18 @@ impl WasiFs {
         Ok(fsstat_from(stats))
     }
 
+    /// The permission bits (`st_mode & 0o7777`) of the file behind `kind`,
+    /// or 0 when the backend keeps no modes. Only the host filesystem keeps
+    /// them; the memory and package filesystems answer 0, and the caller
+    /// then uses its own defaults.
+    pub fn get_mode_for_kind(&self, kind: &Kind) -> u32 {
+        let path = match kind {
+            Kind::File { path, .. } | Kind::Dir { path, .. } => path,
+            _ => return 0,
+        };
+        self.root_fs.metadata(path).map_or(0, |md| md.mode)
+    }
+
     /// Closes an open FD under `fd_map.write()`, capturing a file handle for
     /// post-close flush while the map lock is held.
     ///

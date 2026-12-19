@@ -178,6 +178,20 @@ impl VirtualFile for FileHandle {
         Err(crate::FsError::UnknownError)
     }
 
+    /// The memory filesystem keeps the bits in the node's metadata, so a
+    /// later `metadata()` reports them. As on the host, only rwx (0o777) is
+    /// kept, and nothing checks the bits on access.
+    fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
+        let mut fs = self.filesystem.inner.write().map_err(|_| FsError::Lock)?;
+        match fs.storage.get_mut(self.inode) {
+            Some(node) => {
+                node.metadata_mut().mode = mode & 0o777;
+                Ok(())
+            }
+            None => Err(FsError::UnknownError),
+        }
+    }
+
     fn size(&self) -> u64 {
         let fs = match self.filesystem.inner.read() {
             Ok(fs) => fs,
@@ -342,6 +356,7 @@ impl VirtualFile for FileHandle {
                         created: src.created_time(),
                         modified: src.last_modified(),
                         len: src.size(),
+                        mode: 0,
                     };
 
                     *inode = Node::CustomFile(CustomFileNode {
@@ -375,6 +390,7 @@ impl VirtualFile for FileHandle {
                         created: 1,
                         modified: 1,
                         len: src.len() as u64,
+                        mode: 0,
                     };
 
                     *inode = Node::ReadOnlyFile(ReadOnlyFileNode {
@@ -662,6 +678,27 @@ mod test_virtual_file {
 
         assert!(matches!(file.set_len(7), Ok(())), "setting a new length");
         assert_eq!(file.size(), 7, "file has a new length");
+    }
+
+    /// A new file's mode is unknown (0); `set_mode` keeps the bits for later
+    /// `metadata()` calls.
+    #[tokio::test]
+    async fn set_mode_is_kept_in_the_metadata() {
+        let fs = FileSystem::default();
+
+        let mut file = fs
+            .new_open_options()
+            .write(true)
+            .create_new(true)
+            .open(path!("/tool"))
+            .expect("failed to create a new file");
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, 0);
+
+        assert!(matches!(file.set_mode(0o755), Ok(())), "setting a mode");
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, 0o755);
+
+        assert!(matches!(file.set_mode(0o4640), Ok(())), "setting a mode");
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, 0o640);
     }
 
     #[tokio::test]

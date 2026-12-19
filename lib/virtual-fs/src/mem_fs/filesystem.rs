@@ -239,6 +239,7 @@ impl FileSystem {
                         created: time,
                         modified: time,
                         len: 0,
+                        mode: 0,
                     }
                 },
             }));
@@ -300,6 +301,7 @@ impl FileSystem {
                     created: time,
                     modified: time,
                     len: source.as_os_str().len() as u64,
+                    mode: 0,
                 }
             },
         }));
@@ -444,6 +446,7 @@ impl crate::FileSystem for FileSystem {
                         created: time,
                         modified: time,
                         len: 0,
+                        mode: 0,
                     }
                 },
             }));
@@ -1214,6 +1217,7 @@ impl Default for FileSystemInner {
                 created: time,
                 modified: time,
                 len: 0,
+                mode: 0,
             },
         }));
 
@@ -1809,6 +1813,7 @@ mod test_filesystem {
                 created,
                 modified,
                 len: 0
+                mode: 0,
             }) if accessed == created && created == modified && modified > 0
         ));
 
@@ -1826,6 +1831,7 @@ mod test_filesystem {
                 created,
                 modified,
                 len: 0
+                mode: 0,
             } if accessed == created && created == modified && modified > 0
         ));
 
@@ -1842,6 +1848,7 @@ mod test_filesystem {
                     created,
                     modified,
                     len: 0
+                    mode: 0,
                 }) if
                     accessed == foo_metadata.accessed &&
                     created == foo_metadata.created &&
@@ -1858,6 +1865,7 @@ mod test_filesystem {
                     created,
                     modified,
                     len: 0
+                    mode: 0,
                 }) if
                     accessed <= foo_metadata.accessed &&
                     created <= foo_metadata.created &&

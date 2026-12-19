@@ -787,6 +787,10 @@ pub struct Metadata {
     pub created: u64,
     pub modified: u64,
     pub len: u64,
+    /// Permission bits (`st_mode & 0o7777`) when the backend knows them.
+    /// 0 means unknown: the backend keeps no modes, and a caller falls
+    /// back to its own defaults.
+    pub mode: u32,
 }
 
 impl Metadata {
