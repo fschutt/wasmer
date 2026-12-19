@@ -244,6 +244,23 @@ unsafe impl ValueType for JoinStatus {
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
 }
 impl JoinStatus {
+    /// The status of a finished process as the parent's `proc_join` reads it: `ExitSignal`
+    /// for a process a signal ended (the guest's waitpid then sees WIFSIGNALED), else `ExitNormal`.
+    pub fn exited(code: ExitCode) -> Self {
+        match code.signal() {
+            Some(signal) => JoinStatus {
+                tag: JoinStatusType::ExitSignal,
+                u: JoinStatusUnion {
+                    exit_signal: ErrnoSignal {
+                        exit_code: Errno::Success,
+                        signal,
+                    },
+                },
+            },
+            None => Self::exit_normal(code),
+        }
+    }
+
     /// The status of a process that exited with `code`, as the parent's `proc_join` reads it.
     pub fn exit_normal(code: ExitCode) -> Self {
         JoinStatus {
@@ -291,8 +308,29 @@ unsafe impl<M: MemorySize> ValueType for ThreadStart<M> {
 pub struct ExitCode(u16);
 
 impl ExitCode {
+    /// Marks a process that a signal ended. Normal exit codes are 0 to 255 (every
+    /// conversion from a guest value takes it modulo 256), so this bit never comes from a guest.
+    const SIGNALED: u16 = 0x100;
+
+    /// The exit of a process that the signal `sig` ended (the default action of a terminating signal).
+    pub fn signaled(sig: Signal) -> Self {
+        Self(Self::SIGNALED | sig as u16)
+    }
+
+    /// The signal that ended the process, if a signal ended it.
+    pub fn signal(&self) -> Option<Signal> {
+        if self.0 & Self::SIGNALED == 0 {
+            return None;
+        }
+        Signal::try_from((self.0 & 0xff) as u8).ok()
+    }
+
+    /// The exit status a host shell sees: the exit code, or 128 + the signal for a process a signal ended.
     pub fn raw(&self) -> i32 {
-        self.0 as i32
+        match self.signal() {
+            Some(sig) => 128 + sig as i32,
+            None => self.0 as i32,
+        }
     }
 
     pub fn is_success(&self) -> bool {
@@ -301,7 +339,10 @@ impl ExitCode {
 }
 impl core::fmt::Debug for ExitCode {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "ExitCode::{}", self.0)
+        match self.signal() {
+            Some(sig) => write!(f, "ExitCode::Signaled({sig:?})"),
+            None => write!(f, "ExitCode::{}", self.0),
+        }
     }
 }
 impl core::fmt::Display for ExitCode {
@@ -340,12 +381,15 @@ impl From<i32> for ExitCode {
 
 impl From<u16> for ExitCode {
     fn from(value: u16) -> Self {
-        Self(value)
+        Self(value % 256)
     }
 }
 
 impl From<ExitCode> for Errno {
     fn from(code: ExitCode) -> Self {
+        if code.signal().is_some() {
+            return Errno::Intr;
+        }
         Errno::from_native(code.0 as i32)
     }
 }
@@ -544,5 +588,32 @@ mod join_status_tests {
             assert!(matches!(status.tag, JoinStatusType::ExitNormal));
             assert_eq!(unsafe { status.u.exit_normal }, code, "exit code {code}");
         }
+    }
+
+    #[test]
+    fn a_process_a_signal_ended_reaches_the_parent_as_exit_signal() {
+        for sig in [Signal::Sigint, Signal::Sigkill, Signal::Sigterm, Signal::Sigabrt, Signal::Sigpipe] {
+            let code = ExitCode::signaled(sig);
+            assert_eq!(code.signal(), Some(sig));
+            assert_eq!(code.raw(), 128 + sig as i32, "host exit status for {sig:?}");
+            assert!(!code.is_success());
+            let status = JoinStatus::exited(code);
+            assert!(matches!(status.tag, JoinStatusType::ExitSignal), "{sig:?}");
+            let es = unsafe { status.u.exit_signal };
+            assert_eq!(es.signal as u8, sig as u8);
+            assert_eq!(es.exit_code as u16, 0);
+        }
+    }
+
+    #[test]
+    fn a_guest_exit_code_never_reads_as_a_signal() {
+        // proc_exit(0x109) must not fake "ended by SIGKILL": guest values are taken modulo 256
+        for raw in [0x109i32, 0x10f, 265, -1, 384] {
+            let code = ExitCode::from(raw);
+            assert_eq!(code.signal(), None, "{raw:#x}");
+            assert!(matches!(JoinStatus::exited(code).tag, JoinStatusType::ExitNormal));
+        }
+        assert_eq!(ExitCode::from(0x109u16).signal(), None);
+        assert!(matches!(JoinStatus::exited(ExitCode::from(7i32)).tag, JoinStatusType::ExitNormal));
     }
 }

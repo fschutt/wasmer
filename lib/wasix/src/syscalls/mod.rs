@@ -416,11 +416,11 @@ where
                     .0
                     .iter()
                     .filter_map(|sig| {
-                        if *sig == Signal::Sigint
-                            || *sig == Signal::Sigquit
-                            || *sig == Signal::Sigkill
-                            || *sig == Signal::Sigabrt
-                        {
+                        // Only SIGKILL ends the process whatever the guest registered. Every
+                        // other signal goes through process_signals_and_exit below: without a
+                        // handler it applies the POSIX default action (SIGTERM, SIGINT, ... end
+                        // the process), with a handler the guest handles it and the call is EINTR.
+                        if *sig == Signal::Sigkill {
                             Some(env.thread.set_or_get_exit_code_for_signal(*sig))
                         } else {
                             None
