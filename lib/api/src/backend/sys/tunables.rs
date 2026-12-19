@@ -326,3 +326,12 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(
+    test,
+    unix,
+    feature = "wat",
+    any(feature = "cranelift", feature = "llvm", feature = "singlepass")
+))]
+#[path = "tunables_backing_test.rs"]
+mod backing_tests;
