@@ -371,6 +371,17 @@ impl Mmap {
 
     /// Duplicate in a new memory mapping.
     pub fn copy(&self, size_hint: Option<usize>) -> Result<Self, String> {
+        self.copy_skipping(size_hint, &[])
+    }
+
+    /// Duplicate in a new memory mapping, leaving out the byte ranges in
+    /// `skip` (sorted, disjoint `(start, len)` pairs): those stay zero in
+    /// the copy, for the caller to map shared pages over.
+    pub(crate) fn copy_skipping(
+        &self,
+        size_hint: Option<usize>,
+        skip: &[(usize, usize)],
+    ) -> Result<Self, String> {
         // NOTE: accessible_size != used size as the value is not
         //       automatically updated when the pre-provisioned space is used
         let mut copy_size = self.accessible_size;
@@ -380,9 +391,119 @@ impl Mmap {
 
         let mut new =
             Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private, true)?;
-        new.as_mut_slice_arbitrary(copy_size)
-            .copy_from_slice(self.as_slice_arbitary(copy_size));
+        copy_gaps(
+            self.as_slice_arbitary(copy_size),
+            new.as_mut_slice_arbitrary(copy_size),
+            skip,
+        );
         Ok(new)
+    }
+
+    /// Map `len` bytes of `region`, from `region_offset` on, over the bytes
+    /// `start..start + len` of this mapping (`MAP_FIXED | MAP_SHARED`).
+    /// All three must be host page multiples.
+    #[cfg(unix)]
+    pub(crate) fn map_shared_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        region: &crate::shared_region::SharedRegion,
+        region_offset: usize,
+    ) -> Result<(), String> {
+        self.check_fixed_range(start, len)?;
+        if region_offset
+            .checked_add(len)
+            .is_none_or(|end| end > region.len())
+        {
+            return Err("the range is beyond the shared object".to_string());
+        }
+        let offset = libc::off_t::try_from(region_offset).map_err(|e| e.to_string())?;
+        self.map_fixed(
+            start,
+            len,
+            libc::MAP_SHARED | libc::MAP_FIXED,
+            region.raw_fd(),
+            offset,
+        )
+    }
+
+    /// Replace the bytes `start..start + len` with fresh private zero pages.
+    #[cfg(unix)]
+    pub(crate) fn map_private_zero_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+    ) -> Result<(), String> {
+        self.check_fixed_range(start, len)?;
+        self.map_fixed(
+            start,
+            len,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+            -1,
+            0,
+        )
+    }
+
+    #[cfg(unix)]
+    fn check_fixed_range(&self, start: usize, len: usize) -> Result<(), String> {
+        let page_size = region::page::size();
+        if start % page_size != 0 || len % page_size != 0 || len == 0 {
+            return Err(format!(
+                "the range {start:#x}+{len:#x} is not aligned to the host page size {page_size:#x}"
+            ));
+        }
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > self.total_size)
+        {
+            return Err("the range is beyond the mapping".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn map_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        flags: libc::c_int,
+        fd: libc::c_int,
+        offset: libc::off_t,
+    ) -> Result<(), String> {
+        let want = (self.ptr + start) as *mut libc::c_void;
+        let got = unsafe {
+            libc::mmap(
+                want,
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                fd,
+                offset,
+            )
+        };
+        if got == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        assert_eq!(got, want, "MAP_FIXED returned another address");
+        Ok(())
+    }
+}
+
+/// Copy `src` into `dst` (same length) except the `(start, len)` ranges
+/// in `skip`, which are sorted and disjoint. Ranges past the end are cut.
+pub(crate) fn copy_gaps(src: &[u8], dst: &mut [u8], skip: &[(usize, usize)]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let end = src.len();
+    let mut at = 0;
+    for &(start, len) in skip {
+        let start = start.min(end);
+        if start > at {
+            dst[at..start].copy_from_slice(&src[at..start]);
+        }
+        at = at.max(start.saturating_add(len).min(end));
+    }
+    if at < end {
+        dst[at..end].copy_from_slice(&src[at..end]);
     }
 }
 

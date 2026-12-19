@@ -9,7 +9,8 @@ use crate::threadconditions::ThreadConditions;
 pub use crate::threadconditions::{NotifyLocation, WaiterError};
 use crate::trap::Trap;
 use crate::{
-    mmap::{Mmap, MmapType},
+    mmap::{Mmap, MmapType, copy_gaps},
+    shared_region::{SharedMapping, SharedRegion},
     store::MaybeInstanceOwned,
     threadconditions::ExpectedValue,
     vmcontext::VMMemoryDefinition,
@@ -32,6 +33,10 @@ struct WasmMmap {
     size: Pages,
     /// The owned memory definition used by the generated code
     vm_memory_definition: MaybeInstanceOwned<VMMemoryDefinition>,
+    /// Page ranges backed by a host shared object (sorted by start,
+    /// disjoint). A copy of this memory maps the same objects at the
+    /// same offsets, so the ranges stay shared across a fork.
+    shared: Vec<SharedMapping>,
 }
 
 /// # SAFETY: Not safe by rust standards, since guest code may do weird things
@@ -110,7 +115,13 @@ impl WasmMmap {
                     .map_err(MemoryError::Region)?;
 
             let copy_len = self.alloc.len() - conf.offset_guard_size;
-            new_mmap.as_mut_slice()[..copy_len].copy_from_slice(&self.alloc.as_slice()[..copy_len]);
+            copy_gaps(
+                &self.alloc.as_slice()[..copy_len],
+                &mut new_mmap.as_mut_slice()[..copy_len],
+                &self.shared_spans(),
+            );
+            // The base moves: the shared ranges follow it.
+            Self::map_shared_ranges(&mut new_mmap, &self.shared)?;
 
             self.alloc = new_mmap;
         } else if delta_bytes > 0 {
@@ -148,6 +159,7 @@ impl WasmMmap {
 
     /// Resets the memory down to a zero size
     fn reset(&mut self) -> Result<(), MemoryError> {
+        self.unshare_all()?;
         self.size.0 = 0;
         // update memory definition
         unsafe {
@@ -158,14 +170,17 @@ impl WasmMmap {
         Ok(())
     }
 
-    /// Copies the memory
-    /// (in this case it performs a copy-on-write to save memory)
+    /// Copies the memory (an eager copy of the private pages).
+    ///
+    /// The shared ranges are not copied: the copy maps the same host
+    /// objects at the same offsets.
     pub fn copy(&self) -> Result<Self, MemoryError> {
         let mem_length = self.size.bytes().0;
         let mut alloc = self
             .alloc
-            .copy(Some(mem_length))
+            .copy_skipping(Some(mem_length), &self.shared_spans())
             .map_err(MemoryError::Generic)?;
+        Self::map_shared_ranges(&mut alloc, &self.shared)?;
         let base_ptr = alloc.as_mut_ptr();
         Ok(Self {
             vm_memory_definition: MaybeInstanceOwned::Host(Box::new(UnsafeCell::new(
@@ -176,7 +191,174 @@ impl WasmMmap {
             ))),
             alloc,
             size: self.size,
+            shared: self.shared.clone(),
         })
+    }
+
+    fn shared_spans(&self) -> Vec<(usize, usize)> {
+        self.shared.iter().map(|m| (m.start, m.len)).collect()
+    }
+
+    #[cfg(unix)]
+    fn map_shared_ranges(alloc: &mut Mmap, shared: &[SharedMapping]) -> Result<(), MemoryError> {
+        for m in shared {
+            alloc
+                .map_shared_fixed(m.start, m.len, &m.region, m.region_offset)
+                .map_err(MemoryError::Region)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn map_shared_ranges(_alloc: &mut Mmap, shared: &[SharedMapping]) -> Result<(), MemoryError> {
+        // share_range never succeeds off Unix, so there is nothing to map.
+        debug_assert!(shared.is_empty());
+        Ok(())
+    }
+
+    /// Check that `start..start + len` is a non-empty run of whole host
+    /// pages inside the current memory size.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn check_page_range(&self, start: u64, len: u64) -> Result<(usize, usize), MemoryError> {
+        let invalid = |reason: String| MemoryError::InvalidMemory { reason };
+        let page = region::page::size() as u64;
+        if len == 0 || start % page != 0 || len % page != 0 {
+            return Err(invalid(format!(
+                "the range {start:#x}+{len:#x} is not a run of whole host pages ({page:#x} bytes)"
+            )));
+        }
+        let size = self.size.bytes().0 as u64;
+        if start.checked_add(len).is_none_or(|end| end > size) {
+            return Err(invalid(format!(
+                "the range {start:#x}+{len:#x} is beyond the memory size {size:#x}"
+            )));
+        }
+        Ok((start as usize, len as usize))
+    }
+
+    /// Back the bytes `start..start + len` with a new host shared object,
+    /// keeping their contents. Copies of this memory (fork) map the same
+    /// object, so writes on either side are seen by the other.
+    #[cfg(unix)]
+    fn share_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        let end = start + len;
+        let at = self.shared.partition_point(|m| m.end() <= start);
+        if self.shared.get(at).is_some_and(|m| m.start < end) {
+            return Err(MemoryError::InvalidMemory {
+                reason: format!("the range {start:#x}+{len:#x} overlaps a shared range"),
+            });
+        }
+        let max = crate::shared_region::MAX_SHARED_RANGES;
+        if self.shared.len() >= max {
+            return Err(MemoryError::Region(format!(
+                "this memory already holds {max} shared ranges"
+            )));
+        }
+        let region = Arc::new(SharedRegion::new(len).map_err(MemoryError::Region)?);
+        // A fresh mapping is all zero: then there is nothing to carry over.
+        let keep = {
+            let bytes = &self.alloc.as_slice()[start..end];
+            if bytes.iter().all(|b| *b == 0) {
+                None
+            } else {
+                Some(bytes.to_vec())
+            }
+        };
+        self.alloc
+            .map_shared_fixed(start, len, &region, 0)
+            .map_err(MemoryError::Region)?;
+        if let Some(keep) = keep {
+            self.alloc.as_mut_slice()[start..end].copy_from_slice(&keep);
+        }
+        self.shared.insert(
+            at,
+            SharedMapping {
+                start,
+                len,
+                region,
+                region_offset: 0,
+            },
+        );
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn share_range(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "shared page ranges need a Unix host".to_string(),
+        })
+    }
+
+    /// Give the bytes `start..start + len` fresh private zero pages again
+    /// where they are shared (munmap). Parts of the range that are not
+    /// shared are left alone; a shared range that is cut keeps its rest.
+    #[cfg(unix)]
+    fn unshare_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        let (start, len) = self.check_page_range(start, len)?;
+        let end = start + len;
+        let mut at = self.shared.partition_point(|m| m.end() <= start);
+        while at < self.shared.len() && self.shared[at].start < end {
+            let m = self.shared[at].clone();
+            let cut_start = m.start.max(start);
+            let cut_end = m.end().min(end);
+            self.alloc
+                .map_private_zero_fixed(cut_start, cut_end - cut_start)
+                .map_err(MemoryError::Region)?;
+            let mut rest = Vec::with_capacity(2);
+            if m.start < cut_start {
+                rest.push(SharedMapping {
+                    len: cut_start - m.start,
+                    ..m.clone()
+                });
+            }
+            if cut_end < m.end() {
+                rest.push(SharedMapping {
+                    start: cut_end,
+                    len: m.end() - cut_end,
+                    region_offset: m.region_offset + (cut_end - m.start),
+                    region: m.region.clone(),
+                });
+            }
+            self.shared.remove(at);
+            for piece in rest {
+                self.shared.insert(at, piece);
+                at += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn unshare_range(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn unshare_all(&mut self) -> Result<(), MemoryError> {
+        while let Some(m) = self.shared.pop() {
+            self.alloc
+                .map_private_zero_fixed(m.start, m.len)
+                .map_err(MemoryError::Region)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn unshare_all(&mut self) -> Result<(), MemoryError> {
+        Ok(())
+    }
+
+    /// The host object behind the guest byte `offset` and the offset of
+    /// that byte in the object, if the byte lies in a shared range.
+    fn shared_region_at(&self, offset: u64) -> Option<(Arc<SharedRegion>, u64)> {
+        let offset = usize::try_from(offset).ok()?;
+        let at = self.shared.partition_point(|m| m.end() <= offset);
+        let m = self.shared.get(at).filter(|m| m.start <= offset)?;
+        Some((
+            m.region.clone(),
+            (m.region_offset + offset - m.start) as u64,
+        ))
     }
 }
 
@@ -375,6 +557,7 @@ impl VMOwnedMemory {
                 },
                 alloc,
                 size: Bytes::from(mem_length).try_into().unwrap(),
+                shared: Vec::new(),
             };
 
             Ok(Self {
@@ -464,6 +647,18 @@ impl LinearMemory for VMOwnedMemory {
     /// Return a concrete shared memory handle for detached API sharing.
     fn as_shared(&self) -> Result<VMSharedMemory, MemoryError> {
         Err(MemoryError::MemoryNotShared)
+    }
+
+    fn share_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.share_range(start, len)
+    }
+
+    fn unshare_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.unshare_range(start, len)
+    }
+
+    fn shared_region_at(&self, offset: u64) -> Option<(Arc<SharedRegion>, u64)> {
+        self.mmap.shared_region_at(offset)
     }
 }
 
@@ -624,6 +819,18 @@ impl LinearMemory for VMSharedMemory {
         Ok(self.clone())
     }
 
+    fn share_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.write().unwrap().share_range(start, len)
+    }
+
+    fn unshare_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.mmap.write().unwrap().unshare_range(start, len)
+    }
+
+    fn shared_region_at(&self, offset: u64) -> Option<(Arc<SharedRegion>, u64)> {
+        self.mmap.read().unwrap().shared_region_at(offset)
+    }
+
     // Add current thread to waiter list
     unsafe fn do_wait(
         &mut self,
@@ -728,6 +935,18 @@ impl LinearMemory for VMMemory {
 
     fn as_shared(&self) -> Result<VMSharedMemory, MemoryError> {
         self.0.as_shared()
+    }
+
+    fn share_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.0.share_range(start, len)
+    }
+
+    fn unshare_range(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
+        self.0.unshare_range(start, len)
+    }
+
+    fn shared_region_at(&self, offset: u64) -> Option<(Arc<SharedRegion>, u64)> {
+        self.0.shared_region_at(offset)
     }
 
     // Add current thread to waiter list
@@ -924,6 +1143,31 @@ where
     ///
     /// Will be [`None`] if the memory does not support atomics.
     fn thread_conditions(&self) -> Option<&ThreadConditions> {
+        None
+    }
+
+    /// Back the bytes `start..start + len` (whole host pages inside the
+    /// memory) with a host shared object, keeping their contents. A copy
+    /// of this memory ([`LinearMemory::copy`], used by fork) maps the same
+    /// object at the same offset instead of copying the bytes, so the
+    /// range stays shared between the two memories (`MAP_SHARED`).
+    fn share_range(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "share_range() is not supported".to_string(),
+        })
+    }
+
+    /// Undo [`LinearMemory::share_range`] for the bytes `start..start + len`:
+    /// they become private zero pages (munmap of a shared mapping).
+    fn unshare_range(&mut self, _start: u64, _len: u64) -> Result<(), MemoryError> {
+        Err(MemoryError::UnsupportedOperation {
+            message: "unshare_range() is not supported".to_string(),
+        })
+    }
+
+    /// The host shared object behind the guest byte `offset`, and the
+    /// byte's offset inside it, if the byte lies in a shared range.
+    fn shared_region_at(&self, _offset: u64) -> Option<(Arc<SharedRegion>, u64)> {
         None
     }
 }

@@ -24,6 +24,7 @@ mod instance;
 mod memory;
 mod mmap;
 mod probestack;
+mod shared_region;
 mod sig_registry;
 mod store;
 mod table;
@@ -50,6 +51,7 @@ pub use crate::memory::{
 };
 pub use crate::mmap::{Mmap, MmapType};
 pub use crate::probestack::PROBESTACK;
+pub use crate::shared_region::{MAX_SHARED_RANGES, SharedMapping, SharedRegion};
 pub use crate::sig_registry::SignatureRegistry;
 pub use crate::store::{InternalStoreHandle, MaybeInstanceOwned, StoreHandle, StoreObjects};
 pub use crate::table::{TableElement, VMTable};
