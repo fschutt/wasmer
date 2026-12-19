@@ -403,6 +403,28 @@ pub struct MappedDirectory {
     pub guest: String,
 }
 
+/// The guest path of `host_file` under the deepest of the `mapped`
+/// directories that holds it, or `None` when none does. Pass canonical host
+/// paths, as the mappings hold them.
+pub fn guest_path_of_host_file(mapped: &[MappedDirectory], host_file: &Path) -> Option<String> {
+    let (mapping, relative) = mapped
+        .iter()
+        .filter_map(|m| Some((m, host_file.strip_prefix(&m.host).ok()?)))
+        .max_by_key(|(m, _)| m.host.components().count())?;
+    let mut guest = String::from("/");
+    guest.push_str(mapping.guest.trim_matches('/'));
+    for component in relative.components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+        if !guest.ends_with('/') {
+            guest.push('/');
+        }
+        guest.push_str(part.to_str()?);
+    }
+    Some(guest)
+}
+
 impl From<MappedDirectory> for MountedDirectory {
     fn from(value: MappedDirectory) -> Self {
         cfg_select! {
@@ -435,6 +457,33 @@ mod tests {
     use virtual_fs::{DirEntry, FileType, FsError, Metadata, limiter::FsMemoryLimiter};
 
     use super::*;
+
+    #[test]
+    fn a_host_file_gets_its_guest_path_from_the_deepest_mapping() {
+        let mapped = [
+            MappedDirectory {
+                host: "/srv".into(),
+                guest: "/data".into(),
+            },
+            MappedDirectory {
+                host: "/srv/pg/bin".into(),
+                guest: "/pg/bin/".into(),
+            },
+            MappedDirectory {
+                host: "/opt".into(),
+                guest: "/".into(),
+            },
+        ];
+        let guest = |host: &str| guest_path_of_host_file(&mapped, Path::new(host));
+        assert_eq!(
+            guest("/srv/pg/bin/postgres.wasm").as_deref(),
+            Some("/pg/bin/postgres.wasm")
+        );
+        assert_eq!(guest("/srv/x/a.wasm").as_deref(), Some("/data/x/a.wasm"));
+        assert_eq!(guest("/opt/a.wasm").as_deref(), Some("/a.wasm"));
+        assert_eq!(guest("/srvx/a.wasm"), None);
+        assert_eq!(guest("/home/a.wasm"), None);
+    }
 
     /// See <https://github.com/wasmerio/wasmer/issues/6835>.
     #[cfg(unix)]
