@@ -11,9 +11,12 @@ use wasmer_vm::Trap;
 /// Given a `Trap`, this function returns the Wasm trace and the trap code.
 pub fn get_trace_and_trapcode(trap: &Trap) -> (Vec<FrameInfo>, Option<TrapCode>) {
     #[cfg(unix)]
-    // If the exit is called, we can't access the back-trace information any longer (#5877)
+    // If the exit is called, we can't access the back-trace information any longer (#5877).
+    // The trap code is kept where the trap carries it: a thread that the end of its process
+    // interrupts (a libcall trap with `HostInterrupt`) must still read as interrupted, or the
+    // caller reports it as a failed thread ("RuntimeError: lib").
     if EXIT_CALLED.load(Ordering::SeqCst) {
-        return (Vec::new(), None);
+        return (Vec::new(), trap_code_without_frame_info(trap));
     }
 
     let info = FRAME_INFO.read().unwrap();
@@ -46,6 +49,18 @@ pub fn get_trace_and_trapcode(trap: &Trap) -> (Vec<FrameInfo>, Option<TrapCode>)
             wasm_trace(&info, None, backtrace),
             Some(TrapCode::UncaughtException),
         ),
+    }
+}
+
+/// The trap code of a trap that carries one, read without the frame info (which may be gone
+/// at exit). A Wasm trap at a code address needs the frame info and gives its signal trap only.
+#[cfg(unix)]
+fn trap_code_without_frame_info(trap: &Trap) -> Option<TrapCode> {
+    match trap {
+        Trap::Lib { trap_code, .. } => Some(*trap_code),
+        Trap::UncaughtException { .. } => Some(TrapCode::UncaughtException),
+        Trap::Wasm { signal_trap, .. } => *signal_trap,
+        Trap::User(_) | Trap::OOM { .. } => None,
     }
 }
 
@@ -88,4 +103,23 @@ fn wasm_trace(
         })
         .filter_map(|pc| info.lookup_frame_info(pc))
         .collect::<Vec<_>>()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// After exit() started, a libcall trap still gives its trap code, so a thread that the end
+    /// of its process interrupts is not reported as a failure. The flag is global; the test sets
+    /// it back.
+    #[test]
+    fn trap_code_survives_exit() {
+        EXIT_CALLED.store(true, Ordering::SeqCst);
+        let (trace, code) = get_trace_and_trapcode(&Trap::lib(TrapCode::HostInterrupt));
+        let (_, unreachable) = get_trace_and_trapcode(&Trap::lib(TrapCode::UnreachableCodeReached));
+        EXIT_CALLED.store(false, Ordering::SeqCst);
+        assert!(trace.is_empty());
+        assert_eq!(code, Some(TrapCode::HostInterrupt));
+        assert_eq!(unreachable, Some(TrapCode::UnreachableCodeReached));
+    }
 }
