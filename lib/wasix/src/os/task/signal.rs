@@ -27,10 +27,12 @@ pub struct WasiSignalInterval {
     pub interval: Duration,
     /// Flag that indicates if the signal should repeat
     pub repeat: bool,
-    /// Which setting of the timer this is. Setting the signal's timer again
-    /// replaces it, and the host task of the replaced one ends at its next
-    /// expiry without raising the signal.
+    /// Which setting of the timer this is. A task that wakes for a timer
+    /// that was set again meanwhile does not raise the signal.
     pub generation: u64,
+    /// The host task waits on the other end. Dropping this (the timer is set
+    /// again, stopped, or its process ends) ends the task at once.
+    pub stop: tokio::sync::oneshot::Sender<()>,
 }
 
 /// The shortest interval a timer runs at: a shorter one is raised to it, so

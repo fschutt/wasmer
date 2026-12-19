@@ -781,6 +781,9 @@ impl WasiProcess {
         let interval = interval.max(MIN_SIGNAL_INTERVAL);
         inner.signal_interval_generation += 1;
         let generation = inner.signal_interval_generation;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        // Replaces the signal's old timer, whose task ends when its `stop`
+        // is dropped here
         inner.signal_intervals.insert(
             signal,
             WasiSignalInterval {
@@ -788,6 +791,7 @@ impl WasiProcess {
                 interval,
                 repeat,
                 generation,
+                stop,
             },
         );
         drop(inner);
@@ -797,11 +801,15 @@ impl WasiProcess {
         let spawned = tasks.task_shared(Box::new(move || {
             Box::pin(async move {
                 loop {
-                    sleeper.sleep_now(interval).await;
-                    let Some(process) = process.upgrade() else {
+                    tokio::select! {
+                        _ = sleeper.sleep_now(interval) => {}
+                        // set again, stopped, or the process ended
+                        _ = &mut stopped => return,
+                    }
+                    let Some(inner) = process.upgrade() else {
                         return;
                     };
-                    if !raise_signal_interval(&process, signal, generation) {
+                    if !raise_signal_interval(&inner, signal, generation) {
                         return;
                     }
                 }
@@ -898,10 +906,12 @@ impl WasiProcess {
         tracing::trace!(%pid, %exit_code, "process-terminate");
         // FIXME: this is wrong, threads might still be running!
         // Need special logic for the main thread.
-        let guard = self.inner.0.lock().unwrap();
+        let mut guard = self.inner.0.lock().unwrap();
         for thread in guard.threads.values() {
             thread.set_status_finished(Ok(exit_code))
         }
+        // stops the host tasks of the interval timers
+        guard.signal_intervals.clear();
     }
 }
 

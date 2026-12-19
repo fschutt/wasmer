@@ -241,6 +241,7 @@ mod tests {
                     interval: Duration::from_millis(1),
                     repeat,
                     generation,
+                    stop: tokio::sync::oneshot::channel().0,
                 },
             );
         };
@@ -266,6 +267,65 @@ mod tests {
         set(4, false);
         assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 4));
         assert_eq!(main.as_thread().pop_signals(), vec![Signal::Sigalrm]);
+        assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
+    }
+
+    /// Setting a timer again, stopping it, and the end of its process each
+    /// end the old host task at once, so a signal has at most one live task.
+    #[cfg(feature = "sys-thread")]
+    #[test]
+    fn a_timer_set_again_stopped_or_ended_leaves_no_old_task_asleep() {
+        use std::time::{Duration, Instant};
+        use wasmer_wasix_types::{
+            types::Signal,
+            wasi::{Errno, ExitCode},
+        };
+
+        use crate::{VirtualTaskManager, runtime::task_manager::tokio::TokioTaskManager};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tasks: Arc<dyn VirtualTaskManager> =
+            Arc::new(TokioTaskManager::new(rt.handle().clone()));
+        // Each live timer task holds one clone of `tasks`
+        let live_tasks_become = |expected: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = Arc::strong_count(&tasks) - 1;
+                if live == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{live} timer tasks alive, expected {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let hour = Some(Duration::from_secs(3600));
+
+        process.signal_interval(Signal::Sigalrm, hour, true, &tasks);
+        live_tasks_become(1);
+        for _ in 0..10 {
+            process.signal_interval(Signal::Sigalrm, hour, true, &tasks);
+        }
+        live_tasks_become(1);
+
+        // another signal's timer has a task of its own
+        process.signal_interval(Signal::Sigvtalrm, hour, true, &tasks);
+        live_tasks_become(2);
+
+        process.signal_interval(Signal::Sigalrm, None, true, &tasks);
+        live_tasks_become(1);
+
+        process.terminate(ExitCode::from(Errno::Success));
+        live_tasks_become(0);
         assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
     }
 

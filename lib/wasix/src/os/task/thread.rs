@@ -607,6 +607,10 @@ impl Drop for WasiThreadHandleProtected {
                 ctrl.set_status_finished(Ok(Errno::Success.into()));
             }
             inner.thread_count -= 1;
+            if inner.threads.is_empty() {
+                // the process has ended: stop its interval timers
+                inner.signal_intervals.clear();
+            }
         }
     }
 }
