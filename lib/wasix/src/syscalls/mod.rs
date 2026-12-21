@@ -1536,36 +1536,16 @@ pub(crate) fn _prepare_wasi(
         *wasi_env.state.args.lock().unwrap() = args;
     }
 
-    // Update the env vars
-    if let Some(envs) = envs {
-        let mut guard = wasi_env.state.envs.lock().unwrap();
-
-        let mut existing_envs = guard
-            .iter()
-            .map(|b| {
-                let string = String::from_utf8_lossy(b);
-                let (key, val) = string.split_once('=').expect("env var is malformed");
-
-                (key.to_string(), val.to_string().as_bytes().to_vec())
-            })
-            .collect::<Vec<_>>();
-
-        for (key, val) in envs {
-            let val = val.as_bytes().to_vec();
-            match existing_envs
-                .iter_mut()
-                .find(|(existing_key, _)| existing_key == &key)
-            {
-                Some((_, existing_val)) => *existing_val = val,
-                None => existing_envs.push((key, val)),
-            }
-        }
-
-        let envs = conv_env_vars(existing_envs);
-
-        *guard = envs;
-
-        drop(guard)
+    // The list is the whole environment of the program, as execve and posix_spawn
+    // define it: a variable that the caller unset stays unset. An empty list keeps
+    // the environment, because system() and execv() of the wasix-libc releases up
+    // to 2026-10-02 pass one and mean "the same as mine".
+    if let Some(envs) = envs.filter(|envs| !envs.is_empty()) {
+        let envs = envs
+            .into_iter()
+            .map(|(key, val)| (key, val.into_bytes()))
+            .collect();
+        *wasi_env.state.envs.lock().unwrap() = conv_env_vars(envs);
     }
 
     if let Some(signals) = signals {
