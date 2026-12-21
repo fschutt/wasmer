@@ -38,7 +38,7 @@ use crate::{
     state::{Stderr, Stdin, Stdout},
 };
 use futures::{Future, future::BoxFuture};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use virtual_fs::{
     ArcFileSystem, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
     SubtreeFileSystem, TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
@@ -2376,6 +2376,17 @@ impl WasiFs {
                 return Ok(None);
             }
 
+            // A program finds its folders by asking for the preopens from fd 3 on, until
+            // one is missing. A child starts with the fds of its parent: with one of them
+            // replaced (`exec 3>&1` in a shell), every program after it finds no file.
+            if let Some(target_fd) = fd_map.get(dst)
+                && !target_fd.is_stdio
+                && target_fd.inode.is_preopened
+            {
+                warn!("Refusing dup2({src}, {dst}) because FD {dst} is pre-opened");
+                return Err(Errno::Notsup);
+            }
+
             let new_fd_entry = Fd {
                 inner: FdInner {
                     offset: fd_entry.inner.offset.clone(),
@@ -3270,11 +3281,11 @@ mod tests {
         assert_eq!(parent_before.inner.fd_flags, parent_after.inner.fd_flags);
     }
 
-    /// A guest's fd 3 is the root preopen, but the engine finds the root
-    /// through `VIRTUAL_ROOT_FD`, so a dup2 onto fd 3 is allowed and leaves
-    /// path lookups from the root working.
+    /// A guest's fd 3 is the root preopen, and a dup2 onto it is refused: the
+    /// programs it starts look for their folders there. The engine finds the
+    /// root through `VIRTUAL_ROOT_FD`, which no guest can replace.
     #[tokio::test]
-    async fn dup2_onto_the_root_preopen_keeps_the_virtual_root() {
+    async fn dup2_onto_a_preopen_is_refused() {
         let store = Store::default();
         let env = WasiEnvBuilder::new("test")
             .engine(store.engine().clone())
@@ -3282,21 +3293,16 @@ mod tests {
             .unwrap();
         let fs = &env.state.fs;
         assert!(VIRTUAL_ROOT_FD > MAX_FD);
-        assert!(fs.get_fd(3).unwrap().inode.is_preopened);
         assert_eq!(fs.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
 
         let child = fs.fork();
-        assert!(child.dup2_for_spawn(__WASI_STDIN_FILENO, 3).is_ok());
-        assert!(child.get_fd(3).unwrap().is_stdio);
-        assert_eq!(child.prestat_fd(3).unwrap_err(), Errno::Badf);
-        assert!(child.get_fd(VIRTUAL_ROOT_FD).unwrap().inode.is_preopened);
-        child
-            .get_inode_at_path(&env.state.inodes, VIRTUAL_ROOT_FD, "/", true)
-            .unwrap();
-
-        assert!(fs.dup2_at(__WASI_STDOUT_FILENO, 3).is_ok());
-        assert!(fs.get_fd(3).unwrap().is_stdio);
-        assert!(fs.get_fd_inode(VIRTUAL_ROOT_FD).unwrap().is_preopened);
+        assert_eq!(child.dup2_for_spawn(__WASI_STDIN_FILENO, 3).unwrap_err(), Errno::Notsup);
+        assert_eq!(fs.dup2_at(__WASI_STDOUT_FILENO, 3).unwrap_err(), Errno::Notsup);
+        for fs in [&child, fs] {
+            assert!(fs.get_fd(3).unwrap().inode.is_preopened);
+            assert!(!fs.get_fd(3).unwrap().is_stdio);
+            assert!(fs.get_fd_inode(VIRTUAL_ROOT_FD).unwrap().is_preopened);
+        }
     }
 
     #[tokio::test]

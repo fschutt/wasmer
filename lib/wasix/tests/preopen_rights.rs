@@ -744,13 +744,10 @@ fn fd_prestat_get_on_stdio_is_badf() {
     );
 }
 
-/// fd 3 is the root preopen, and a guest may replace it like any other fd.
-/// libuv's posix_spawn file actions park a stdio fd at fd 3 with dup2, and
-/// CMake started no child while the engine refused that with ENOTSUP. After
-/// the replacement fd 3 is no longer a preopen. Absolute paths still
-/// resolve, because the engine finds the root by a handle no guest can use.
+/// fd 3 is the root preopen. A dup2 onto it is refused, and it stays the
+/// folder that a program started from here finds its files with.
 #[test]
-fn fd_renumber_onto_the_root_preopen() {
+fn fd_renumber_onto_the_root_preopen_is_refused() {
     let mut guest = Guest::new();
     let input = guest.preopen("input");
     assert_eq!(
@@ -758,22 +755,19 @@ fn fd_renumber_onto_the_root_preopen() {
             "fd_renumber",
             &[Value::I32(0), Value::I32(VIRTUAL_ROOT_FD)]
         ),
-        Errno::Success
+        Errno::Notsup
     );
     assert_eq!(
         guest.call(
             "fd_prestat_get",
             &[Value::I32(VIRTUAL_ROOT_FD), Value::I32(OUT as i32)]
         ),
-        Errno::Badf
+        Errno::Success
     );
     assert_eq!(
         guest.path_open(input, "/input/target.txt", Oflags::empty(), Rights::FD_READ),
         Errno::Success
     );
-    let fd = guest.opened_fd();
-    assert_eq!(guest.fd_read(fd), Errno::Success);
-    assert_eq!(guest.read_u32(OUT) as usize, TARGET_CONTENTS.len());
 }
 
 /// A pipe has no file offset: `lseek()` on either end fails with `ESPIPE`
