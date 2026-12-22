@@ -2562,8 +2562,11 @@ impl WasiFs {
             _ => Cow::Owned(inodes.nameless_key(&name)),
         };
 
-        let st_ino = Inode::from_path(&inode_key);
-        stat.st_ino = st_ino.as_u64();
+        // The file system numbers its files. A file of a package, which is never moved,
+        // and a thing without a file system get the number of their name.
+        if stat.st_ino == 0 {
+            stat.st_ino = Inode::from_path(&inode_key).as_u64();
+        }
 
         inodes.add_inode_val(InodeVal {
             stat: RwLock::new(stat),
@@ -3324,7 +3327,11 @@ impl WasiFs {
                     let wf = wf.read().unwrap();
                     return Ok(Filestat {
                         st_filetype: Filetype::RegularFile,
-                        st_ino: Inode::from_path(path.to_string_lossy().as_ref()).as_u64(),
+                        // as `Metadata::file_id`: a file of a package has no number
+                        st_ino: wf
+                            .lock_key()
+                            .filter(|key| !matches!(key, FileKey::Volume { .. }))
+                            .map_or(0, |key| key.number()),
                         st_size: wf.size(),
                         st_atim: wf.last_accessed(),
                         st_mtim: wf.last_modified(),
@@ -3383,6 +3390,7 @@ impl WasiFs {
             st_atim: md.accessed(),
             st_mtim: md.modified(),
             st_ctim: md.created(),
+            st_ino: md.file_id.unwrap_or(0),
             ..Filestat::default()
         })
     }

@@ -45,6 +45,7 @@ impl Default for DeployOptions {
     fn default() -> Self {
         Self {
             owner: None,
+            file_id: None,
             make_default: true,
             wait: WaitMode::Reachable,
             publish_package: true,

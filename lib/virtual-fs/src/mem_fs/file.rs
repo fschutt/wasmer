@@ -367,6 +367,7 @@ impl VirtualFile for FileHandle {
                         len: src.size(),
                         mode: None,
                         owner: None,
+                        file_id: None,
                     };
 
                     *inode = Node::CustomFile(CustomFileNode {
@@ -402,6 +403,7 @@ impl VirtualFile for FileHandle {
                         len: src.len() as u64,
                         mode: None,
                         owner: None,
+                        file_id: None,
                     };
 
                     *inode = Node::ReadOnlyFile(ReadOnlyFileNode {

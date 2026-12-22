@@ -260,6 +260,7 @@ impl MountFileSystem {
             len: 0,
             mode: None,
             owner: None,
+            file_id: None,
         }
     }
 
@@ -491,6 +492,7 @@ impl MountFileSystem {
         entries.extend(node.child_names.iter().cloned().map(|name| ListedEntry {
             name,
             file_type: FileType::new_dir(),
+            file_id: None,
         }));
 
         Ok(entries)

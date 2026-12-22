@@ -23,6 +23,14 @@ pub struct FileSystem {
 }
 
 impl FileSystem {
+    /// The metadata of `node` with its inode number.
+    fn numbered(&self, inode: Inode, node: &Node) -> Metadata {
+        let mut metadata = node.metadata().clone();
+        let key = crate::FileKey::virtual_file(&self.inner, inode as u64);
+        metadata.file_id = Some(key.number());
+        metadata
+    }
+
     /// Creates a directory with `mode` (already masked), or with no mode.
     fn create_dir_with(&self, path: &Path, mode: Option<u32>) -> Result<()> {
         if crate::FileSystem::read_dir(self, path).is_ok() {
@@ -90,6 +98,7 @@ impl FileSystem {
                         len: 0,
                         mode,
                         owner: None,
+                        file_id: None,
                     }
                 },
             }));
@@ -324,6 +333,7 @@ impl FileSystem {
                         len: 0,
                         mode: None,
                         owner: None,
+                        file_id: None,
                     }
                 },
             }));
@@ -387,6 +397,7 @@ impl FileSystem {
                     len: source.as_os_str().len() as u64,
                     mode: None,
                     owner: None,
+                    file_id: None,
                 }
             },
         }));
@@ -444,15 +455,15 @@ impl crate::FileSystem for FileSystem {
         let children = match inode {
             Some(Node::Directory(DirectoryNode { children, .. })) => children
                 .iter()
-                .filter_map(|inode| guard.storage.get(*inode))
-                .map(|node| DirEntry {
+                .filter_map(|inode| Some((*inode, guard.storage.get(*inode)?)))
+                .map(|(inode, node)| DirEntry {
                     path: {
                         let mut entry_path = path.to_path_buf();
                         entry_path.push(node.name());
 
                         entry_path
                     },
-                    metadata: Ok(node.metadata().clone()),
+                    metadata: Ok(self.numbered(inode, node)),
                 })
                 .collect(),
 
@@ -637,12 +648,10 @@ impl crate::FileSystem for FileSystem {
         // Read lock.
         let guard = self.inner.read().map_err(|_| FsError::Lock)?;
         match guard.inode_of(path)? {
-            InodeResolution::Found(inode) => Ok(guard
-                .storage
-                .get(inode)
-                .ok_or(FsError::UnknownError)?
-                .metadata()
-                .clone()),
+            InodeResolution::Found(inode) => Ok(self.numbered(
+                inode,
+                guard.storage.get(inode).ok_or(FsError::UnknownError)?,
+            )),
             InodeResolution::Redirect(fs, path) => {
                 drop(guard);
                 fs.metadata(path.as_path())
@@ -681,12 +690,10 @@ impl crate::FileSystem for FileSystem {
         // Read lock.
         let guard = self.inner.read().map_err(|_| FsError::Lock)?;
         match guard.inode_of(path)? {
-            InodeResolution::Found(inode) => Ok(guard
-                .storage
-                .get(inode)
-                .ok_or(FsError::UnknownError)?
-                .metadata()
-                .clone()),
+            InodeResolution::Found(inode) => Ok(self.numbered(
+                inode,
+                guard.storage.get(inode).ok_or(FsError::UnknownError)?,
+            )),
             InodeResolution::Redirect(fs, path) => {
                 drop(guard);
                 fs.symlink_metadata(path.as_path())
@@ -862,7 +869,7 @@ impl FileSystemInner {
             }
         }
 
-        // Update the file name, and update the modified time.
+        // Update the file name.
         self.update_node_name(inode, name_of_to)?;
 
         // The parents are different. Let's update them.
@@ -1095,8 +1102,8 @@ impl FileSystemInner {
     pub(super) fn update_node_name(&mut self, inode: Inode, new_name: OsString) -> Result<()> {
         let node = self.storage.get_mut(inode).ok_or(FsError::UnknownError)?;
 
+        // as on Linux, a new name is no change of the file: `mv` keeps its time
         node.set_name(new_name);
-        node.metadata_mut().modified = time();
 
         Ok(())
     }
@@ -1294,6 +1301,7 @@ impl Default for FileSystemInner {
                 len: 0,
                 mode: None,
                 owner: None,
+                file_id: None,
             },
         }));
 
@@ -1890,7 +1898,7 @@ mod test_filesystem {
                         modified,
                         len: 0,
                         mode: None,
-        owner: None,
+        owner: None, file_id: Some(_),
                     }) if accessed == created && created == modified && modified > 0
                 ));
 
@@ -1909,7 +1917,7 @@ mod test_filesystem {
                         modified,
                         len: 0,
                         mode: None,
-        owner: None,
+        owner: None, file_id: Some(_),
                     } if accessed == created && created == modified && modified > 0
                 ));
 
@@ -1927,13 +1935,13 @@ mod test_filesystem {
                                 modified,
                                 len: 0,
                                 mode: None,
-            owner: None,
+            owner: None, file_id: Some(_),
                             }) if
                                 accessed == foo_metadata.accessed &&
                                 created == foo_metadata.created &&
-                                modified > foo_metadata.modified
+                                modified == foo_metadata.modified
                         ),
-            "the modified time is updated when file is renamed",
+            "the modified time stays when a file is renamed",
         );
         assert!(
             matches!(
@@ -1945,7 +1953,7 @@ mod test_filesystem {
                                 modified,
                                 len: 0,
                                 mode: None,
-            owner: None,
+            owner: None, file_id: Some(_),
                             }) if
                                 accessed <= foo_metadata.accessed &&
                                 created <= foo_metadata.created &&
