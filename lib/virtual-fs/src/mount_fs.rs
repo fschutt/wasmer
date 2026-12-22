@@ -251,6 +251,7 @@ impl MountFileSystem {
             mode: None,
             owner: None,
             file_id: None,
+            links: None,
         }
     }
 

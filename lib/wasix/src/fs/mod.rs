@@ -3348,11 +3348,24 @@ impl WasiFs {
     }
 
     pub fn get_stat_for_kind(&self, kind: &Kind) -> Result<Filestat, Errno> {
+        self.stat_and_links(kind).map(|(stat, _)| stat)
+    }
+
+    /// The stat of an inode for a program that asks. Its link count is the one of the
+    /// file system; where that counts none, it is the count of the names in memory.
+    /// (The count in `InodeVal::stat` is of those only: `unlink` deletes at 0.)
+    pub(crate) fn stat_to_tell(&self, inode: &InodeGuard, kind: &Kind) -> Result<Filestat, Errno> {
+        let (mut stat, links) = self.stat_and_links(kind)?;
+        stat.st_nlink = links.unwrap_or_else(|| inode.stat.read().unwrap().st_nlink);
+        Ok(stat)
+    }
+
+    fn stat_and_links(&self, kind: &Kind) -> Result<(Filestat, Option<u64>), Errno> {
         let md = match kind {
             Kind::File { handle, path, .. } => match handle {
                 Some(wf) => {
                     let wf = wf.read().unwrap();
-                    return Ok(Filestat {
+                    let stat = Filestat {
                         st_filetype: Filetype::RegularFile,
                         // as `Metadata::file_id`: a file of a package has no number
                         st_ino: wf
@@ -3365,7 +3378,8 @@ impl WasiFs {
                         st_ctim: wf.created_time(),
 
                         ..Filestat::default()
-                    });
+                    };
+                    return Ok((stat, wf.links()));
                 }
                 None => self
                     .root_fs
@@ -3388,11 +3402,12 @@ impl WasiFs {
                 // The shared /proc view knows no target, so its size is this
                 // process's.
                 if self.proc_self_exe_at(&symlink_path).is_some() {
-                    return Ok(Filestat {
+                    let stat = Filestat {
                         st_filetype: Filetype::SymbolicLink,
                         st_size: relative_path.as_os_str().len() as u64,
                         ..Filestat::default()
-                    });
+                    };
+                    return Ok((stat, None));
                 }
 
                 match self.root_fs.symlink_metadata(&symlink_path) {
@@ -3400,18 +3415,19 @@ impl WasiFs {
                     Err(FsError::EntryNotFound)
                         if self.ephemeral_symlink_at(&symlink_path).is_some() =>
                     {
-                        return Ok(Filestat {
+                        let stat = Filestat {
                             st_filetype: Filetype::SymbolicLink,
                             st_size: relative_path.as_os_str().len() as u64,
                             ..Filestat::default()
-                        });
+                        };
+                        return Ok((stat, None));
                     }
                     Err(err) => return Err(fs_error_into_wasi_err(err)),
                 }
             }
             _ => return Err(Errno::Io),
         };
-        Ok(Filestat {
+        let stat = Filestat {
             st_filetype: virtual_file_type_to_wasi_file_type(md.file_type()),
             st_size: md.len(),
             st_atim: md.accessed(),
@@ -3419,7 +3435,8 @@ impl WasiFs {
             st_ctim: md.created(),
             st_ino: md.file_id.unwrap_or(0),
             ..Filestat::default()
-        })
+        };
+        Ok((stat, md.links))
     }
 
     /// `statfs` of the file system that holds `path`. A path that is gone

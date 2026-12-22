@@ -477,6 +477,10 @@ impl TryInto<Metadata> for std::fs::Metadata {
             mode: mode_of(&self),
             owner: owner_of(&self).map(|(uid, gid)| Owner::Host { uid, gid }),
             file_id: host_lock_key(&self).map(|key| key.number()),
+            #[cfg(unix)]
+            links: Some(link_count(&self)),
+            #[cfg(not(unix))]
+            links: None,
         })
     }
 }
@@ -714,6 +718,11 @@ impl VirtualFile for File {
     #[cfg(target_os = "linux")]
     fn settle_host_file(&self) -> bool {
         writes_pages_back(&self.inner_std) && self.inner_std.sync_all().is_ok()
+    }
+
+    #[cfg(unix)]
+    fn links(&self) -> Option<u64> {
+        self.inner_std.metadata().ok().map(|meta| link_count(&meta))
     }
 
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {

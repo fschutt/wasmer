@@ -53,6 +53,7 @@ impl FileSystem for EmptyFileSystem {
                 mode: None,
                 owner: None,
                 file_id: None,
+                links: None,
             })
         } else {
             Err(FsError::EntryNotFound)

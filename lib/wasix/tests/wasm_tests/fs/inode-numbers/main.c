@@ -45,9 +45,15 @@ int main(void) {
     CHECK(number("b") == a);
     CHECK(number("a") != a);
     CHECK(listed("a") == number("a") && listed("b") == number("b"));
-    if (link("b", "c") == 0) CHECK(number("c") == number("b"));
-    int fd = open("d", O_RDWR | O_CREAT, 0644);
     struct stat st;
+    if (link("b", "c") == 0) {
+      CHECK(number("c") == number("b"));
+      CHECK(!stat("b", &st) && st.st_nlink == 2);
+      CHECK(!stat("c", &st) && st.st_nlink == 2);
+      unlink("c");
+    }
+    CHECK(!stat("b", &st) && st.st_nlink == 1);
+    int fd = open("d", O_RDWR | O_CREAT, 0644);
     fstat(fd, &st);
     CHECK(st.st_ino == number("d"));
     close(fd);
