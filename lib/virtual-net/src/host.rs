@@ -994,7 +994,7 @@ impl VirtualIoSource for LocalTcpStream {
         }
 
         #[cfg(not(target_os = "windows"))]
-        match libc_poll(stream.as_raw_fd(), libc::POLLOUT | libc::POLLHUP) {
+        match poll_now(stream.as_raw_fd(), libc::POLLOUT | libc::POLLHUP) {
             Some(val) if (val & libc::POLLHUP) != 0 => {
                 return Poll::Ready(Ok(0));
             }
@@ -1016,7 +1016,7 @@ impl VirtualIoSource for LocalTcpStream {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn libc_poll(fd: RawFd, events: libc::c_short) -> Option<libc::c_short> {
+pub(crate) fn poll_now(fd: RawFd, events: libc::c_short) -> Option<libc::c_short> {
     let mut fds: [libc::pollfd; 1] = [libc::pollfd {
         fd,
         events,
@@ -1307,7 +1307,7 @@ impl VirtualIoSource for LocalUdpSocket {
         map.add(InterestType::Writable, cx.waker());
 
         #[cfg(not(target_os = "windows"))]
-        match libc_poll(socket.as_raw_fd(), libc::POLLOUT | libc::POLLHUP) {
+        match poll_now(socket.as_raw_fd(), libc::POLLOUT | libc::POLLHUP) {
             Some(val) if (val & libc::POLLHUP) != 0 => {
                 return Poll::Ready(Ok(0));
             }

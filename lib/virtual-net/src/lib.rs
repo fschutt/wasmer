@@ -5,6 +5,8 @@ pub mod client;
 pub mod composite;
 #[cfg(feature = "host-net")]
 pub mod host;
+#[cfg(all(feature = "host-net", unix))]
+pub mod job;
 pub mod loopback;
 pub mod meta;
 pub mod ruleset;

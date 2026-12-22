@@ -12,7 +12,8 @@
 //!
 //! When the door answers 200 the guest has its connection; anything else is a refused connection. The door decides what
 //! the guest may reach, whatever program asks, with or without a setting for a proxy. Everything else is closed: UDP,
-//! ICMP, raw sockets, listening, and the loopback addresses of the machine.
+//! ICMP, raw sockets, and the loopback addresses of the machine. With the loopback of a job (`job.rs`) the guest listens
+//! there and connects to it, and without one that is closed too.
 
 use std::{
     collections::HashMap,
@@ -105,6 +106,8 @@ pub struct ViaNetworking {
     names: Mutex<Names>,
     handle: Handle,
     wait: Duration,
+    #[cfg(unix)]
+    job: Option<crate::job::JobLoopback>,
 }
 
 impl ViaNetworking {
@@ -126,7 +129,38 @@ impl ViaNetworking {
             names: Mutex::new(Names::default()),
             handle: Handle::current(),
             wait: LONGEST_WAIT,
+            #[cfg(unix)]
+            job: None,
         })
+    }
+
+    /// Gives the guest the loopback of its job.
+    #[cfg(unix)]
+    pub fn with_job(mut self, job: crate::job::JobLoopback) -> ViaNetworking {
+        self.job = Some(job);
+        self
+    }
+
+    /// Connects on the loopback of the job. A server that is busy gets the time that the door has.
+    #[cfg(unix)]
+    async fn connect_in_job(
+        &self,
+        job: &crate::job::JobLoopback,
+        peer: SocketAddr,
+    ) -> Result<Box<dyn VirtualTcpSocket + Sync>> {
+        let began = std::time::Instant::now();
+        loop {
+            match job.connect(peer) {
+                Ok(stream) => return Ok(Box::new(stream)),
+                Err(NetworkError::WouldBlock) if began.elapsed() < self.wait => {
+                    // made inside of the runtime: a thread of a guest is not in its context
+                    let pause = async { tokio::time::sleep(Duration::from_millis(5)).await };
+                    let _ = self.handle.spawn(pause).await;
+                }
+                Err(NetworkError::WouldBlock) => return Err(NetworkError::TimedOut),
+                Err(why) => return Err(why),
+            }
+        }
     }
 
     /// What the guest wants to reach, as it stands behind `CONNECT`. `None`: nothing that the door is asked for.
@@ -288,6 +322,13 @@ impl VirtualNetworking for ViaNetworking {
         _addr: SocketAddr,
         peer: SocketAddr,
     ) -> Result<Box<dyn VirtualTcpSocket + Sync>> {
+        #[cfg(unix)]
+        if let Some(job) = &self.job
+            && crate::job::JobLoopback::has(peer.ip())
+            && peer.port() != 0
+        {
+            return self.connect_in_job(job, peer).await;
+        }
         let Some(target) = self.target_of(peer) else {
             tracing::warn!(%peer, "connect_tcp: no address for the door");
             return Err(NetworkError::ConnectionRefused);
@@ -316,6 +357,10 @@ impl VirtualNetworking for ViaNetworking {
         _reuse_port: bool,
         _reuse_addr: bool,
     ) -> Result<Box<dyn VirtualTcpListener + Sync>> {
+        #[cfg(unix)]
+        if let Some(job) = &self.job {
+            return job.bind(addr)?.listen();
+        }
         tracing::warn!(%addr, "listen_tcp: closed");
         Err(NetworkError::PermissionDenied)
     }
@@ -327,6 +372,10 @@ impl VirtualNetworking for ViaNetworking {
         _reuse_port: bool,
         _reuse_addr: bool,
     ) -> Result<Box<dyn VirtualTcpBoundSocket + Sync>> {
+        #[cfg(unix)]
+        if let Some(job) = &self.job {
+            return Ok(Box::new(job.bind(addr)?));
+        }
         tracing::warn!(%addr, "bind_tcp: closed");
         Err(NetworkError::PermissionDenied)
     }
