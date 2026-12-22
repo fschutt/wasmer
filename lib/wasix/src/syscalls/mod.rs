@@ -1153,13 +1153,51 @@ pub(crate) fn parse_delimited_exec_args(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// The variables as the older calls hand them over: one line each. A value can have
+/// lines as well (a function that bash exports, a text in a secret of a job), so a
+/// line that does not start with a name goes on with the value before it.
 pub(crate) fn parse_delimited_env_list(s: &str) -> Result<Vec<(String, String)>, Errno> {
-    let envs = s
-        .split(&['\n', '\r'])
-        .map(|a| a.to_string())
-        .filter(|a| !a.is_empty())
-        .collect::<Vec<_>>();
-    parse_env_entries(envs)
+    let is_name = |name: &str| {
+        !name.is_empty()
+            && !name.contains(|c: char| {
+                c.is_whitespace() || c.is_control() || "\"'`(){}<>;|&$".contains(c)
+            })
+    };
+    let mut entries: Vec<String> = Vec::new();
+    for line in s.strip_suffix('\n').unwrap_or(s).split('\n') {
+        let starts = line.split_once('=').is_some_and(|(name, _)| is_name(name));
+        match entries.last_mut() {
+            Some(value) if !starts => {
+                value.push('\n');
+                value.push_str(line);
+            }
+            None if line.is_empty() => {}
+            _ => entries.push(line.to_string()),
+        }
+    }
+    parse_env_entries(entries)
+}
+
+#[cfg(test)]
+mod env_list_tests {
+    use super::parse_delimited_env_list;
+
+    #[test]
+    fn a_line_without_a_name_belongs_to_the_value_before_it() {
+        let pairs = |s: &str| parse_delimited_env_list(s).unwrap();
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        assert_eq!(pairs(""), []);
+        assert_eq!(pairs("A=1\nB=\n"), [pair("A", "1"), pair("B", "")]);
+        assert_eq!(
+            pairs("BASH_FUNC_f%%=() {  local x=1;\n echo \"a=b\"\n}\nKEY=two\n\nlines\nC=c=d\n"),
+            [
+                pair("BASH_FUNC_f%%", "() {  local x=1;\n echo \"a=b\"\n}"),
+                pair("KEY", "two\n\nlines"),
+                pair("C", "c=d"),
+            ]
+        );
+        assert!(parse_delimited_env_list("no name\nA=1").is_err());
+    }
 }
 
 /// The time of day, as the times of a file have it.
