@@ -79,7 +79,8 @@ pub(crate) fn path_filestat_get_internal(
         .check_path_right(&root_dir, &owner, Rights::PATH_FILESTAT_GET)?;
 
     let st_ino = file_inode.ino().as_u64();
-    let mut stat = if file_inode.is_preopened {
+    // the root has no file system behind it that could answer
+    let mut stat = if matches!(file_inode.read().deref(), Kind::Root { .. }) {
         *file_inode.stat.read().unwrap().deref()
     } else {
         let guard = file_inode.read();
