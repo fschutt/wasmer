@@ -36,9 +36,7 @@ pub fn stack_restore<M: MemorySize>(
     unwind::<M, _>(ctx, move |mut ctx, _, _| {
         // Let the stack (or fail trying!)
         let env = ctx.data();
-        if let Some((mut memory_stack, rewind_stack, store_data)) =
-            env.thread.get_snapshot(snapshot.hash())
-        {
+        if let Some((rewind_stack, store_data)) = env.thread.get_snapshot(snapshot.hash()) {
             let env = ctx.data();
             let memory = unsafe { env.memory_view(&ctx) };
 
