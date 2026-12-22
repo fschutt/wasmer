@@ -276,6 +276,12 @@ impl crate::FileSystem for FileSystem {
             .and_then(TryInto::try_into)
             .map_err(Into::into)
     }
+
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        let path = self.prepare_path(path)?;
+
+        crate::host_statfs::host_statfs(&path).map_err(Into::into)
+    }
 }
 
 fn file_type_of(filetype: std::fs::FileType) -> FileType {
@@ -536,6 +542,10 @@ impl VirtualFile for File {
         self.inner_std
             .set_permissions(fs::Permissions::from_mode(mode & 0o777))
             .map_err(Into::into)
+    }
+
+    fn fs_stats(&self) -> crate::Result<crate::FsStats> {
+        crate::host_statfs::host_fstatfs(&self.inner_std).map_err(Into::into)
     }
 
     fn unlink(&mut self) -> Result<()> {

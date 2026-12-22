@@ -600,6 +600,18 @@ impl crate::FileSystem for FileSystem {
         }
     }
 
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        // Read lock.
+        let guard = self.inner.read().map_err(|_| FsError::Lock)?;
+        match guard.inode_of(path)? {
+            InodeResolution::Found(_) => Ok(guard.stats()),
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.statfs(path.as_path())
+            }
+        }
+    }
+
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata> {
         // Read lock.
         let guard = self.inner.read().map_err(|_| FsError::Lock)?;
@@ -677,6 +689,9 @@ impl fmt::Debug for FileSystem {
 /// The core of the file system. It contains a collection of `Node`s,
 /// indexed by their respective `Inode` in a slab.
 pub(super) struct FileSystemInner {
+    /// The file system id `statfs` reports: random per file system, so it
+    /// tells file systems apart without showing an address of the engine.
+    pub(super) fsid: u64,
     pub(super) storage: Slab<Node>,
     pub(super) backing_offload: Option<OffloadBackingStore>,
     pub(super) limiter: Option<crate::limiter::DynFsMemoryLimiter>,
@@ -796,6 +811,24 @@ impl FileSystemInner {
     }
 
     /// Get the inode associated to a path if it exists.
+    /// `statfs` of this file system, a tmpfs: the bytes its files hold, against the
+    /// limiter's capacity, or else [`TMPFS_DEFAULT_SIZE`](crate::fs_stats::TMPFS_DEFAULT_SIZE).
+    pub(super) fn stats(&self) -> crate::FsStats {
+        let used: u64 = self
+            .storage
+            .iter()
+            .map(|(_, node)| node.metadata())
+            .filter(|m| m.is_file())
+            .map(|m| m.len)
+            .sum();
+        let total = self
+            .limiter
+            .as_ref()
+            .and_then(|l| l.capacity())
+            .unwrap_or(crate::fs_stats::TMPFS_DEFAULT_SIZE);
+        crate::FsStats::memory(crate::fs_stats::fs_type::TMPFS, used, total, self.fsid)
+    }
+
     pub(super) fn inode_of(&self, path: &Path) -> Result<InodeResolution> {
         // SAFETY: The root node always exists, so it's safe to unwrap here.
         let mut node = self.storage.get(ROOT_INODE).unwrap();
@@ -1156,6 +1189,13 @@ impl fmt::Debug for FileSystemInner {
     }
 }
 
+/// A random file system id; 0 only when the host has no random source.
+fn random_fsid() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).ok();
+    u64::from_le_bytes(bytes)
+}
+
 impl Default for FileSystemInner {
     fn default() -> Self {
         let time = time();
@@ -1181,6 +1221,7 @@ impl Default for FileSystemInner {
             storage: slab,
             backing_offload: None,
             limiter: None,
+            fsid: random_fsid(),
         }
     }
 }
@@ -1207,6 +1248,34 @@ mod test_filesystem {
 
     use shared_buffer::OwnedBuffer;
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn statfs_has_a_stable_fsid_a_fixed_size_and_answers_an_unlinked_file() {
+        use crate::{FileSystem as _, VirtualFile as _};
+        let fs = super::FileSystem::default();
+        let a = fs.statfs(Path::new("/")).unwrap();
+        assert_eq!(a.fsid, fs.statfs(Path::new("/")).unwrap().fsid);
+        assert_ne!(
+            a.fsid,
+            super::FileSystem::default()
+                .statfs(Path::new("/"))
+                .unwrap()
+                .fsid
+        );
+        assert_eq!(
+            a.blocks * crate::fs_stats::MEMORY_BLOCK_SIZE,
+            crate::fs_stats::TMPFS_DEFAULT_SIZE
+        );
+
+        let file = fs
+            .new_open_options()
+            .write(true)
+            .create_new(true)
+            .open(Path::new("/gone"))
+            .unwrap();
+        fs.remove_file(Path::new("/gone")).unwrap();
+        assert_eq!(file.fs_stats().unwrap().fsid, a.fsid);
+    }
 
     use crate::{DirEntry, FileSystem as FS, FileType, FsError, mem_fs::*, ops};
 

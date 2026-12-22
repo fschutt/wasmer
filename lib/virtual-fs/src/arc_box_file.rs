@@ -115,6 +115,10 @@ impl VirtualFile for ArcBoxFile {
         let mut inner = self.inner.lock().unwrap();
         inner.set_mode(mode)
     }
+    fn fs_stats(&self) -> crate::Result<crate::FsStats> {
+        let inner = self.inner.lock().unwrap();
+        inner.fs_stats()
+    }
     fn unlink(&mut self) -> crate::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         inner.unlink()

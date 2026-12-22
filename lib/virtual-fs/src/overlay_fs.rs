@@ -612,6 +612,21 @@ where
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
+
+    /// An overlay reports its writable layer (the primary), as Linux's overlayfs
+    /// reports its upper directory, with the overlay type. `path` must exist in
+    /// the overlay; when it lives only in a lower layer, the primary's root
+    /// stands for it.
+    fn statfs(&self, path: &Path) -> crate::Result<crate::FsStats> {
+        self.metadata(path)?;
+        let mut stats = match self.primary.statfs(path) {
+            Ok(stats) => stats,
+            Err(e) if should_continue(e) => self.primary.statfs(Path::new("/"))?,
+            Err(e) => return Err(e),
+        };
+        stats.fs_type = crate::fs_stats::fs_type::OVERLAYFS;
+        Ok(stats)
+    }
 }
 
 impl<P, S> FileOpener for OverlayFileSystem<P, S>

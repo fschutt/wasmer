@@ -92,6 +92,11 @@ where
     fn new_open_options(&self) -> crate::OpenOptions<'_> {
         crate::OpenOptions::new(self)
     }
+
+    #[tracing::instrument(level = "trace", skip(self), err)]
+    fn statfs(&self, path: &std::path::Path) -> crate::Result<crate::FsStats> {
+        self.0.statfs(path)
+    }
 }
 
 impl<F> FileOpener for TraceFileSystem<F>
@@ -151,6 +156,10 @@ impl VirtualFile for TraceFile {
 
     fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
         self.file.set_mode(mode)
+    }
+
+    fn fs_stats(&self) -> crate::Result<crate::FsStats> {
+        self.file.fs_stats()
     }
 
     fn unlink(&mut self) -> crate::Result<()> {
