@@ -1,3 +1,4 @@
+//#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
 // A child sends its waiting parent a signal: `( kill -USR1 $$ )` in a shell.
 // kill(2) names one process. The parent gets the signal while it waits, and no
 // child does.

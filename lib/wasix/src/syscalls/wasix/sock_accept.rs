@@ -26,19 +26,12 @@ pub fn sock_accept<M: MemorySize>(
 
     ctx = wasi_try_ok!(maybe_snapshot::<M>(ctx)?);
 
-    let env = ctx.data();
-    let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-
     let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
 
-    let (fd, _, _) = wasi_try_ok!(sock_accept_internal(
-        env,
-        sock,
-        fd_flags,
-        nonblocking,
-        None
-    )?);
+    let (fd, _, _) = wasi_try_ok!(sock_accept_rerun(&mut ctx, sock, fd_flags, nonblocking)?);
 
+    let env = ctx.data();
+    let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
     wasi_try_mem_ok!(ro_fd.write(&memory, fd));
 
     Ok(Errno::Success)
@@ -67,18 +60,10 @@ pub fn sock_accept_v2<M: MemorySize>(
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
 
-    let env = ctx.data();
-    let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-
     let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
 
-    let (fd, local_addr, peer_addr) = wasi_try_ok!(sock_accept_internal(
-        env,
-        sock,
-        fd_flags,
-        nonblocking,
-        None
-    )?);
+    let (fd, local_addr, peer_addr) =
+        wasi_try_ok!(sock_accept_rerun(&mut ctx, sock, fd_flags, nonblocking)?);
 
     #[cfg(feature = "journal")]
     if ctx.data().enable_journal {
@@ -110,6 +95,22 @@ pub fn sock_accept_v2<M: MemorySize>(
     Ok(Errno::Success)
 }
 
+/// Accepts on `sock`. A signal that ends the wait runs here; the accept goes on with
+/// SA_RESTART and ends with EINTR without it.
+fn sock_accept_rerun(
+    ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+    sock: WasiFd,
+    fd_flags: Fdflags,
+    nonblocking: bool,
+) -> Result<Result<(WasiFd, SocketAddr, SocketAddr), Errno>, WasiError> {
+    loop {
+        match sock_accept_internal(ctx.data(), sock, fd_flags, nonblocking, None)? {
+            Err(Errno::Intr) if rerun_after_signals(ctx)? => continue,
+            res => return Ok(res),
+        }
+    }
+}
+
 pub(crate) fn sock_accept_internal(
     env: &WasiEnv,
     sock: WasiFd,
@@ -121,7 +122,7 @@ pub(crate) fn sock_accept_internal(
     let inodes = &state.inodes;
 
     let tasks = env.tasks().clone();
-    let (child, local_addr, peer_addr, fd_flags) = wasi_try_ok_ok!(__sock_asyncify(
+    let (child, local_addr, peer_addr, fd_flags) = wasi_try_ok_ok!(__sock_asyncify_until_signal(
         env,
         sock,
         Rights::SOCK_ACCEPT,

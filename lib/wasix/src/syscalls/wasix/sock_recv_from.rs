@@ -29,16 +29,24 @@ pub fn sock_recv_from<M: MemorySize>(
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
 
-    sock_recv_from_internal(
-        ctx,
-        sock,
-        ri_data,
-        ri_data_len,
-        ri_flags,
-        ro_data_len,
-        ro_flags,
-        ro_addr,
-    )
+    // A signal that ends the wait runs here; the recv goes on with SA_RESTART and ends
+    // with EINTR without it. An interrupted call has written nothing.
+    loop {
+        let res = sock_recv_from_internal(
+            ctx.as_mut(),
+            sock,
+            ri_data,
+            ri_data_len,
+            ri_flags,
+            ro_data_len,
+            ro_flags,
+            ro_addr,
+        )?;
+        if res == Errno::Intr && rerun_after_signals(&mut ctx)? {
+            continue;
+        }
+        return Ok(res);
+    }
 }
 
 pub(super) fn sock_recv_from_internal<M: MemorySize>(
@@ -70,7 +78,7 @@ pub(super) fn sock_recv_from_internal<M: MemorySize>(
         if max_size <= 10240 {
             let mut buf: [MaybeUninit<u8>; 10240] = unsafe { MaybeUninit::uninit().assume_init() };
             let writer = &mut buf[..max_size];
-            let (amt, peer) = wasi_try_ok!(__sock_asyncify(
+            let (amt, peer) = wasi_try_ok!(__sock_asyncify_until_signal(
                 env,
                 sock,
                 Rights::SOCK_RECV_FROM,
@@ -102,7 +110,7 @@ pub(super) fn sock_recv_from_internal<M: MemorySize>(
                 (amt, peer)
             }
         } else {
-            let (data, peer) = wasi_try_ok!(__sock_asyncify(
+            let (data, peer) = wasi_try_ok!(__sock_asyncify_until_signal(
                 env,
                 sock,
                 Rights::SOCK_RECV_FROM,
