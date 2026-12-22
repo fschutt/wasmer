@@ -575,9 +575,7 @@ impl WasiFsRoot {
                 c,
                 std::path::Component::RootDir | std::path::Component::CurDir
             )
-        }) && self
-            .proc_path(Path::new(proc_mounts::PROC_DIR))
-            .is_some()
+        }) && self.proc_path(Path::new(proc_mounts::PROC_DIR)).is_some()
     }
 
     fn proc_node(&self, path: &Path) -> Option<virtual_fs::Result<proc_mounts::ProcNode>> {
