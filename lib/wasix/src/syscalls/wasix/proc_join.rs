@@ -46,7 +46,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
     // This lambda will look at what we wrote in the status variable
     // and use this to determine the return code sent back to the caller
     let ret_result = {
-        move |ctx: FunctionEnvMut<'_, WasiEnv>, status: JoinStatusResult| {
+        move |mut ctx: FunctionEnvMut<'_, WasiEnv>, status: JoinStatusResult| {
             let mut ret = Errno::Success;
 
             let view = unsafe { ctx.data().memory_view(&ctx) };
@@ -80,6 +80,9 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                 }
             };
             wasi_try_mem_ok!(status_ptr.write(&view, status));
+            // What the child sent before it ended has arrived: the handler has run
+            // when the program learns of the end, as on Linux.
+            WasiEnv::process_signals_and_exit(&mut ctx)?;
             Ok(ret)
         }
     };
