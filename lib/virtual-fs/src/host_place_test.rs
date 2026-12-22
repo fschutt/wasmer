@@ -26,6 +26,9 @@ fn beside_a_secret() -> (TempDir, host_fs::FileSystem) {
     std::os::unix::fs::symlink(top.path().join("outside"), volume.join("absolute")).unwrap();
     std::os::unix::fs::symlink(volume.join("folder"), volume.join("folder/host")).unwrap();
     let fs = host_fs::FileSystem::new(Handle::current(), &volume).unwrap();
+    // else the engine would go on with paths that anybody can bend
+    let place = crate::host_place::Volume::new(&volume.canonicalize().unwrap());
+    assert!(place.is_confined());
     (top, fs)
 }
 
