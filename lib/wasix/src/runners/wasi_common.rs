@@ -1100,6 +1100,7 @@ mod tests {
                         .unwrap_or(0),
                     len: contents.len() as u64,
                     file_id: directory_contents[0].metadata.as_ref().unwrap().file_id,
+                    links: directory_contents[0].metadata.as_ref().unwrap().links,
                     mode: {
                         #[cfg(unix)]
                         {

@@ -541,6 +541,11 @@ pub trait VirtualFile:
         false
     }
 
+    /// How many names the file has now, as [`Metadata::links`].
+    fn links(&self) -> Option<u64> {
+        None
+    }
+
     /// Change the size of the file, if the `new_size` is greater than the current size
     /// the extra bytes will be allocated and zeroed
     fn set_len(&mut self, new_size: u64) -> Result<()>;
@@ -931,6 +936,8 @@ pub struct Metadata {
     /// with one number for one file (`cp`, `mv`, `diff`). `None`: the backend has none, and
     /// no file of it is ever moved (packages).
     pub file_id: Option<u64>,
+    /// How many names the file has, when the backend counts them.
+    pub links: Option<u64>,
 }
 
 /// Who owns a file, in the id space the backend has it in.

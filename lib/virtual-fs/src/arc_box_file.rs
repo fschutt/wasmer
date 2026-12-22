@@ -115,6 +115,10 @@ impl VirtualFile for ArcBoxFile {
         let mut inner = self.inner.lock().unwrap();
         inner.set_mode(mode)
     }
+    fn links(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        inner.links()
+    }
     fn set_append(&mut self, on: bool) -> bool {
         let mut inner = self.inner.lock().unwrap();
         inner.set_append(on)

@@ -87,8 +87,9 @@ pub(crate) fn stat_of_fd(state: &WasiState, fd: WasiFd) -> Result<Filestat, Errn
                 ..
             }
         )
-        && let Ok(now) = state.fs.get_stat_for_kind(kind.deref())
+        && let Ok(now) = state.fs.stat_to_tell(&fd_entry.inode, kind.deref())
     {
+        stat.st_nlink = now.st_nlink;
         stat.st_size = now.st_size;
         stat.st_atim = now.st_atim;
         stat.st_mtim = now.st_mtim;
