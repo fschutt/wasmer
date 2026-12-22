@@ -146,6 +146,7 @@ pub fn spawn_exec_module(
                         let wasi_state = ctx.data(store).state.clone();
                         Box::pin(async move {
                             wasi_state.fs.close_cloexec_fds().await;
+                            wasi_state.fs.seat_folders();
                         })
                     },
                 )),
