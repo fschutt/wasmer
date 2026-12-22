@@ -11,7 +11,7 @@ pub fn stack_checkpoint<M: MemorySize>(
     ret_val: WasmPtr<Longsize, M>,
 ) -> Result<Errno, WasiError> {
     // If we were just restored then we need to return the value instead
-    if let Some(val) = unsafe { handle_rewind::<M, Longsize>(&mut ctx) } {
+    if let Some(val) = unsafe { handle_rewind::<M, Longsize>(&mut ctx) }? {
         let env = ctx.data();
         let memory = unsafe { env.memory_view(&ctx) };
         wasi_try_mem_ok!(ret_val.write(&memory, val));

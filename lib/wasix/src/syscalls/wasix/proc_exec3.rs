@@ -34,7 +34,7 @@ pub fn proc_exec3<M: MemorySize>(
     WasiEnv::do_pending_operations(&mut ctx)?;
 
     // If we were just restored the stack then we were woken after a deep sleep
-    if let Some(exit_code) = unsafe { handle_rewind::<M, i32>(&mut ctx) } {
+    if let Some(exit_code) = unsafe { handle_rewind::<M, i32>(&mut ctx) }? {
         // We should never get here as the process will be terminated
         // in the `WasiEnv::do_pending_operations()` call
         let exit_code = ExitCode::from_native(exit_code);

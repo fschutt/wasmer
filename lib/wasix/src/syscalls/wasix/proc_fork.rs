@@ -43,7 +43,7 @@ pub fn proc_fork<M: MemorySize>(
     }
 
     // If we were just restored then we need to return the value instead
-    if let Some(result) = unsafe { handle_rewind::<M, ForkResult>(&mut ctx) } {
+    if let Some(result) = unsafe { handle_rewind::<M, ForkResult>(&mut ctx) }? {
         if result.pid == 0 {
             trace!("handle_rewind - i am child (ret={})", result.ret);
         } else {
