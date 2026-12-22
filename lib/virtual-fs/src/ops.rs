@@ -62,7 +62,11 @@ where
         }
     }
 
-    fs.create_dir(path)
+    match fs.create_dir(path) {
+        // Somebody else made it since the look above.
+        Err(FsError::AlreadyExists) if is_dir(fs, path) => Ok(()),
+        result => result,
+    }
 }
 
 static WHITEOUT_PREFIX: &str = ".wh.";

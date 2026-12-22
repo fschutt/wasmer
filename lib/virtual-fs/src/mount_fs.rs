@@ -187,20 +187,10 @@ impl MountFileSystem {
 
         self.back_synthetic_parents(&path);
         match self.resolve_mount(path) {
-            Some(resolved) => {
-                let result = match mode {
-                    Some(mode) => resolved.fs.create_dir_mode(&resolved.delegated_path, mode),
-                    None => resolved.fs.create_dir(&resolved.delegated_path),
-                };
-
-                if let Err(error) = result
-                    && error == FsError::AlreadyExists
-                {
-                    return Ok(());
-                }
-
-                result
-            }
+            Some(resolved) => match mode {
+                Some(mode) => resolved.fs.create_dir_mode(&resolved.delegated_path, mode),
+                None => resolved.fs.create_dir(&resolved.delegated_path),
+            },
             None => Err(FsError::EntryNotFound),
         }
     }
@@ -1913,6 +1903,10 @@ mod tests {
             .unwrap();
         assert_eq!(fs.create_dir(Path::new("/usr/local")), Ok(()));
         assert_eq!(fs.create_dir(Path::new("/usr/local/bin")), Ok(()));
+        assert_eq!(
+            fs.create_dir(Path::new("/usr/local/bin")),
+            Err(FsError::AlreadyExists)
+        );
         assert_eq!(fs.create_dir(Path::new("/usr/bin")), Ok(()));
 
         assert!(root.metadata(Path::new("/usr/x")).unwrap().is_file());
@@ -2151,6 +2145,8 @@ mod tests {
         ] {
             let mut listed = fs.list_dir(Path::new(path)).unwrap();
             listed.sort_by(|a, b| a.name.cmp(&b.name));
+            // A listing may leave the number out.
+            listed.iter_mut().for_each(|entry| entry.file_id = None);
             let mut read: Vec<ListedEntry> = fs
                 .read_dir(Path::new(path))
                 .unwrap()
@@ -2159,6 +2155,7 @@ mod tests {
                     ListedEntry {
                         name: entry.file_name(),
                         file_type: entry.file_type().unwrap(),
+                        file_id: None,
                     }
                 })
                 .collect();
