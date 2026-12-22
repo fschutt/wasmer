@@ -567,6 +567,13 @@ impl VirtualFile for WasiStateFileGuard {
         }
     }
 
+    fn sync(&mut self, data_only: bool) -> virtual_fs::Result<()> {
+        match self.lock_write().as_mut() {
+            Some(file) => file.sync(data_only),
+            None => Ok(()),
+        }
+    }
+
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {
         let mut guard = self.lock_write();
         if let Some(file) = guard.as_mut() {

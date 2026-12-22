@@ -600,6 +600,13 @@ pub trait VirtualFile:
         None
     }
 
+    /// Make what was written to the file outlast a loss of power (`fsync`), or
+    /// only its bytes and its size (`fdatasync`). The caller has flushed the
+    /// file. A file without a disk behind it has nothing to do.
+    fn sync(&mut self, _data_only: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Writes to this file using an mmap offset and reference
     /// (this method only works for mmap optimized file systems)
     fn write_from_mmap(&mut self, _offset: u64, _len: u64) -> std::io::Result<()> {

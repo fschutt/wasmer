@@ -155,6 +155,10 @@ impl VirtualFile for ReadOnlyFile {
         self.0.settle_host_file()
     }
 
+    fn sync(&mut self, data_only: bool) -> Result<()> {
+        self.0.sync(data_only)
+    }
+
     fn set_len(&mut self, _new_size: u64) -> Result<()> {
         Err(FsError::PermissionDenied)
     }

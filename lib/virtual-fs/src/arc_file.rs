@@ -159,6 +159,10 @@ where
         let inner = self.inner.lock().unwrap();
         inner.get_special_fd()
     }
+    fn sync(&mut self, data_only: bool) -> crate::Result<()> {
+        self.inner.lock().unwrap().sync(data_only)
+    }
+
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut inner = self.inner.lock().unwrap();
         let inner = Pin::new(inner.as_mut());

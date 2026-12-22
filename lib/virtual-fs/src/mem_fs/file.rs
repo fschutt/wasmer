@@ -585,6 +585,18 @@ impl VirtualFile for FileHandle {
         Ok(())
     }
 
+    fn sync(&mut self, data_only: bool) -> Result<()> {
+        let fs = self.filesystem.inner.read().map_err(|_| FsError::Lock)?;
+        match fs.storage.get(self.inode) {
+            Some(Node::CustomFile(node)) => node.file.lock().unwrap().sync(data_only),
+            Some(Node::ArcFile(_)) => {
+                drop(fs);
+                self.lazy_load_arc_file_mut()?.sync(data_only)
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn as_owned_buffer(&self) -> Option<OwnedBuffer> {
         let fs = self.filesystem.inner.read().ok()?;
 
