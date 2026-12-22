@@ -1,4 +1,5 @@
 //#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
+//#MappedDirectory: $temp:/host
 //#ExpectedStdout: file: shared writes reach the file
 //#ExpectedStdout: file: pwrite is seen through the mapping
 //#ExpectedStdout: file: a fork child shares the shared mapping
