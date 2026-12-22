@@ -66,6 +66,7 @@ mod trace_fs;
 #[cfg(feature = "webc-fs")]
 mod webc_volume_fs;
 
+pub mod full_file;
 pub mod limiter;
 
 pub use arc_box_file::*;
@@ -80,6 +81,7 @@ pub use empty_fs::*;
 pub use file_key::FileKey;
 pub use filesystems::FileSystems;
 pub use fs_stats::FsStats;
+pub use full_file::*;
 pub use mount_fs::*;
 pub use null_file::*;
 pub use overlay_fs::OverlayFileSystem;
@@ -789,8 +791,9 @@ impl From<io::Error> for FsError {
             io::ErrorKind::UnexpectedEof => FsError::UnexpectedEof,
             io::ErrorKind::WouldBlock => FsError::WouldBlock,
             io::ErrorKind::WriteZero => FsError::WriteZero,
-            // NOTE: Add this once the "io_error_more" Rust feature is stabilized
-            // io::ErrorKind::StorageFull => FsError::StorageFull,
+            io::ErrorKind::StorageFull => FsError::StorageFull,
+            io::ErrorKind::DirectoryNotEmpty => FsError::DirectoryNotEmpty,
+            io::ErrorKind::NotADirectory => FsError::BaseNotDirectory,
             io::ErrorKind::Other => FsError::IOError,
             // if the following triggers, a new error type was added to this non-exhaustive enum
             _ => FsError::UnknownError,
@@ -820,17 +823,15 @@ impl From<FsError> for io::Error {
             FsError::WouldBlock => io::ErrorKind::WouldBlock,
             FsError::WriteZero => io::ErrorKind::WriteZero,
             FsError::IOError => io::ErrorKind::Other,
-            FsError::BaseNotDirectory => io::ErrorKind::Other,
+            FsError::BaseNotDirectory => io::ErrorKind::NotADirectory,
             FsError::NotAFile => io::ErrorKind::Other,
             FsError::InvalidFd => io::ErrorKind::Other,
             FsError::Lock => io::ErrorKind::Other,
             FsError::NoDevice => io::ErrorKind::Other,
-            FsError::DirectoryNotEmpty => io::ErrorKind::Other,
+            FsError::DirectoryNotEmpty => io::ErrorKind::DirectoryNotEmpty,
             FsError::UnknownError => io::ErrorKind::Other,
-            FsError::StorageFull => io::ErrorKind::Other,
+            FsError::StorageFull => io::ErrorKind::StorageFull,
             FsError::Unsupported => io::ErrorKind::Unsupported,
-            // NOTE: Add this once the "io_error_more" Rust feature is stabilized
-            // FsError::StorageFull => io::ErrorKind::StorageFull,
         };
         kind.into()
     }

@@ -370,6 +370,13 @@ impl From<std::io::Error> for Errno {
             ErrorKind::Other => Errno::Io,
             ErrorKind::UnexpectedEof => Errno::Io,
             ErrorKind::Unsupported => Errno::Notsup,
+            ErrorKind::StorageFull => Errno::Nospc,
+            ErrorKind::QuotaExceeded => Errno::Dquot,
+            ErrorKind::FileTooLarge => Errno::Fbig,
+            ErrorKind::ReadOnlyFilesystem => Errno::Rofs,
+            ErrorKind::IsADirectory => Errno::Isdir,
+            ErrorKind::NotADirectory => Errno::Notdir,
+            ErrorKind::DirectoryNotEmpty => Errno::Notempty,
             _ => Errno::Io,
         }
     }

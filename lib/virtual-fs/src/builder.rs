@@ -1,5 +1,5 @@
 use crate::random_file::RandomFile;
-use crate::{FileSystem, MountFileSystem, VirtualFile};
+use crate::{FileSystem, FileType, FullFile, MountFileSystem, VirtualFile};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -113,9 +113,12 @@ impl RootFileSystemBuilder {
             }
         }
         if self.add_wasmer_command {
-            let _ = tmp
-                .new_open_options_ext()
-                .insert_device_file(PathBuf::from("/bin/wasmer"), Box::<NullFile>::default());
+            let _ = tmp.new_open_options_ext().insert_custom_file(
+                PathBuf::from("/bin/wasmer"),
+                Box::<NullFile>::default(),
+                FileType::new_file(),
+                None,
+            );
         }
         if self.default_dev_files {
             let _ = tmp
@@ -124,6 +127,9 @@ impl RootFileSystemBuilder {
             let _ = tmp
                 .new_open_options_ext()
                 .insert_device_file(PathBuf::from("/dev/zero"), Box::<ZeroFile>::default());
+            let _ = tmp
+                .new_open_options_ext()
+                .insert_device_file(PathBuf::from("/dev/full"), Box::<FullFile>::default());
             let _ = tmp
                 .new_open_options_ext()
                 .insert_device_file(PathBuf::from("/dev/urandom"), Box::<RandomFile>::default());

@@ -83,14 +83,19 @@ pub(crate) fn fd_seek_internal(
                 let offset = offset.unsigned_abs();
 
                 // A seek to before the start fails and leaves the cursor where it is.
-                wasi_try_ok_ok!(
-                    fd_offset
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |at| {
-                            at.checked_sub(offset)
-                        })
-                        .map(|at| at - offset)
-                        .map_err(|_| Errno::Inval)
-                )
+                let mut at = fd_offset.load(Ordering::Acquire);
+                loop {
+                    let to = wasi_try_ok_ok!(at.checked_sub(offset).ok_or(Errno::Inval));
+                    match fd_offset.compare_exchange_weak(
+                        at,
+                        to,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break to,
+                        Err(now) => at = now,
+                    }
+                }
             } else {
                 fd_offset.load(Ordering::Acquire)
             }
