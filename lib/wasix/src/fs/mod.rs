@@ -4132,6 +4132,8 @@ mod tests {
         let store = Store::default();
         let env = WasiEnvBuilder::new("test")
             .engine(store.engine().clone())
+            .preopen_dir("/")
+            .unwrap()
             .build()
             .unwrap();
         let fs = &env.state.fs;
