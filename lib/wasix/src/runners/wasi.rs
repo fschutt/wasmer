@@ -25,6 +25,8 @@ use super::wasi_common::{
 #[derive(Debug, Default, Clone)]
 pub struct WasiRunner {
     wasi: CommonWasiOptions,
+    /// The guest path of the program (`/proc/self/exe`).
+    exe_path: Option<String>,
     stdin: Option<ArcBoxFile>,
     stdout: Option<ArcBoxFile>,
     stderr: Option<ArcBoxFile>,
@@ -137,6 +139,14 @@ impl WasiRunner {
     /// Override the directory the WASIX instance will start in.
     pub fn with_current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
         self.wasi.current_dir = Some(dir.into());
+        self
+    }
+
+    /// The guest path of the program, which `/proc/self/exe` links to. For a
+    /// package command, [`Runner::run_command`] uses `/bin/<command>` when
+    /// none is set; a module run with [`Self::run_wasm`] has none by default.
+    pub fn with_exe_path(&mut self, path: impl Into<String>) -> &mut Self {
+        self.exe_path = Some(path.into());
         self
     }
 
@@ -297,6 +307,9 @@ impl WasiRunner {
         root_fs: Option<crate::fs::WasiFsRoot>,
     ) -> Result<WasiEnvBuilder, anyhow::Error> {
         let mut builder = WasiEnvBuilder::new(program_name);
+        if let Some(exe_path) = &self.exe_path {
+            builder.set_exe_path(exe_path.clone());
+        }
 
         match runtime_or_engine {
             RuntimeOrEngine::Runtime(runtime) => {
@@ -443,6 +456,16 @@ impl WasiRunner {
         }
     }
 
+    /// argv[0] and the `/proc/self/exe` target of a package command: its file
+    /// `/bin/<command>`, unless the package names an argv[0] (`exec_name`) or
+    /// the runner was given an exe path.
+    fn command_program_paths(&self, command_name: &str, wasi: &Wasi) -> (String, String) {
+        let bin_path = format!("/bin/{command_name}");
+        let argv0 = wasi.exec_name.clone().unwrap_or_else(|| bin_path.clone());
+        let exe_path = self.exe_path.clone().unwrap_or(bin_path);
+        (argv0, exe_path)
+    }
+
     pub fn run_command(
         &mut self,
         command_name: &str,
@@ -462,11 +485,8 @@ impl WasiRunner {
             .annotation("wasi")?
             .unwrap_or_else(|| Wasi::new(command_name));
 
-        let exec_name = if let Some(exec_name) = wasi.exec_name.as_ref() {
-            exec_name
-        } else {
-            command_name
-        };
+        let (exec_name, exe_path) = self.command_program_paths(command_name, &wasi);
+        let exec_name = exec_name.as_str();
 
         #[allow(unused_mut)]
         let mut builder = self
@@ -478,6 +498,7 @@ impl WasiRunner {
                 None,
             )
             .context("Unable to prepare the WASI environment")?;
+        builder.set_exe_path(exe_path);
 
         #[cfg(feature = "journal")]
         {
@@ -604,6 +625,30 @@ fn wasi_runtime_error_to_owned(err: &WasiRuntimeError) -> WasiRuntimeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_runs_as_its_file_in_bin() {
+        let mut runner = WasiRunner::new();
+        let plain = Wasi::new("python");
+        assert_eq!(
+            runner.command_program_paths("python", &plain),
+            ("/bin/python".to_string(), "/bin/python".to_string())
+        );
+
+        // A package that names its argv[0] keeps it; the link stays the file.
+        let mut named = Wasi::new("python");
+        named.exec_name = Some("python3".to_string());
+        assert_eq!(
+            runner.command_program_paths("python", &named),
+            ("python3".to_string(), "/bin/python".to_string())
+        );
+
+        runner.with_exe_path("/opt/python/bin/python3");
+        assert_eq!(
+            runner.command_program_paths("python", &plain).1,
+            "/opt/python/bin/python3"
+        );
+    }
 
     #[test]
     fn send_and_sync() {

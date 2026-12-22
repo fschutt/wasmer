@@ -110,15 +110,7 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     /// folder does not cost a call per entry. The default reads the folder with
     /// [`FileSystem::read_dir`].
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
-        self.read_dir(path)?
-            .map(|entry| {
-                let entry = entry?;
-                Ok(ListedEntry {
-                    name: entry.file_name(),
-                    file_type: entry.file_type()?,
-                })
-            })
-            .collect()
+        listed(self.read_dir(path)?)
     }
     fn create_dir(&self, path: &Path) -> Result<()>;
     fn create_symlink(&self, _source: &Path, _target: &Path) -> Result<()> {
@@ -743,6 +735,19 @@ impl ReadDir {
 pub struct ListedEntry {
     pub name: OsString,
     pub file_type: FileType,
+}
+
+/// The names and the types of the entries that [`FileSystem::read_dir`] gave.
+pub fn listed(entries: ReadDir) -> Result<Vec<ListedEntry>> {
+    entries
+        .map(|entry| {
+            let entry = entry?;
+            Ok(ListedEntry {
+                name: entry.file_name(),
+                file_type: entry.file_type()?,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

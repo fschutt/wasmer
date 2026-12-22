@@ -68,6 +68,8 @@ pub struct WasiEnvBuilder {
     pub(super) stderr: Option<Box<dyn VirtualFile + Send + Sync + 'static>>,
     pub(super) stdin: Option<Box<dyn VirtualFile + Send + Sync + 'static>>,
     pub(super) fs: Option<WasiFsRoot>,
+    /// The guest path of the program, the target of `/proc/self/exe`.
+    pub(super) exe_path: Option<String>,
     pub(super) engine: Option<Engine>,
     pub(super) runtime: Option<Arc<dyn crate::Runtime + Send + Sync + 'static>>,
     pub(super) tty: Option<Arc<dyn TtyBridge + Send + Sync + 'static>>,
@@ -730,6 +732,19 @@ impl WasiEnvBuilder {
         self
     }
 
+    /// Sets the guest path of the program, which `/proc/self/exe` links to.
+    /// Without one, `/proc/self/exe` does not resolve (ENOENT), as for a
+    /// process that runs no program file.
+    pub fn set_exe_path(&mut self, path: impl Into<String>) {
+        self.exe_path = Some(path.into());
+    }
+
+    /// See [`Self::set_exe_path`].
+    pub fn exe_path(mut self, path: impl Into<String>) -> Self {
+        self.set_exe_path(path);
+        self
+    }
+
     /// Overwrite the default WASI `stdout`, if you want to hold on to the
     /// original `stdout` use [`WasiFs::swap_file`] after building.
     pub fn stdout(mut self, new_file: Box<dyn VirtualFile + Send + Sync + 'static>) -> Self {
@@ -977,6 +992,10 @@ impl WasiEnvBuilder {
                 fs_backing,
             )
             .map_err(WasiStateCreationError::WasiFsCreationError)?;
+
+            if let Some(exe_path) = self.exe_path.take() {
+                wasi_fs.set_exe_path(exe_path);
+            }
 
             // set up the file system, overriding base files and calling the setup function
             wasi_fs
