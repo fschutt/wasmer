@@ -55,6 +55,9 @@
 //!
 //! `IgnoreMacOS:{bool}` ignores the configuration on macOS hosts when true.
 //!
+//! `BlockingSleep:{bool}` runs the program with the `enable_blocking_sleep`
+//! threading capability when true.
+//!
 //! `MinimalLibc:{version}` ignores the configuration when the selected sysroot
 //! version is older than the given minimal libc version.
 //!
@@ -265,6 +268,7 @@ struct Config {
     skipped_engines: Vec<(Engine, String)>,
     unix_only: bool,
     ignore_macos: bool,
+    blocking_sleep: bool,
     mapped_directories: Vec<MappedDirectory>,
     current_directory: Option<String>,
     prefilled_files: Vec<(PathBuf, String)>,
@@ -310,6 +314,7 @@ impl Config {
             skipped_engines: Vec::new(),
             unix_only: false,
             ignore_macos: false,
+            blocking_sleep: false,
             mapped_directories: Vec::new(),
             current_directory: None,
             prefilled_files: Vec::new(),
@@ -562,6 +567,7 @@ fn process_directive(
         }
         "UnixOnly" => config.unix_only = arg.parse::<bool>()?,
         "IgnoreMacOS" => config.ignore_macos = arg.parse::<bool>()?,
+        "BlockingSleep" => config.blocking_sleep = arg.parse::<bool>()?,
         "MinimalLibc" => {
             ensure!(!arg.is_empty(), "MinimalLibc version must not be empty");
             config.minimal_libc = Some(arg.to_owned());
@@ -1238,6 +1244,9 @@ fn run_integration_test(config: Config) -> Result<libtest_mimic::Completion> {
             configure_mapped_directories(runner, &config, &mut extra_temporary_folders)?;
             if let Some(current_directory) = &config.current_directory {
                 runner.with_current_dir(current_directory.clone());
+            }
+            if config.blocking_sleep {
+                runner.capabilities_mut().threading.enable_blocking_sleep = true;
             }
             Ok(())
         },

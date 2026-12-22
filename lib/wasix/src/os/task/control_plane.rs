@@ -306,6 +306,142 @@ mod tests {
         assert_eq!(process.active_threads(), 0);
     }
 
+    /// An interval timer that expires raises its signal in the process's own
+    /// threads while it is the timer that was set last; a one-shot timer ends
+    /// after one signal, and a timer of a process without threads ends.
+    #[test]
+    fn an_expired_interval_timer_signals_the_threads_of_its_process() {
+        use std::time::Duration;
+        use wasmer_wasix_types::types::Signal;
+
+        use crate::os::task::{process::raise_signal_interval, signal::WasiSignalInterval};
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let set = |generation: u64, repeat: bool| {
+            process.inner.0.lock().unwrap().signal_intervals.insert(
+                Signal::Sigalrm,
+                WasiSignalInterval {
+                    signal: Signal::Sigalrm,
+                    interval: Duration::from_millis(1),
+                    repeat,
+                    generation,
+                    stop: tokio::sync::oneshot::channel().0,
+                },
+            );
+        };
+
+        // no threads: the timer ends without a signal
+        set(1, true);
+        assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 1));
+        assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
+
+        let main = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        set(2, true);
+        assert!(raise_signal_interval(&process.inner, Signal::Sigalrm, 2));
+        assert_eq!(main.as_thread().pop_signals(), vec![Signal::Sigalrm]);
+
+        // set again: the task of generation 2 ends without a signal
+        set(3, true);
+        assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 2));
+        assert!(main.as_thread().pop_signals().is_empty());
+
+        // a one-shot timer raises once and is gone
+        set(4, false);
+        assert!(!raise_signal_interval(&process.inner, Signal::Sigalrm, 4));
+        assert_eq!(main.as_thread().pop_signals(), vec![Signal::Sigalrm]);
+        assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
+    }
+
+    /// A timer that wakes late keeps its rate: the next tick is due one
+    /// interval after the last due time, and ticks it fell behind on by more
+    /// than one period are skipped, not fired in a burst.
+    #[test]
+    fn a_late_timer_keeps_its_rate_and_skips_missed_ticks() {
+        use crate::os::task::signal::next_signal_tick;
+
+        let (start, interval) = (1_000, 10);
+        // on time, or late by less than one period: the next tick
+        assert_eq!(next_signal_tick(start, interval, 1, 1_010), 2);
+        assert_eq!(next_signal_tick(start, interval, 1, 1_019), 2);
+        assert_eq!(next_signal_tick(start, interval, 7, 1_075), 8);
+        // tick 2 (due at 1_020) is already past: skip to tick 3
+        assert_eq!(next_signal_tick(start, interval, 1, 1_020), 3);
+        // 3.5 periods behind: ticks 2 to 4 are skipped, tick 5 is next
+        assert_eq!(next_signal_tick(start, interval, 1, 1_045), 5);
+        // the tick that comes back is always still ahead of `now`
+        for now in 1_010..1_200 {
+            let next = next_signal_tick(start, interval, 1, now);
+            assert!(start + next * interval > now);
+            assert!(next == 2 || start + (next - 1) * interval <= now);
+        }
+    }
+
+    /// Setting a timer again, stopping it, and the end of its process each
+    /// end the old host task at once, so a signal has at most one live task.
+    #[cfg(feature = "sys-thread")]
+    #[test]
+    fn a_timer_set_again_stopped_or_ended_leaves_no_old_task_asleep() {
+        use std::time::{Duration, Instant};
+        use wasmer_wasix_types::{
+            types::Signal,
+            wasi::{Errno, ExitCode},
+        };
+
+        use crate::{VirtualTaskManager, runtime::task_manager::tokio::TokioTaskManager};
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tasks: Arc<dyn VirtualTaskManager> =
+            Arc::new(TokioTaskManager::new(rt.handle().clone()));
+        // Each live timer task holds one clone of `tasks`
+        let live_tasks_become = |expected: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = Arc::strong_count(&tasks) - 1;
+                if live == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{live} timer tasks alive, expected {expected}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let hour = Some(Duration::from_secs(3600));
+
+        process.signal_interval(Signal::Sigalrm, hour, true, &tasks);
+        live_tasks_become(1);
+        for _ in 0..10 {
+            process.signal_interval(Signal::Sigalrm, hour, true, &tasks);
+        }
+        live_tasks_become(1);
+
+        // another signal's timer has a task of its own
+        process.signal_interval(Signal::Sigvtalrm, hour, true, &tasks);
+        live_tasks_become(2);
+
+        process.signal_interval(Signal::Sigalrm, None, true, &tasks);
+        live_tasks_become(1);
+
+        process.terminate(ExitCode::from(Errno::Success));
+        live_tasks_become(0);
+        assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {
