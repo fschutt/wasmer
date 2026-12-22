@@ -28,7 +28,7 @@ pub fn sock_send<M: MemorySize>(
     WasiEnv::do_pending_operations(&mut ctx)?;
 
     let env = ctx.data();
-    let fd_entry = wasi_try_ok!(env.state.fs.get_fd(fd));
+    let mut fd_entry = wasi_try_ok!(env.state.fs.get_fd(fd));
     let enable_journal = env.enable_journal;
     let guard = fd_entry.inode.read();
     // Some guests route socket-like wakeups through pipe-backed fds.
@@ -36,6 +36,9 @@ pub fn sock_send<M: MemorySize>(
     drop(guard);
 
     let bytes_written = if use_write {
+        if (si_flags & __WASI_SOCK_SEND_INPUT_DONT_WAIT) != 0 {
+            fd_entry.inner.flags |= Fdflags::NONBLOCK;
+        }
         wasi_try_ok!(fd_write_internal::<M>(
             &mut ctx,
             fd,

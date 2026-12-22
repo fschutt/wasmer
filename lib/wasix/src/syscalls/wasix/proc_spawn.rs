@@ -1,4 +1,4 @@
-use virtual_fs::Pipe;
+use virtual_fs::{PIPE_CAPACITY, Pipe};
 use virtual_mio::block_on;
 use wasmer_wasix_types::wasi::ProcessHandles;
 
@@ -159,7 +159,7 @@ pub fn proc_spawn_internal(
          -> Result<OptionFd, Errno> {
             match mode {
                 WasiStdioMode::Piped => {
-                    let (tx, rx) = Pipe::new().split();
+                    let (tx, rx) = Pipe::with_capacity(PIPE_CAPACITY).split();
                     let read_inode = child_state.fs.create_inode_with_default_stat(
                         child_inodes,
                         Kind::PipeRx { rx },

@@ -138,12 +138,16 @@ impl EpollFd {
 #[derive(Debug)]
 pub struct EpollJoinGuard {
     inode: InodeWeakGuard,
+    /// Tells the handler of this subscription from the others on the same pipe: the
+    /// address of its state, which the handler keeps alive.
+    key: usize,
 }
 
 impl EpollJoinGuard {
-    fn new(inode: &InodeGuard) -> Self {
+    fn new(inode: &InodeGuard, sub_state: &Arc<EpollSubState>) -> Self {
         Self {
             inode: inode.downgrade(),
+            key: Arc::as_ptr(sub_state) as usize,
         }
     }
 
@@ -168,12 +172,11 @@ impl EpollJoinGuard {
                 inner.set_interest_handler(handler);
             }
             Kind::DuplexPipe { pipe } => {
-                handler.push_interest(write_readiness(pipe.is_write_closed()));
-                pipe.set_interest_handler(handler);
+                pipe.tx().set_interest_handler(self.key, handler.clone());
+                pipe.rx().set_interest_handler(self.key, handler);
             }
-            Kind::PipeRx { rx } => rx.set_interest_handler(handler),
-            // This end takes no handler: it can be written until the other end is closed.
-            Kind::PipeTx { tx } => handler.push_interest(write_readiness(tx.is_write_closed())),
+            Kind::PipeRx { rx } => rx.set_interest_handler(self.key, handler),
+            Kind::PipeTx { tx } => tx.set_interest_handler(self.key, handler),
             _ => {}
         }
         Ok(())
@@ -183,15 +186,6 @@ impl EpollJoinGuard {
         self.inode
             .upgrade()
             .is_none_or(|inode| inode.handle_count() == 0)
-    }
-}
-
-/// What the write end of a pipe tells: it takes all, until nobody can read it.
-fn write_readiness(closed: bool) -> InterestType {
-    if closed {
-        InterestType::Error
-    } else {
-        InterestType::Writable
     }
 }
 
@@ -209,8 +203,12 @@ impl Drop for EpollJoinGuard {
         match kind.deref() {
             Kind::Socket { socket } => socket.inner.protected.write().unwrap().remove_handler(),
             Kind::EventNotifications { inner } => drop(inner.remove_interest_handler()),
-            Kind::DuplexPipe { pipe } => drop(pipe.remove_interest_handler()),
-            Kind::PipeRx { rx } => drop(rx.remove_interest_handler()),
+            Kind::DuplexPipe { pipe } => {
+                drop(pipe.tx().remove_interest_handler(self.key));
+                drop(pipe.rx().remove_interest_handler(self.key));
+            }
+            Kind::PipeRx { rx } => drop(rx.remove_interest_handler(self.key)),
+            Kind::PipeTx { tx } => drop(tx.remove_interest_handler(self.key)),
             _ => {}
         }
     }
@@ -560,7 +558,7 @@ pub(crate) fn drain_ready_events(
     ret
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct EpollHandler {
     /// Watched fd associated with the subscription.
     fd: WasiFd,
@@ -655,8 +653,8 @@ pub(crate) fn register_epoll_handler(
         // Intentionally ignored, epoll doesn't work with files
         return Ok(None);
     }
+    let join = EpollJoinGuard::new(&state.fs.get_fd(event.fd())?.inode, &sub_state);
     let handler = EpollHandler::new(event.fd(), epoll_state, sub_state);
-    let join = EpollJoinGuard::new(&state.fs.get_fd(event.fd())?.inode);
     join.install(handler, false)?;
     Ok(Some(join))
 }
@@ -701,7 +699,7 @@ mod tests {
     use super::*;
     use crate::fs::{InodeVal, WasiInodes};
     use std::{io::Write, sync::RwLock};
-    use virtual_fs::{Pipe, PipeTx};
+    use virtual_fs::{PIPE_CAPACITY, Pipe, PipeTx};
 
     fn test_epoll_event_ctl(fd: WasiFd) -> EpollEventCtl {
         EpollEventCtl {
@@ -748,17 +746,22 @@ mod tests {
         ))
     }
 
-    /// The two ends of a pipe as files.
-    fn test_pipe() -> (WasiInodes, PipeTx, InodeGuard) {
-        let inodes = WasiInodes::new();
-        let (tx, rx) = Pipe::new().split();
-        let rx = inodes.add_inode_val(InodeVal {
+    fn test_file(inodes: &WasiInodes, kind: Kind) -> InodeGuard {
+        let file = inodes.add_inode_val(InodeVal {
             stat: RwLock::default(),
             is_preopened: false,
             name: RwLock::new("pipe".into()),
-            kind: RwLock::new(Kind::PipeRx { rx }),
+            kind: RwLock::new(kind),
         });
-        rx.acquire_handle();
+        file.acquire_handle();
+        file
+    }
+
+    /// The two ends of a pipe, the one to read as a file.
+    fn test_pipe() -> (WasiInodes, PipeTx, InodeGuard) {
+        let inodes = WasiInodes::new();
+        let (tx, rx) = Pipe::new().split();
+        let rx = test_file(&inodes, Kind::PipeRx { rx });
         (inodes, tx, rx)
     }
 
@@ -770,7 +773,7 @@ mod tests {
             ..test_epoll_event_ctl(5)
         };
         let (_, sub) = epoll_state.prepare_add(5, &event).unwrap();
-        let join = EpollJoinGuard::new(file);
+        let join = EpollJoinGuard::new(file, &sub);
         let handler = EpollHandler::new(5, epoll_state.clone(), sub.clone());
         join.install(handler, false).unwrap();
         sub.add_join(join);
@@ -832,6 +835,50 @@ mod tests {
         }
     }
 
+    /// Two programs with one stdout watch it both.
+    #[test]
+    fn the_write_end_is_told_when_a_full_pipe_has_room_and_when_the_reader_goes() {
+        type Reader = Box<dyn FnMut(&mut [u8]) -> Option<usize>>;
+        const OUT: EpollType = EpollType::EPOLLOUT;
+        let none = EpollType::empty();
+        let inodes = WasiInodes::new();
+
+        let (tx, mut rx) = Pipe::with_capacity(PIPE_CAPACITY).split();
+        let (near, mut far) = Pipe::channel_with_capacity(PIPE_CAPACITY);
+        let of_a_pipe: Reader = Box::new(move |buf| rx.try_read(buf));
+        let of_a_socket: Reader = Box::new(move |buf| far.try_read(buf));
+        for (mut tx, kind, mut read, end) in [
+            (
+                tx.clone(),
+                Kind::PipeTx { tx },
+                of_a_pipe,
+                OUT | EpollType::EPOLLERR,
+            ),
+            (
+                near.tx().clone(),
+                Kind::DuplexPipe { pipe: near },
+                of_a_socket,
+                OUT | EpollType::EPOLLERR | EpollType::EPOLLHUP,
+            ),
+        ] {
+            let file = test_file(&inodes, kind);
+            let level = test_watch(OUT, &file);
+            let edge = test_watch(OUT | EpollType::EPOLLET, &file);
+            assert_eq!((level(), level()), (OUT, OUT));
+            assert_eq!((edge(), edge()), (OUT, none));
+
+            assert_eq!(tx.write(&[0; PIPE_CAPACITY]).unwrap(), PIPE_CAPACITY);
+            assert_eq!((level(), edge()), (none, none));
+            assert_eq!(read(&mut [0; PIPE_CAPACITY]), Some(PIPE_CAPACITY));
+            assert_eq!((level(), level()), (OUT, OUT));
+            assert_eq!((edge(), edge()), (OUT, none));
+
+            drop(read);
+            assert_eq!((level(), level()), (end, end));
+            assert_eq!((edge(), edge()), (end, none));
+        }
+    }
+
     /// The number of a closed file can be watched again for another file, and a
     /// subscription keeps no file open.
     #[test]
@@ -840,7 +887,7 @@ mod tests {
         let event = test_epoll_event_ctl(5);
         let (_, sub) = epoll_state.prepare_add(5, &event).unwrap();
         let (_inodes, tx, file) = test_pipe();
-        sub.add_join(EpollJoinGuard::new(&file));
+        sub.add_join(EpollJoinGuard::new(&file, &sub));
         assert_eq!(epoll_state.prepare_add(5, &event).err(), Some(Errno::Exist));
         assert!(!tx.is_write_closed());
         file.drop_one_handle();
@@ -1056,7 +1103,7 @@ mod tests {
         epoll_state.insert_subscription(55, sub.clone());
 
         let (_inodes, _tx, rx) = test_pipe();
-        sub.add_join(EpollJoinGuard::new(&rx));
+        sub.add_join(EpollJoinGuard::new(&rx, &sub));
 
         let leaked_ref = sub.clone();
         assert_eq!(leaked_ref.joins.lock().unwrap().len(), 1);
