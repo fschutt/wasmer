@@ -85,7 +85,8 @@ async fn a_port_belongs_to_one_guest_until_it_ends() {
     let (one, two) = (folder.guest(), folder.guest());
     let bound = one.bind(at("127.0.0.1:80")).unwrap();
     // taken, and nobody listens yet
-    assert_eq!(two.connect(at("127.0.0.1:80")).unwrap_err(), NetworkError::ConnectionRefused);
+    let early = if cfg!(target_os = "macos") { NetworkError::WouldBlock } else { NetworkError::ConnectionRefused };
+    assert_eq!(two.connect(at("127.0.0.1:80")).unwrap_err(), early);
     assert_eq!(two.bind(at("127.0.0.1:80")).unwrap_err(), NetworkError::AddressInUse);
     drop(bound);
     two.bind(at("127.0.0.1:80")).unwrap();

@@ -65,6 +65,20 @@ use super::{
     capabilities::{self, PkgCapabilityCache},
 };
 
+/// Ends the guest when the folder of its job is gone: a server would wait for ever for a job that was killed.
+#[cfg(unix)]
+fn ends_with(folder: PathBuf) -> Result<()> {
+    let watch = move || {
+        while folder.is_dir() {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        eprintln!("--net-loopback: the folder of the job is gone, so the guest ends");
+        std::process::exit(1);
+    };
+    std::thread::Builder::new().name("job-loopback".to_string()).spawn(watch).context("--net-loopback")?;
+    Ok(())
+}
+
 /// The network of `--net-via`.
 fn network_via(door: std::net::SocketAddr, job: Option<&Path>) -> Result<via::ViaNetworking> {
     let auth = match std::env::var(NET_VIA_AUTH_VAR) {
@@ -84,6 +98,8 @@ fn network_via(door: std::net::SocketAddr, job: Option<&Path>) -> Result<via::Vi
     let Some(folder) = job else {
         return Ok(network);
     };
+    #[cfg(unix)]
+    ends_with(folder.to_path_buf())?;
     #[cfg(unix)]
     return Ok(network.with_job(
         virtual_net::job::JobLoopback::new(folder).context("--net-loopback")?,
@@ -215,7 +231,7 @@ pub struct Wasi {
     /// socket in it, and 127.0.0.1 and [::1] of the others lead there.
     ///
     /// The folder is there already, belongs to this user and is closed for every other one (mode 0700). Nothing of it is a
-    /// port of the machine.
+    /// port of the machine. When it is removed the guest ends.
     #[clap(
         long = "net-loopback",
         name = "FOLDER",

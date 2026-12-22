@@ -140,6 +140,14 @@ impl JobLoopback {
                     return Ok(JobStream::new(self.0.selector.clone(), stream, own, SocketAddr::new(local(peer.ip()), peer.port())));
                 }
                 Err(why) if why.kind() == io::ErrorKind::WouldBlock => last = NetworkError::WouldBlock,
+                // a Mac refuses when too many wait, where Linux says that one more has to wait
+                Err(why)
+                    if cfg!(target_os = "macos")
+                        && why.kind() == io::ErrorKind::ConnectionRefused
+                        && Kept::is_held(&self.path(ip, peer.port())) =>
+                {
+                    last = NetworkError::WouldBlock;
+                }
                 Err(why) if matches!(why.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {}
                 Err(why) => return Err(io_err_into_net_error(why)),
             }
@@ -182,15 +190,27 @@ struct Kept {
 }
 
 impl Kept {
-    /// Makes a socket at the path. One that a guest left when it ended has no lock any more, and goes.
-    fn bind(path: PathBuf) -> io::Result<(socket2::Socket, Kept)> {
+    fn lock_of(path: &Path) -> PathBuf {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push("~");
+        path.with_file_name(name)
+    }
+
+    /// Whether the guest that took the port is alive.
+    fn is_held(path: &Path) -> bool {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(Kept::lock_of(path))
+            .is_ok_and(|lock| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    /// Makes a socket at the path. One that a guest left when it ended has no lock any more, and goes.
+    fn bind(path: PathBuf) -> io::Result<(socket2::Socket, Kept)> {
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path.with_file_name(name))?;
+            .open(Kept::lock_of(&path))?;
         match lock.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(io::ErrorKind::AddrInUse.into()),
@@ -460,7 +480,11 @@ impl VirtualTcpSocket for JobStream {
     }
 
     fn shutdown(&mut self, how: Shutdown) -> Result<()> {
-        self.stream.shutdown(how).map_err(io_err_into_net_error)
+        match self.stream.shutdown(how) {
+            // the other side has gone already: a Mac says so, and TCP does not
+            Err(why) if why.kind() == io::ErrorKind::NotConnected => Ok(()),
+            done => done.map_err(io_err_into_net_error),
+        }
     }
 
     fn is_closed(&self) -> bool {
