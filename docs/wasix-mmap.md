@@ -108,7 +108,8 @@ Errors:
   a fork child maps the same file. With `MAP_PRIVATE`, writes stay in the
   process and a fork child gets a copy. A shared mapping of a descriptor
   opened read-only is readable only. The mapping may reach past the end of
-  the file.
+  the file: a private one reads as zero there; in a shared one the pages
+  that the file does not reach fault (4 KiB pages on most hosts).
 * **A file that shrinks under a mapping.** Pages past the new end of the
   file fault. Wasm code that touches one traps, which ends that process
   only. A syscall that reads or writes one (a `write` from such a buffer,

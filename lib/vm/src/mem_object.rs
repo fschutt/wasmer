@@ -138,6 +138,7 @@ impl MemObject {
     /// The device and inode of the object: the same for every descriptor of
     /// one file.
     #[cfg(unix)]
+    #[allow(trivial_numeric_casts, reason = "`dev_t` is an i32 on macOS")]
     pub fn identity(&self) -> std::io::Result<(u64, u64)> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(self.raw_fd(), &mut st) } != 0 {

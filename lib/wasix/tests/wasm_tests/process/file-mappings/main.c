@@ -6,7 +6,9 @@
 //#ExpectedStdout: file: syscalls on truncated pages give EFAULT
 //#ExpectedStdout: file: wasm code on a truncated page traps, the parent lives
 //#ExpectedStdout: engine file: private mapping is a copy
-//#ExpectedStdout: engine file: shared read-only copy; writable is refused
+//#ExpectedStdout: engine file: shared by mapping, descriptor and fork child
+//#ExpectedStdout: named object: opened apart, one memory, one set of waiters
+//#ExpectedStdout: named object: the mapping outlives the name
 //#ExpectedStdout: errors: ok
 //#SkipEngine:V8:memory objects need the sys backend
 //#UnixOnly:true
@@ -17,11 +19,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <semaphore.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <wasi/api.h>
 
@@ -164,15 +168,69 @@ static void engine_files(void) {
         "engine file: private mapping is a copy");
   wx_munmap(p, PAGE);
 
-  unsigned char* s = map(fd, PAGE, PROT_R, M_SHARED, 0);
-  void* q = NULL;
-  int ok = s[5] == 'v';
-  ok &= wx_mmap(NULL, PAGE, PROT_RW, M_SHARED, (uint32_t)fd, 0, &q) == __WASI_ERRNO_NODEV;
-  ok &= wx_mprotect(s, PAGE, PROT_RW) == __WASI_ERRNO_ACCES;
-  ok &= wx_mprotect(s, PAGE, PROT_R) == 0;
-  check(ok, "engine file: shared read-only copy; writable is refused");
+  // Shared: the mapping, the descriptor and a fork child see one file.
+  unsigned char* s = map(fd, PAGE, PROT_RW, M_SHARED, 0);
+  s[0] = 'x';
+  unsigned char y = 'y';
+  int ok = at(fd, 0) == 'x' && pwrite(fd, &y, 1, 1) == 1 && s[1] == 'y' && s[999] == 'v';
+  pid_t pid = fork();
+  if (pid == 0) {
+    s[2] = 'z';
+    _exit(0);
+  }
+  ok &= wait_child(pid) == 0 && s[2] == 'z' && at(fd, 2) == 'z';
+  check(ok, "engine file: shared by mapping, descriptor and fork child");
   wx_munmap(s, PAGE);
   close(fd);
+}
+
+struct post {
+  sem_t to_child, to_parent;
+  int value;
+};
+
+// What shm_open does: a file in /dev/shm. Two processes open it apart, so
+// each has an object of its own for it; they share the bytes and the waiters.
+static struct post* open_post(int flags) {
+  int fd = open("/dev/shm/file-mappings", flags, 0600);
+  if (fd < 0 || ((flags & O_CREAT) && ftruncate(fd, PAGE) != 0)) {
+    printf("cannot open the shared object: %s\n", strerror(errno));
+    exit(2);
+  }
+  struct post* p = (struct post*)map(fd, PAGE, PROT_RW, M_SHARED, 0);
+  close(fd);
+  return p;
+}
+
+static int down(sem_t* s) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  ts.tv_sec += 10;
+  return sem_timedwait(s, &ts);
+}
+
+static void named_object(void) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    usleep(200000); // the parent makes the object after the fork
+    struct post* c = open_post(O_RDWR);
+    if (down(&c->to_child) != 0 || c->value != 41) _exit(1);
+    c->value = 42;
+    sem_post(&c->to_parent);
+    _exit(0);
+  }
+  struct post* p = open_post(O_RDWR | O_CREAT | O_EXCL);
+  sem_init(&p->to_child, 1, 0);
+  sem_init(&p->to_parent, 1, 0);
+  usleep(500000); // the child waits by now
+  p->value = 41;
+  sem_post(&p->to_child);
+  int ok = down(&p->to_parent) == 0 && p->value == 42;
+  check(wait_child(pid) == 0 && ok, "named object: opened apart, one memory, one set of waiters");
+  unlink("/dev/shm/file-mappings");
+  check(p->value == 42 && open("/dev/shm/file-mappings", O_RDWR) < 0,
+        "named object: the mapping outlives the name");
+  wx_munmap(p, PAGE);
 }
 
 static void errors(const char* dir) {
@@ -202,6 +260,7 @@ int main(int argc, char** argv) {
   const char* dir = argc > 1 ? argv[1] : "/host";
   host_files(dir);
   engine_files();
+  named_object();
   errors(dir);
   return failures == 0 ? 0 : 1;
 }

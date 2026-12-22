@@ -214,6 +214,26 @@ fn file_object(
     Ok(copied.map(|()| (object, MapSource::Snapshot)))
 }
 
+/// How much of a private mapping of `len` bytes maps the file: the host
+/// pages that hold bytes of it. The rest are zero pages: the end of the last
+/// page of the guest reads as zero, also where the host's pages are smaller.
+fn private_file_len(size: u64, offset: u64, len: u64) -> u64 {
+    let page = host_page();
+    size.saturating_sub(offset)
+        .div_ceil(page)
+        .saturating_mul(page)
+        .min(len)
+}
+
+fn host_page() -> u64 {
+    #[cfg(unix)]
+    // SAFETY: `sysconf` only reads.
+    if let Ok(page @ 1..) = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) {
+        return page;
+    }
+    MAP_PAGE
+}
+
 /// The bytes of an open file as an object of the host, and whether this
 /// descriptor may change them; `None` when the host cannot hold them.
 #[cfg(unix)]
@@ -411,17 +431,27 @@ pub fn mmap<M: MemorySize>(
         Err(errno) => return Ok(errno),
     };
     let mapped = match (&file, req.kind) {
-        (Some((object, _)), kind) => memory.map_object(
+        (Some((object, _)), MapKind::Shared) => memory.map_object(
             &mut store,
             start,
             req.len,
             object,
             offset,
-            match kind {
-                MapKind::Shared => ObjectSharing::Shared,
-                MapKind::Private => ObjectSharing::Private,
-            },
+            ObjectSharing::Shared,
         ),
+        (Some((object, _)), MapKind::Private) => {
+            match private_file_len(object.len(), offset, req.len) {
+                0 => Ok(()),
+                len => memory.map_object(
+                    &mut store,
+                    start,
+                    len,
+                    object,
+                    offset,
+                    ObjectSharing::Private,
+                ),
+            }
+        }
         (None, MapKind::Shared) => memory.map_new_shared(&mut store, start, req.len),
         (None, MapKind::Private) => Ok(()),
     };
