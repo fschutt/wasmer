@@ -189,6 +189,22 @@ pub(crate) fn read_ip_port<M: MemorySize>(
     })
 }
 
+/// Writes an AF_UNIX address: the family only. The name itself is too long for
+/// `__wasi_addr_port_t`; `sock_addr_local_path`/`sock_addr_peer_path` report it.
+pub(crate) fn write_unix_family<M: MemorySize>(
+    memory: &MemoryView,
+    ptr: WasmPtr<__wasi_addr_port_t, M>,
+) -> Result<(), Errno> {
+    let addr = __wasi_addr_port_t {
+        tag: Addressfamily::Unix,
+        _padding: 0,
+        u: __wasi_addr_port_u { octs: [0; 18] },
+    };
+    ptr.deref(memory)
+        .write(addr)
+        .map_err(crate::mem_error_to_wasi)
+}
+
 #[allow(dead_code)]
 pub(crate) fn write_ip_port<M: MemorySize>(
     memory: &MemoryView,
