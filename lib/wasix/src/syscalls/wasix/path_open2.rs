@@ -330,6 +330,18 @@ fn path_open_internal_with_symlink_depth(
         state
             .fs
             .get_owned_inode_at_path(inodes, effective_dirfd, path, follow_symlinks);
+    // A name that leads to a file which is deleted meanwhile is free again.
+    let maybe_owned_inode = match maybe_owned_inode {
+        Ok((inode, _))
+            if o_flags.contains(Oflags::CREATE)
+                && state
+                    .fs
+                    .forget_if_deleted(inodes, effective_dirfd, path, &inode) =>
+        {
+            Err(Errno::Noent)
+        }
+        found => found,
+    };
     // A file that doesn't exist yet belongs to the preopen owning its parent.
     // With no owner there is nothing to authorize against, so fail closed.
     // The create branch reuses this parent, so it creates exactly where it
