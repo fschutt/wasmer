@@ -20,7 +20,7 @@ pub fn proc_signal(
     let result = if (pid as i32) <= 0 {
         Errno::Success
     } else if let Some(process) = ctx.data().control_plane.get_process(pid.into()) {
-        process.signal_process(sig);
+        process.signal_own_threads(sig);
         Errno::Success
     } else {
         Errno::Srch
