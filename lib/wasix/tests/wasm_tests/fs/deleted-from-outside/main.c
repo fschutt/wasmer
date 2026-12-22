@@ -57,6 +57,17 @@ int main(void) {
   check("size", !fstat(fd, &st) && st.st_size == 3);
   check("end", lseek(fd, 0, SEEK_END) == 3);
   close(fd);
+  // also at a new open, and when another file takes the name
+  fd = open("/a/data", O_RDONLY);
+  check("size of a new open", !fstat(fd, &st) && st.st_size == 3);
+  close(fd);
+  by = open("/b/new", O_WRONLY | O_CREAT, 0644);
+  check("write", write(by, "longer", 6) == 6);
+  close(by);
+  check("rename", !rename("/b/new", "/b/data"));
+  fd = open("/a/data", O_RDONLY);
+  check("size of the file in its place", !fstat(fd, &st) && st.st_size == 6);
+  close(fd);
   unlink("/a/data");
   if (bad) return 1;
   printf("ok");
