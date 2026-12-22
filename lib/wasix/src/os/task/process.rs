@@ -961,66 +961,58 @@ impl WasiProcess {
         futures::future::join_all(waits).await.into_iter().next()
     }
 
-    /// Waits for any of the children to finished
-    pub async fn join_any_child(&mut self) -> Result<Option<(WasiProcessId, ExitCode)>, Errno> {
-        let _guard = WasiProcessWait::new(self);
-        let children: Vec<_> = {
-            let inner = self.inner.0.lock().unwrap();
-            inner.children.clone()
-        };
-        if children.is_empty() {
+    /// Takes the child `pid`, which ended with `result`, off the list and gives
+    /// its exit code. A child is told once: `ECHILD` when it is none (any more).
+    pub(crate) fn reap(
+        &self,
+        pid: WasiProcessId,
+        result: Result<ExitCode, Arc<WasiRuntimeError>>,
+    ) -> Result<ExitCode, Errno> {
+        let mut inner = self.lock();
+        let before = inner.children.len();
+        inner.children.retain(|child| child.pid != pid);
+        if inner.children.len() == before {
             return Err(Errno::Child);
         }
+        Ok(result.unwrap_or_else(|e| e.as_exit_code().unwrap_or_else(|| Errno::Canceled.into())))
+    }
 
-        let mut waits = Vec::new();
-        for child in children {
-            if let Some(process) = self.compute.must_upgrade().get_process(child.pid) {
-                let inner = self.inner.clone();
-                waits.push(async move {
-                    let join = process.join().await;
-                    let mut inner = inner.0.lock().unwrap();
-                    inner.children.retain(|a| a.pid != child.pid);
-                    (child, join)
+    /// Waits until any of the children has ended.
+    pub async fn join_any_child(&mut self) -> Result<Option<(WasiProcessId, ExitCode)>, Errno> {
+        let _guard = WasiProcessWait::new(self);
+        loop {
+            let children = self.lock().children.clone();
+            if children.is_empty() {
+                return Err(Errno::Child);
+            }
+            let waits = children.into_iter().map(|child| {
+                Box::pin(async move {
+                    let result = child.join().await;
+                    (child.pid, result)
                 })
+            });
+            let ((pid, result), ..) = futures::future::select_all(waits).await;
+            // Another thread of the process may have been told already.
+            if let Ok(code) = self.reap(pid, result) {
+                return Ok(Some((pid, code)));
             }
         }
-        let (child, res) = futures::future::select_all(waits.into_iter().map(Box::pin))
-            .await
-            .0;
-
-        let code =
-            res.unwrap_or_else(|e| e.as_exit_code().unwrap_or_else(|| Errno::Canceled.into()));
-
-        Ok(Some((child.pid, code)))
     }
 
     /// Joins a child that has finished already, without waiting
     /// (`waitpid(-1, WNOHANG)`): `Ok(None)` when every child still runs,
     /// `Err(Errno::Child)` when there are no children.
     pub fn try_join_any_child(&self) -> Result<Option<(WasiProcessId, ExitCode)>, Errno> {
-        let children: Vec<_> = {
-            let inner = self.inner.0.lock().unwrap();
-            inner.children.clone()
-        };
+        let children = self.lock().children.clone();
         if children.is_empty() {
             return Err(Errno::Child);
         }
         for child in children {
-            let Some(process) = self.compute.must_upgrade().get_process(child.pid) else {
-                continue;
-            };
-            let Some(res) = process.try_join() else {
-                continue;
-            };
-            let mut inner = self.inner.0.lock().unwrap();
-            // Another thread may have joined it meanwhile.
-            if !inner.children.iter().any(|a| a.pid == child.pid) {
-                continue;
+            if let Some(result) = child.try_join()
+                && let Ok(code) = self.reap(child.pid, result)
+            {
+                return Ok(Some((child.pid, code)));
             }
-            inner.children.retain(|a| a.pid != child.pid);
-            let code =
-                res.unwrap_or_else(|e| e.as_exit_code().unwrap_or_else(|| Errno::Canceled.into()));
-            return Ok(Some((child.pid, code)));
         }
         Ok(None)
     }

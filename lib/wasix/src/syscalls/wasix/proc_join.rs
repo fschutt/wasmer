@@ -5,11 +5,10 @@ use wasmer::FromToNativeWasmType;
 use wasmer_wasix_types::wasi::{JoinFlags, JoinStatus, JoinStatusType, JoinStatusUnion, OptionPid};
 
 use super::*;
-use crate::{WasiProcess, syscalls::*};
+use crate::syscalls::*;
 
 #[derive(Serialize, Deserialize)]
 enum JoinStatusResult {
-    Nothing,
     /// WNOHANG and no child has changed state: the pid reads as `Some(0)`, which waitpid
     /// returns as 0 with every libc (one that maps the status `Nothing` to 0, and one
     /// that returns the pid as it reads it).
@@ -52,10 +51,6 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
 
             let view = unsafe { ctx.data().memory_view(&ctx) };
             let status = match status {
-                JoinStatusResult::Nothing => JoinStatus {
-                    tag: JoinStatusType::Nothing,
-                    u: JoinStatusUnion { nothing: 0 },
-                },
                 JoinStatusResult::Running => {
                     let option_pid = OptionPid {
                         tag: OptionTag::Some,
@@ -178,75 +173,37 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
     // Otherwise we wait for the specific PID
     let pid: WasiProcessId = pid.into();
 
-    // Waiting for a process that is an explicit child will join it
-    // meaning it will no longer be a sub-process of the main process
-    let mut process = {
-        let mut inner = ctx.data().process.lock();
-        let process = inner
-            .children
-            .iter()
-            .filter(|c| c.pid == pid)
-            .map(Clone::clone)
-            .next();
-        inner.children.retain(|c| c.pid != pid);
-        process
+    // Only a child can be waited for. It stays one until its end is told:
+    // another thread may wait for it too, and a signal may end this wait.
+    let parent = ctx.data().process.clone();
+    let child = parent.lock().children.iter().find(|c| c.pid == pid).cloned();
+    let Some(child) = child else {
+        trace!(ret_id = pid.raw(), "not a child");
+        return ret_result(ctx, JoinStatusResult::Err(Errno::Child));
     };
-    let was_child = process.is_some();
+    let reap = move |result| match parent.reap(pid, result) {
+        Ok(exit_code) => JoinStatusResult::Exited(pid, exit_code),
+        Err(errno) => JoinStatusResult::Err(errno),
+    };
 
-    // Otherwise it could be the case that we are waiting for a process
-    // that is not a child of this process but may still be running
-    if process.is_none() {
-        process = ctx.data().control_plane.get_process(pid);
+    if flags.contains(JoinFlags::NON_BLOCKING) {
+        let status = child.try_join().map_or(JoinStatusResult::Running, reap);
+        return ret_result(ctx, status);
     }
 
-    if let Some(process) = process {
-        // We can already set the process ID
-        wasi_try_mem_ok!(pid_ptr.write(
-            &memory,
-            OptionPid {
-                tag: OptionTag::Some,
-                pid: pid.raw(),
-            }
-        ));
-
-        if flags.contains(JoinFlags::NON_BLOCKING) {
-            if let Some(status) = process.try_join() {
-                let exit_code = status.unwrap_or_else(|_| Errno::Child.into());
-                ret_result(ctx, JoinStatusResult::Exited(pid, exit_code))
-            } else {
-                // Still running: WNOHANG reaps nothing, so the child stays a child.
-                if was_child {
-                    ctx.data().process.lock().children.push(process);
-                }
-                ret_result(ctx, JoinStatusResult::Running)
-            }
-        } else {
-            // Wait for the process to finish
-            let process2 = process.clone();
-            let res = __asyncify_with_deep_sleep::<M, _, _>(
-                ctx,
-                AfterHandler::InterruptUnlessRestart,
-                async move {
-                    let exit_code = process.join().await.unwrap_or_else(|_| Errno::Child.into());
-                    tracing::trace!(%exit_code, "triggered child join");
-                    JoinStatusResult::Exited(pid, exit_code)
-                },
-            )?;
-            match res {
-                AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),
-                // A signal handler ran first: waitpid gives EINTR and the child stays
-                // unreaped, so it goes back into the list of children it was taken from.
-                AsyncifyAction::Interrupted(ctx) => {
-                    if was_child {
-                        ctx.data().process.lock().children.push(process2);
-                    }
-                    Ok(Errno::Intr)
-                }
-                AsyncifyAction::Unwind => Ok(Errno::Success),
-            }
-        }
-    } else {
-        trace!(ret_id = pid.raw(), "status=nothing");
-        ret_result(ctx, JoinStatusResult::Nothing)
+    let res = __asyncify_with_deep_sleep::<M, _, _>(
+        ctx,
+        AfterHandler::InterruptUnlessRestart,
+        async move {
+            let result = child.join().await;
+            tracing::trace!(?result, "triggered child join");
+            reap(result)
+        },
+    )?;
+    match res {
+        AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),
+        // A signal handler ran first: waitpid gives EINTR and reaps nothing.
+        AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
+        AsyncifyAction::Unwind => Ok(Errno::Success),
     }
 }
