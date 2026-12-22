@@ -183,6 +183,10 @@ impl CommonWasiOptions {
 /// environment leaves it out; an explicit `--env` still passes it.
 pub const HOST_PANIC_TAG_VAR: &str = "WASMER_HOST_PANIC_TAG";
 
+/// The variable of the engine with the secret that it shows at the door of `--net-via`. A guest that had it could go to
+/// the door by itself, so it is never passed on.
+pub const NET_VIA_AUTH_VAR: &str = "WASMER_NET_VIA_AUTH";
+
 /// Turn host environment variables into raw byte pairs, without
 /// [`HOST_PANIC_TAG_VAR`].
 ///
@@ -192,7 +196,7 @@ fn os_env_vars(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
     vars.into_iter()
-        .filter(|(name, _)| name != HOST_PANIC_TAG_VAR)
+        .filter(|(name, _)| name != HOST_PANIC_TAG_VAR && name != NET_VIA_AUTH_VAR)
         .map(|(name, value)| (name.into_encoded_bytes(), value.into_encoded_bytes()))
 }
 
@@ -585,13 +589,15 @@ mod tests {
         );
     }
 
-    /// Forwarding the host environment leaves out the host panic tag, which
-    /// only the engine may know; the other variables pass.
+    /// Forwarding the host environment leaves out the host panic tag and the
+    /// secret of `--net-via`, which only the engine may know; the other
+    /// variables pass.
     #[test]
-    fn the_host_panic_tag_is_not_forwarded_to_the_guest() {
+    fn what_only_the_engine_may_know_is_not_forwarded_to_the_guest() {
         let vars = [
             (OsString::from("PATH"), OsString::from("/bin")),
             (OsString::from(HOST_PANIC_TAG_VAR), OsString::from("3f9a")),
+            (OsString::from(NET_VIA_AUTH_VAR), OsString::from("Bearer x")),
             (OsString::from("HOME"), OsString::from("/home/user")),
         ];
 
