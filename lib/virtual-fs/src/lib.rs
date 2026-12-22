@@ -40,6 +40,8 @@ mod file_key;
 #[cfg(feature = "host-fs")]
 pub mod host_fs;
 #[cfg(feature = "host-fs")]
+mod host_place;
+#[cfg(feature = "host-fs")]
 pub mod host_statfs;
 #[cfg(all(test, feature = "host-fs"))]
 #[path = "sync_dir_test.rs"]
@@ -189,6 +191,12 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
         None
     }
 
+    /// Whether an absolute target of a link in this file system is a path from its own
+    /// root (a volume of a package), and not one of the guest, as on Linux.
+    fn links_from_own_root(&self) -> bool {
+        false
+    }
+
     /// Make the entries of the directory at `path` durable, as `fsync` of
     /// a directory does. File systems with nothing to flush succeed.
     fn sync_dir(&self, _path: &Path) -> Result<()> {
@@ -287,6 +295,10 @@ where
 
     fn sync_dir(&self, path: &Path) -> Result<()> {
         (**self).sync_dir(path)
+    }
+
+    fn links_from_own_root(&self) -> bool {
+        (**self).links_from_own_root()
     }
 }
 

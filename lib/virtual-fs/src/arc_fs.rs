@@ -97,4 +97,8 @@ impl FileSystem for ArcFileSystem {
     fn sync_dir(&self, path: &Path) -> Result<()> {
         self.fs.sync_dir(path)
     }
+
+    fn links_from_own_root(&self) -> bool {
+        self.fs.links_from_own_root()
+    }
 }

@@ -55,6 +55,10 @@ impl FileSystem for ReadOnlyFileSystem {
         self.fs.statfs(path).map(FsStats::read_only)
     }
 
+    fn links_from_own_root(&self) -> bool {
+        self.fs.links_from_own_root()
+    }
+
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
         self.fs.lock_key_at(path)
     }

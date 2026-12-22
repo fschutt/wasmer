@@ -2177,6 +2177,11 @@ impl WasiFs {
                     })
                     .max_by_key(|entry| PosixPath::from_path(&entry.path).as_str().len())
                     .ok_or(Errno::Perm)?;
+                // A folder of the machine or of the guest: an absolute target is a path of
+                // the guest, as on Linux.
+                if relative_posix.is_absolute() && !mount_entry.fs.links_from_own_root() {
+                    return Ok((VIRTUAL_ROOT_FD, relative_path.to_owned()));
+                }
                 let mount_path = mount_entry.path;
 
                 let symlink_relative = symlink_path
@@ -4504,7 +4509,7 @@ mod tests {
                 symlink_kind: SymlinkKind::Backing,
                 relative_path,
                 ..
-            } if relative_path == Path::new("/dir1")
+            } if relative_path == Path::new("dir1")
         ));
 
         let followed_dir = wasi_fs

@@ -128,6 +128,10 @@ where
     fn sync_dir(&self, path: &std::path::Path) -> crate::Result<()> {
         self.0.sync_dir(path)
     }
+
+    fn links_from_own_root(&self) -> bool {
+        self.0.links_from_own_root()
+    }
 }
 
 impl<F> FileOpener for TraceFileSystem<F>
