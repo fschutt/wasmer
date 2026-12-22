@@ -143,7 +143,7 @@ pub fn spawn_exec_module(
     env.state
         .signal_handler_registered
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    env.process.lock().takes_sigchld = false;
+    env.process.lock().refuse_sigchld();
 
     // Create the signaler
     let pid = env.pid();

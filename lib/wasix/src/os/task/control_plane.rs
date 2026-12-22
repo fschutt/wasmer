@@ -521,6 +521,12 @@ mod tests {
             let told = parent_main.as_thread().pop_signals();
             let sigchld = told.iter().filter(|s| **s == Signal::Sigchld).count();
             assert_eq!(sigchld, usize::from(takes_sigchld));
+
+            // a program that takes the place of the parent starts without it
+            parent_main.as_thread().signal(Signal::Sigchld);
+            parent_main.as_thread().signal(Signal::Sigterm);
+            parent.lock().refuse_sigchld();
+            assert_eq!(parent_main.as_thread().pop_signals(), [Signal::Sigterm]);
         }
     }
 

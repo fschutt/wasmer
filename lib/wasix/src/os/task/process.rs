@@ -224,6 +224,16 @@ pub enum MaybeCheckpointResult<'a> {
 }
 
 impl WasiProcessInner {
+    /// For a new program, until its libc says that it can take SIGCHLD: what the
+    /// end of a child left for the program before it goes as well. By default
+    /// that is ignored, so nothing is missed.
+    pub(crate) fn refuse_sigchld(&mut self) {
+        self.takes_sigchld = false;
+        for thread in self.threads.values() {
+            thread.discard_signal(Signal::Sigchld);
+        }
+    }
+
     /// Checkpoints the process which will cause all other threads to
     /// pause and for the thread and memory state to be saved
     #[cfg(feature = "journal")]
