@@ -35,17 +35,14 @@ pub mod combine_file;
 pub mod cow_file;
 pub mod dual_write_file;
 pub mod empty_fs;
-pub mod fs_stats;
 mod file_key;
+pub mod fs_stats;
 #[cfg(feature = "host-fs")]
 pub mod host_fs;
 #[cfg(feature = "host-fs")]
 mod host_place;
 #[cfg(feature = "host-fs")]
 pub mod host_statfs;
-#[cfg(all(test, feature = "host-fs"))]
-#[path = "sync_dir_test.rs"]
-mod sync_dir_tests;
 pub mod mem_fs;
 pub mod mount_fs;
 pub mod null_file;
@@ -54,6 +51,9 @@ pub mod random_file;
 pub mod read_only_fs;
 pub mod special_file;
 pub mod subtree_fs;
+#[cfg(all(test, feature = "host-fs"))]
+#[path = "sync_dir_test.rs"]
+mod sync_dir_tests;
 pub mod tmp_fs;
 pub mod zero_file;
 // tty_file -> see wasmer_wasi::tty_file
@@ -556,6 +556,14 @@ pub trait VirtualFile:
     /// cannot tell; a caller then asks the file system by path.
     fn fs_stats(&self) -> Result<FsStats> {
         Err(FsError::Unsupported)
+    }
+
+    /// From now on every write goes to the end of the file (`on`), or to where the file stands.
+    /// Finding the end and writing are one step, as `O_APPEND` has it, so two programs that
+    /// append to one file do not write over each other. Returns whether the writes do that. The
+    /// default says no, and the caller then seeks to the end before it writes.
+    fn set_append(&mut self, _on: bool) -> bool {
+        false
     }
 
     /// Remove the file from the filesystem namespace.

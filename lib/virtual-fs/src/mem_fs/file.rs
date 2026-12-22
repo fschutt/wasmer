@@ -223,6 +223,23 @@ impl VirtualFile for FileHandle {
         }
     }
 
+    fn set_append(&mut self, on: bool) -> bool {
+        self.append_mode = on;
+        let appends = match self.filesystem.inner.read() {
+            Ok(fs) => match fs.storage.get(self.inode) {
+                Some(Node::File(_) | Node::OffloadedFile(_) | Node::ReadOnlyFile(_)) => Some(on),
+                Some(Node::ArcFile(_)) => None,
+                _ => Some(false),
+            },
+            Err(_) => Some(false),
+        };
+        // The file of another file system answers for itself.
+        appends.unwrap_or_else(|| {
+            self.lazy_load_arc_file_mut()
+                .is_ok_and(|file| file.set_append(on))
+        })
+    }
+
     fn fs_stats(&self) -> Result<crate::FsStats> {
         let fs = self.filesystem.inner.read().map_err(|_| FsError::Lock)?;
         Ok(fs.stats())

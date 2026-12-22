@@ -2366,7 +2366,10 @@ impl WasiFs {
         // Otherwise isatty(0) stays true on a pipe, and bash's `read` takes a here-document for
         // a terminal, reads ahead and cannot seek back.
         let replaced_stdio = fd <= __WASI_STDERR_FILENO
-            && self.get_fd(fd).map(|entry| !entry.is_stdio).unwrap_or(false);
+            && self
+                .get_fd(fd)
+                .map(|entry| !entry.is_stdio)
+                .unwrap_or(false);
         match fd {
             _ if replaced_stdio => (),
             __WASI_STDIN_FILENO => {
@@ -4141,8 +4144,14 @@ mod tests {
         fs.dup2_at(__WASI_STDOUT_FILENO, 3).unwrap();
         let replaced = fs.fdstat(3).unwrap();
         assert_ne!(replaced.fs_filetype, Filetype::Directory);
-        assert_eq!(replaced.fs_rights_inheriting, of_folder.fs_rights_inheriting);
-        assert!(Arc::ptr_eq(&fs.get_dir_inode(3).unwrap().inner, &root.inner));
+        assert_eq!(
+            replaced.fs_rights_inheriting,
+            of_folder.fs_rights_inheriting
+        );
+        assert!(Arc::ptr_eq(
+            &fs.get_dir_inode(3).unwrap().inner,
+            &root.inner
+        ));
 
         let next = fs.fork();
         next.seat_folders();
@@ -4156,7 +4165,10 @@ mod tests {
         next.close_fd(3).unwrap();
         next.seat_folders();
         assert_eq!(folders_of(&next), before);
-        assert_eq!(next.fd_map.read().unwrap().last_fd(), before.last().copied());
+        assert_eq!(
+            next.fd_map.read().unwrap().last_fd(),
+            before.last().copied()
+        );
 
         // a folder itself cannot be closed, and no other directory takes its place
         next.close_fd(3).unwrap();
@@ -4169,7 +4181,11 @@ mod tests {
             Fd::READ,
             next.create_inode_with_default_stat(
                 &env.state.inodes,
-                Kind::Dir { parent: root.downgrade(), path: "/x".into(), entries: Default::default() },
+                Kind::Dir {
+                    parent: root.downgrade(),
+                    path: "/x".into(),
+                    entries: Default::default(),
+                },
                 false,
                 "x".into(),
             ),
@@ -4232,7 +4248,11 @@ mod tests {
         };
 
         let fd = open("/tmp/f", Oflags::CREATE, None).unwrap();
-        fs.get_fd(fd).unwrap().inner.offset.store(2, Ordering::Relaxed);
+        fs.get_fd(fd)
+            .unwrap()
+            .inner
+            .offset
+            .store(2, Ordering::Relaxed);
         let name = format!("/dev/fd/{fd}");
         let again = open(&name, Oflags::empty(), None).unwrap();
         assert!(again != fd && same_file(again, fd));
@@ -5097,7 +5117,10 @@ mod tests {
         // fd_readdir takes the names alone.
         for (folder, name) in [("/", "proc"), ("/proc", "mounts"), ("/proc/self", "exe")] {
             let listed = wasi_fs.root_fs.list_dir(Path::new(folder)).unwrap();
-            assert!(listed.iter().any(|e| e.name == name), "{folder}: {listed:?}");
+            assert!(
+                listed.iter().any(|e| e.name == name),
+                "{folder}: {listed:?}"
+            );
         }
     }
 

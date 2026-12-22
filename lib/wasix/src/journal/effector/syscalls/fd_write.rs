@@ -59,7 +59,7 @@ impl JournalEffector {
             fd,
             fd_entry,
             FdWriteSource::<'_, M>::Buffer(data),
-            offset,
+            Some(offset),
             true,
             false,
         )?
