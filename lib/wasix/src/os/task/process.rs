@@ -168,6 +168,18 @@ pub struct WasiProcessInner {
     pub signal_interval_generation: u64,
     /// List of all the children spawned from this thread
     pub children: Vec<WasiProcess>,
+    /// The process group, as Linux's pgid. The first process of an instance
+    /// leads its group and session; fork and spawn inherit both.
+    pub pgid: WasiProcessId,
+    /// The session, as Linux's sid.
+    pub sid: WasiProcessId,
+    /// Whether the process has run exec since it was made: `setpgid` from
+    /// its parent is then refused (EACCES), as on Linux.
+    pub has_execd: bool,
+    /// The real, effective and saved ids of the process: the same cell as its
+    /// `WasiState::credentials`, set when the environment is made. Signals
+    /// between processes check them.
+    pub credentials: Option<Arc<Mutex<wasmer_wasix_types::wasi::Credentials>>>,
     /// Represents a checkpoint which blocks all the threads
     /// and then executes some maintenance action
     pub checkpoint: WasiProcessCheckpoint,
@@ -441,6 +453,10 @@ impl WasiProcess {
                 signal_intervals: Default::default(),
                 signal_interval_generation: 0,
                 children: Default::default(),
+                pgid: pid,
+                sid: pid,
+                has_execd: false,
+                credentials: None,
                 checkpoint: WasiProcessCheckpoint::Execute,
                 wakers: Default::default(),
                 cleanup_started: false,
@@ -500,6 +516,29 @@ impl WasiProcess {
 
     pub(super) fn set_pid(&mut self, pid: WasiProcessId) {
         self.pid = pid;
+        // A new process leads its own group and session until it is given
+        // its parent's (fork, spawn) or changes them (setsid, setpgid).
+        let mut inner = self.inner.0.lock().unwrap();
+        inner.pid = pid;
+        inner.pgid = pid;
+        inner.sid = pid;
+    }
+
+    /// The process group and the session of the process.
+    pub fn group_and_session(&self) -> (WasiProcessId, WasiProcessId) {
+        let inner = self.inner.0.lock().unwrap();
+        (inner.pgid, inner.sid)
+    }
+
+    /// Whether the process still runs (it has not exited).
+    pub fn is_alive(&self) -> bool {
+        !self.finished.status().is_finished()
+    }
+
+    /// The process's credentials, once its environment has been made.
+    pub fn credentials(&self) -> Option<wasmer_wasix_types::wasi::Credentials> {
+        let inner = self.inner.0.lock().unwrap();
+        inner.credentials.as_ref().map(|c| *c.lock().unwrap())
     }
 
     /// Gets the process ID of this process

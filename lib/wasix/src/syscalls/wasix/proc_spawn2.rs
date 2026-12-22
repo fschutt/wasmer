@@ -94,6 +94,7 @@ pub fn proc_spawn2<M: MemorySize>(
         signals,
         search_path,
         path.as_deref(),
+        None,
         ret,
     )
 }
