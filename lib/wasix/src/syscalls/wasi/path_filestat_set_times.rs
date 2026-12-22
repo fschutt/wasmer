@@ -35,6 +35,7 @@ pub fn path_filestat_set_times<M: MemorySize>(
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
     let path_string = unsafe { get_input_str_ok!(&memory, path, path_len) };
+    let path_string = ctx.data().state.fs.path_from(fd, path_string);
     Span::current().record("path", path_string.as_str());
 
     wasi_try_ok!(path_filestat_set_times_internal(

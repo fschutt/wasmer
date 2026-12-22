@@ -29,6 +29,7 @@ pub fn path_create_directory2<M: MemorySize>(
 
     let memory = unsafe { ctx.data().memory_view(&ctx) };
     let path_string = unsafe { get_input_str_ok!(&memory, path, path_len) };
+    let path_string = ctx.data().state.fs.path_from(fd, path_string);
     Span::current().record("path", path_string.as_str());
 
     wasi_try_ok!(path_create_directory_internal_mode(

@@ -34,6 +34,7 @@ pub fn path_readlink<M: MemorySize>(
 
     let base_dir = wasi_try_ok!(state.fs.get_dir_fd(dir_fd));
     let mut path_str = unsafe { get_input_str_ok!(&memory, path, path_len) };
+    let mut path_str = ctx.data().state.fs.path_from(dir_fd, path_str);
     Span::current().record("path", path_str.as_str());
 
     let (inode, owner) = wasi_try_ok!(
