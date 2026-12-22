@@ -3351,6 +3351,50 @@ impl WasiFs {
         self.stat_and_links(kind).map(|(stat, _)| stat)
     }
 
+    /// Whether the file or folder of `inode` is gone from its file system, though nobody in
+    /// this engine deleted it: the machine did, or a program of another engine that works on
+    /// the same folder.
+    pub(crate) fn is_deleted_outside(&self, inode: &InodeGuard) -> bool {
+        let path = match inode.read().deref() {
+            Kind::File { path, .. } | Kind::Dir { path, .. } => path.clone(),
+            _ => return false,
+        };
+        matches!(
+            self.root_fs.symlink_metadata(&path),
+            Err(FsError::EntryNotFound)
+        )
+    }
+
+    /// Takes the name `path` away from `inode` when its file is gone
+    /// ([`Self::is_deleted_outside`]). Returns whether it did.
+    pub(crate) fn forget_if_deleted(
+        &self,
+        inodes: &WasiInodes,
+        base: WasiFd,
+        path: &str,
+        inode: &InodeGuard,
+    ) -> bool {
+        if !self.is_deleted_outside(inode) {
+            return false;
+        }
+        let Ok((parent, _, name)) =
+            self.get_owned_parent_inode_at_path(inodes, base, Path::new(path), true)
+        else {
+            return false;
+        };
+        let mut guard = parent.write();
+        let Kind::Dir { entries, .. } = guard.deref_mut() else {
+            return false;
+        };
+        let leads_there = entries
+            .get(&name)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.inner, &inode.inner));
+        if leads_there {
+            entries.remove(&name);
+        }
+        leads_there
+    }
+
     /// The stat of an inode for a program that asks. Its link count is the one of the
     /// file system; where that counts none, it is the count of the names in memory.
     /// (The count in `InodeVal::stat` is of those only: `unlink` deletes at 0.)
