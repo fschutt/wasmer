@@ -205,7 +205,10 @@ mod linux {
             mode: u64::from(mode),
             resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
         };
-        loop {
+        // EAGAIN: something was moved while the kernel looked at the path. A guest that
+        // moves things all the time does not keep the engine here for ever.
+        const TRIES: u32 = 128;
+        for tried in 1.. {
             // SAFETY: `name` and `how` live for the length of the call, and the size
             // is that of `how`.
             let fd = unsafe {
@@ -223,13 +226,13 @@ mod linux {
             }
             let error = io::Error::last_os_error();
             match error.raw_os_error() {
-                // EAGAIN: something was moved while the kernel looked at a `..`
-                Some(libc::EINTR | libc::EAGAIN) => {}
+                Some(libc::EINTR | libc::EAGAIN) if tried < TRIES => {}
                 // a link that leads out of the volume: there is nothing for a guest
                 Some(libc::EXDEV) => return Err(io::ErrorKind::NotFound.into()),
                 _ => return Err(error),
             }
         }
+        unreachable!("every other end is a return")
     }
 }
 
