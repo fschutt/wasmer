@@ -51,7 +51,7 @@ pub(crate) fn path_unlink_file_internal(
     let env = ctx.data();
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
-    let base_dir = wasi_try_ok!(state.fs.get_fd(fd));
+    let base_dir = wasi_try_ok!(state.fs.get_dir_fd(fd));
     let inode = wasi_try_ok!(state.fs.get_inode_at_path(inodes, fd, path, false));
     let (parent_inode, owner, child_name) = wasi_try_ok!(state.fs.get_owned_parent_inode_at_path(
         inodes,

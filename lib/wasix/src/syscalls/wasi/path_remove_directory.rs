@@ -17,7 +17,7 @@ pub fn path_remove_directory<M: MemorySize>(
     let env = ctx.data();
     let (memory, mut state, _inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
-    let base_dir = wasi_try_ok!(state.fs.get_fd(fd));
+    let base_dir = wasi_try_ok!(state.fs.get_dir_fd(fd));
     let path_str = unsafe { get_input_str_ok!(&memory, path, path_len) };
     Span::current().record("path", path_str.as_str());
 

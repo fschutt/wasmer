@@ -67,7 +67,7 @@ pub(crate) fn path_filestat_get_internal(
     flags: LookupFlags,
     path_string: &str,
 ) -> Result<Filestat, Errno> {
-    let root_dir = state.fs.get_fd(fd)?;
+    let root_dir = state.fs.get_dir_fd(fd)?;
     let (file_inode, owner) = state.fs.get_owned_inode_at_path_from_inode(
         inodes,
         root_dir.inode.clone(),
