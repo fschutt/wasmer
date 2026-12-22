@@ -1780,6 +1780,9 @@ pub(crate) fn _prepare_wasi(
         *wasi_env.state.args.lock().unwrap() = args;
     }
 
+    // A new program image: the saved ids become the effective ones.
+    wasi_env.state.exec_credentials();
+
     // The list is the whole environment of the program, as execve and posix_spawn
     // define it: a variable that the caller unset stays unset. An empty list keeps
     // the environment, because system() and execv() of the wasix-libc releases up

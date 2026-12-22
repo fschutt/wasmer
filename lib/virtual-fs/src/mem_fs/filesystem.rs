@@ -3,7 +3,7 @@
 use self::offloaded_file::OffloadBackingStore;
 
 use super::*;
-use crate::{DirEntry, FileType, FsError, Metadata, OpenOptions, ReadDir, Result};
+use crate::{DirEntry, FileType, FsError, Metadata, OpenOptions, Owner, ReadDir, Result};
 use futures::future::{BoxFuture, Either};
 use slab::Slab;
 use std::collections::VecDeque;
@@ -23,6 +23,89 @@ pub struct FileSystem {
 }
 
 impl FileSystem {
+    /// Creates a directory with `mode` (already masked), or with no mode.
+    fn create_dir_with(&self, path: &Path, mode: Option<u32>) -> Result<()> {
+        if crate::FileSystem::read_dir(self, path).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        let (inode_of_parent, name_of_directory) = {
+            // Read lock.
+            let guard = self.inner.read().map_err(|_| FsError::Lock)?;
+
+            // Canonicalize the path without checking the path exists,
+            // because it's about to be created.
+            let path = guard.canonicalize_without_inode(path)?;
+
+            // Check the path has a parent.
+            let parent_of_path = path.parent().ok_or(FsError::BaseNotDirectory)?;
+
+            // Check the directory name.
+            let name_of_directory = path
+                .file_name()
+                .ok_or(FsError::InvalidInput)?
+                .to_os_string();
+
+            // Find the parent inode.
+            let inode_of_parent = match guard.inode_of_parent(parent_of_path)? {
+                InodeResolution::Found(a) => a,
+                InodeResolution::Redirect(fs, mut path) => {
+                    drop(guard);
+                    path.push(name_of_directory);
+                    return match mode {
+                        Some(mode) => fs.create_dir_mode(path.as_path(), mode),
+                        None => fs.create_dir(path.as_path()),
+                    };
+                }
+            };
+
+            (inode_of_parent, name_of_directory)
+        };
+
+        if crate::FileSystem::read_dir(self, path).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+
+        {
+            // Write lock.
+            let mut fs = self.inner.write().map_err(|_| FsError::Lock)?;
+
+            // Creating the directory in the storage.
+            let inode_of_directory = fs.storage.vacant_entry().key();
+            let real_inode_of_directory = fs.storage.insert(Node::Directory(DirectoryNode {
+                inode: inode_of_directory,
+                name: name_of_directory,
+                children: Vec::new(),
+                metadata: {
+                    let time = time();
+
+                    Metadata {
+                        ft: FileType {
+                            dir: true,
+                            ..Default::default()
+                        },
+                        accessed: time,
+                        created: time,
+                        modified: time,
+                        len: 0,
+                        mode,
+                        owner: None,
+                    }
+                },
+            }));
+
+            assert_eq!(
+                inode_of_directory, real_inode_of_directory,
+                "new directory inode should have been correctly calculated",
+            );
+
+            // Adding the new directory to its parent.
+            fs.add_child_to_node(inode_of_parent, inode_of_directory)?;
+        }
+
+        Ok(())
+    }
+
     pub fn set_memory_limiter(&self, limiter: crate::limiter::DynFsMemoryLimiter) {
         self.inner.write().unwrap().limiter = Some(limiter);
     }
@@ -239,6 +322,8 @@ impl FileSystem {
                         created: time,
                         modified: time,
                         len: 0,
+                        mode: None,
+                        owner: None,
                     }
                 },
             }));
@@ -300,6 +385,8 @@ impl FileSystem {
                     created: time,
                     modified: time,
                     len: source.as_os_str().len() as u64,
+                    mode: None,
+                    owner: None,
                 }
             },
         }));
@@ -384,80 +471,26 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
-        if self.read_dir(path).is_ok() {
-            return Err(FsError::AlreadyExists);
+        self.create_dir_with(path, None)
+    }
+
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        self.create_dir_with(path, Some(mode & 0o1777))
+    }
+
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
+        let mut guard = self.inner.write().map_err(|_| FsError::Lock)?;
+        match guard.inode_of(path)? {
+            InodeResolution::Found(inode) => {
+                let node = guard.storage.get_mut(inode).ok_or(FsError::UnknownError)?;
+                node.metadata_mut().owner = Some(Owner::Guest { uid, gid });
+                Ok(())
+            }
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.set_owner(path.as_path(), uid, gid)
+            }
         }
-
-        let (inode_of_parent, name_of_directory) = {
-            // Read lock.
-            let guard = self.inner.read().map_err(|_| FsError::Lock)?;
-
-            // Canonicalize the path without checking the path exists,
-            // because it's about to be created.
-            let path = guard.canonicalize_without_inode(path)?;
-
-            // Check the path has a parent.
-            let parent_of_path = path.parent().ok_or(FsError::BaseNotDirectory)?;
-
-            // Check the directory name.
-            let name_of_directory = path
-                .file_name()
-                .ok_or(FsError::InvalidInput)?
-                .to_os_string();
-
-            // Find the parent inode.
-            let inode_of_parent = match guard.inode_of_parent(parent_of_path)? {
-                InodeResolution::Found(a) => a,
-                InodeResolution::Redirect(fs, mut path) => {
-                    drop(guard);
-                    path.push(name_of_directory);
-                    return fs.create_dir(path.as_path());
-                }
-            };
-
-            (inode_of_parent, name_of_directory)
-        };
-
-        if self.read_dir(path).is_ok() {
-            return Err(FsError::AlreadyExists);
-        }
-
-        {
-            // Write lock.
-            let mut fs = self.inner.write().map_err(|_| FsError::Lock)?;
-
-            // Creating the directory in the storage.
-            let inode_of_directory = fs.storage.vacant_entry().key();
-            let real_inode_of_directory = fs.storage.insert(Node::Directory(DirectoryNode {
-                inode: inode_of_directory,
-                name: name_of_directory,
-                children: Vec::new(),
-                metadata: {
-                    let time = time();
-
-                    Metadata {
-                        ft: FileType {
-                            dir: true,
-                            ..Default::default()
-                        },
-                        accessed: time,
-                        created: time,
-                        modified: time,
-                        len: 0,
-                    }
-                },
-            }));
-
-            assert_eq!(
-                inode_of_directory, real_inode_of_directory,
-                "new directory inode should have been correctly calculated",
-            );
-
-            // Adding the new directory to its parent.
-            fs.add_child_to_node(inode_of_parent, inode_of_directory)?;
-        }
-
-        Ok(())
     }
 
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<()> {
@@ -608,6 +641,21 @@ impl crate::FileSystem for FileSystem {
             InodeResolution::Redirect(fs, path) => {
                 drop(guard);
                 fs.statfs(path.as_path())
+            }
+        }
+    }
+
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        let mut guard = self.inner.write().map_err(|_| FsError::Lock)?;
+        match guard.inode_of(path)? {
+            InodeResolution::Found(inode) => {
+                let node = guard.storage.get_mut(inode).ok_or(FsError::UnknownError)?;
+                node.metadata_mut().mode = Some(mode & 0o1777);
+                Ok(())
+            }
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.set_mode(path.as_path(), mode)
             }
         }
     }
@@ -1214,6 +1262,8 @@ impl Default for FileSystemInner {
                 created: time,
                 modified: time,
                 len: 0,
+                mode: None,
+                owner: None,
             },
         }));
 
@@ -1802,15 +1852,17 @@ mod test_filesystem {
         let root_metadata = fs.metadata(path!("/"));
 
         assert!(matches!(
-            root_metadata,
-            Ok(Metadata {
-                ft: FileType { dir: true, .. },
-                accessed,
-                created,
-                modified,
-                len: 0
-            }) if accessed == created && created == modified && modified > 0
-        ));
+                    root_metadata,
+                    Ok(Metadata {
+                        ft: FileType { dir: true, .. },
+                        accessed,
+                        created,
+                        modified,
+                        len: 0,
+                        mode: None,
+        owner: None,
+                    }) if accessed == created && created == modified && modified > 0
+                ));
 
         assert_eq!(fs.create_dir(path!("/foo")), Ok(()));
 
@@ -1819,15 +1871,17 @@ mod test_filesystem {
         let foo_metadata = foo_metadata.unwrap();
 
         assert!(matches!(
-            foo_metadata,
-            Metadata {
-                ft: FileType { dir: true, .. },
-                accessed,
-                created,
-                modified,
-                len: 0
-            } if accessed == created && created == modified && modified > 0
-        ));
+                    foo_metadata,
+                    Metadata {
+                        ft: FileType { dir: true, .. },
+                        accessed,
+                        created,
+                        modified,
+                        len: 0,
+                        mode: None,
+        owner: None,
+                    } if accessed == created && created == modified && modified > 0
+                ));
 
         sleep(Duration::from_secs(3));
 
@@ -1835,34 +1889,38 @@ mod test_filesystem {
 
         assert!(
             matches!(
-                fs.metadata(path!("/bar")),
-                Ok(Metadata {
-                    ft: FileType { dir: true, .. },
-                    accessed,
-                    created,
-                    modified,
-                    len: 0
-                }) if
-                    accessed == foo_metadata.accessed &&
-                    created == foo_metadata.created &&
-                    modified > foo_metadata.modified
-            ),
+                            fs.metadata(path!("/bar")),
+                            Ok(Metadata {
+                                ft: FileType { dir: true, .. },
+                                accessed,
+                                created,
+                                modified,
+                                len: 0,
+                                mode: None,
+            owner: None,
+                            }) if
+                                accessed == foo_metadata.accessed &&
+                                created == foo_metadata.created &&
+                                modified > foo_metadata.modified
+                        ),
             "the modified time is updated when file is renamed",
         );
         assert!(
             matches!(
-                fs.metadata(path!("/")),
-                Ok(Metadata {
-                    ft: FileType { dir: true, .. },
-                    accessed,
-                    created,
-                    modified,
-                    len: 0
-                }) if
-                    accessed <= foo_metadata.accessed &&
-                    created <= foo_metadata.created &&
-                    modified > foo_metadata.modified
-            ),
+                            fs.metadata(path!("/")),
+                            Ok(Metadata {
+                                ft: FileType { dir: true, .. },
+                                accessed,
+                                created,
+                                modified,
+                                len: 0,
+                                mode: None,
+            owner: None,
+                            }) if
+                                accessed <= foo_metadata.accessed &&
+                                created <= foo_metadata.created &&
+                                modified > foo_metadata.modified
+                        ),
             "the modified time of the parent is updated when file is renamed \n{:?}\n{:?}",
             fs.metadata(path!("/")),
             foo_metadata,
