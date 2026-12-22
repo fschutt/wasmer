@@ -340,6 +340,14 @@ fn call_module(
         };
     };
 
+    // A program that only computes was stopped for a signal: it ends by that signal.
+    let call_ret = call_ret.map_err(
+        |err| match ctx.data(&store).thread.exit_code_of_stop(&err) {
+            Some(code) => RuntimeError::user(Box::new(WasiError::Exit(code))),
+            None => err,
+        },
+    );
+
     let ret = if let Err(err) = call_ret {
         match err.downcast::<WasiError>() {
             Ok(WasiError::Exit(code)) if code.is_success() => Ok(Errno::Success),
