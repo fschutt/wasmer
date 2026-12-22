@@ -162,10 +162,12 @@ pub(crate) fn sock_send_file_internal(
                                 data
                             }
                             Kind::PipeRx { rx } => {
+                                let mut rx = rx.clone();
+                                drop(guard);
                                 let data = wasi_try_ok_ok!(__asyncify(ctx, None, async move {
                                     // TODO: optimize with MaybeUninit
                                     let mut buf = vec![0u8; sub_count as usize];
-                                    let amt = virtual_fs::AsyncReadExt::read(rx, &mut buf[..])
+                                    let amt = virtual_fs::AsyncReadExt::read(&mut rx, &mut buf[..])
                                         .await
                                         .map_err(map_io_err)?;
                                     buf.truncate(amt);
@@ -175,10 +177,12 @@ pub(crate) fn sock_send_file_internal(
                                 data
                             }
                             Kind::DuplexPipe { pipe } => {
+                                let mut rx = pipe.rx().clone();
+                                drop(guard);
                                 let data = wasi_try_ok_ok!(__asyncify(ctx, None, async move {
                                     // TODO: optimize with MaybeUninit
                                     let mut buf = vec![0u8; sub_count as usize];
-                                    let amt = virtual_fs::AsyncReadExt::read(pipe, &mut buf[..])
+                                    let amt = virtual_fs::AsyncReadExt::read(&mut rx, &mut buf[..])
                                         .await
                                         .map_err(map_io_err)?;
                                     buf.truncate(amt);

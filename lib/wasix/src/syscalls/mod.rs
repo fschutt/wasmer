@@ -694,26 +694,34 @@ where
 pub(crate) fn rerun_after_signals(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
 ) -> Result<bool, WasiError> {
+    rerun_after_signals_unless(ctx, AfterHandler::InterruptUnlessRestart)
+}
+
+/// [`rerun_after_signals`] for a call that `after` tells when a handler ends it.
+pub(crate) fn rerun_after_signals_unless(
+    ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+    after: AfterHandler,
+) -> Result<bool, WasiError> {
     if !ctx.data().thread.has_signals() {
         return Ok(false);
     }
     WasiEnv::do_pending_link_operations(ctx, false)?;
     match WasiEnv::process_signals_and_exit(ctx)? {
-        Ok(run) => Ok(runs_again(run, ctx.data().thread.has_signals())),
+        Ok(run) => Ok(runs_again(run, after, ctx.data().thread.has_signals())),
         Err(_) => Ok(false),
     }
 }
 
-/// Whether a read, recv or accept runs again after its signals were processed: with
-/// no handler, or with SA_RESTART on every handler that ran. Never when no handler ran
+/// Whether a read, write, recv or accept runs again after its signals were processed: with
+/// no handler, or when `after` lets it go on after those that ran. Never when no handler ran
 /// and signals are still queued (process_signals leaves them for a pending rewind):
 /// the next wait would end at once, and the call would spin. Each rerun thus follows
 /// a signal that was taken off the queue.
-fn runs_again(run: HandlerRun, still_queued: bool) -> bool {
+fn runs_again(run: HandlerRun, after: AfterHandler, still_queued: bool) -> bool {
     if run == HandlerRun::None && still_queued {
         return false;
     }
-    !AfterHandler::InterruptUnlessRestart.interrupts(run)
+    !after.interrupts(run)
 }
 
 #[cfg(test)]
@@ -728,11 +736,17 @@ mod rerun_tests {
 
     #[test]
     fn a_read_runs_again_only_after_a_signal_left_the_queue() {
+        use AfterHandler::*;
         use HandlerRun::*;
-        assert!(runs_again(None, false));
-        assert!(runs_again(Restarting, false) && runs_again(Restarting, true));
-        assert!(!runs_again(Interrupting, false));
-        assert!(!runs_again(None, true));
+        let read = |run, queued| runs_again(run, InterruptUnlessRestart, queued);
+        assert!(read(None, false));
+        assert!(read(Restarting, false) && read(Restarting, true));
+        assert!(!read(Interrupting, false));
+        assert!(!read(None, true));
+
+        // a write that has written a part
+        assert!(runs_again(None, Interrupt, false));
+        assert!(!runs_again(Restarting, Interrupt, false));
     }
 
     /// The state #25's rewind guard can leave: signals that processing does not take
@@ -751,6 +765,11 @@ mod rerun_tests {
         let thread = handle.as_thread();
         thread.signal(Signal::Sigusr1);
 
+        let again = || {
+            let after = AfterHandler::InterruptUnlessRestart;
+            runs_again(HandlerRun::None, after, thread.has_signals())
+        };
+
         let mut rounds = 0;
         let res = loop {
             rounds += 1;
@@ -761,7 +780,7 @@ mod rerun_tests {
             let res = block_on_until_signal(&thread, std::future::pending::<Result<(), Errno>>());
             // Processing that leaves the queue as it is, as process_signals does while a
             // rewind is pending.
-            if res == Err(Errno::Intr) && runs_again(HandlerRun::None, thread.has_signals()) {
+            if res == Err(Errno::Intr) && again() {
                 continue;
             }
             break res;
@@ -772,7 +791,7 @@ mod rerun_tests {
 
         // Once processing takes the signal off the queue, the read runs again.
         thread.pop_signals();
-        assert!(runs_again(HandlerRun::None, thread.has_signals()));
+        assert!(again());
     }
 }
 
