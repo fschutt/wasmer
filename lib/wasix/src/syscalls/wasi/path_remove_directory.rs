@@ -19,7 +19,6 @@ pub fn path_remove_directory<M: MemorySize>(
 
     let base_dir = wasi_try_ok!(state.fs.get_dir_fd(fd));
     let path_str = unsafe { get_input_str_ok!(&memory, path, path_len) };
-    let path_str = ctx.data().state.fs.path_from(fd, path_str);
     Span::current().record("path", path_str.as_str());
 
     wasi_try_ok!(path_remove_directory_internal(

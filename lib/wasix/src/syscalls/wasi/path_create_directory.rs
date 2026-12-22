@@ -32,7 +32,6 @@ pub fn path_create_directory<M: MemorySize>(
     let (memory, state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
     let mut path_string = unsafe { get_input_str_ok!(&memory, path, path_len) };
-    let mut path_string = ctx.data().state.fs.path_from(fd, path_string);
     Span::current().record("path", path_string.as_str());
 
     wasi_try_ok!(path_create_directory_internal(&mut ctx, fd, &path_string));

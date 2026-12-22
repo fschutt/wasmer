@@ -1231,32 +1231,6 @@ impl WasiFs {
         format!("{}/{}", current_dir.trim_end_matches('/'), path)
     }
 
-    /// The path that a call means which starts at the descriptor `fd`.
-    ///
-    /// A libc of WASIX starts an absolute path from the folder `/` and leaves the
-    /// slash where it is. A relative path from there comes from an old one that
-    /// does not know the current directory (curl of the registry): `curl -o file`
-    /// wrote to `/file`, and `curl -d @file` found nothing. A libc of WASI preview
-    /// 1 takes the slash off, so there it is an absolute path.
-    pub(crate) fn path_from(&self, fd: WasiFd, path: String) -> String {
-        if path.is_empty() || path.starts_with('/') || !self.is_wasix() {
-            return path;
-        }
-        let starts_at_the_root = |(number, folder): &(WasiFd, Fd)| {
-            *number == fd
-                && match folder.inode.read().deref() {
-                    Kind::Root { .. } => true,
-                    Kind::Dir { path, .. } => path.as_path() == Path::new("/"),
-                    _ => false,
-                }
-        };
-        if self.folders.read().unwrap().iter().any(starts_at_the_root) {
-            self.relative_path_to_absolute(path)
-        } else {
-            path
-        }
-    }
-
     /// Private helper function to init the filesystem, called in `new` and
     /// `new_with_preopen`
     fn new_init(
@@ -4198,28 +4172,6 @@ mod tests {
             )
         };
         assert_ne!(pipe().ino().as_u64(), pipe().ino().as_u64());
-    }
-
-    #[tokio::test]
-    async fn a_relative_path_from_the_root_folder_starts_at_the_current_directory() {
-        let env = WasiEnvBuilder::new("test")
-            .engine(Engine::default())
-            .preopen_dir("/")
-            .unwrap()
-            .build()
-            .unwrap();
-        let fs = &env.state.fs;
-        fs.set_current_dir("/work");
-        let from = |fd, path: &str| fs.path_from(fd, path.to_owned());
-        // a program of WASI preview 1
-        fs.set_is_wasix(false);
-        assert_eq!(from(FIRST_FOLDER_FD, "work/f"), "work/f");
-        fs.set_is_wasix(true);
-        assert_eq!(from(FIRST_FOLDER_FD, "f"), "/work/f");
-        assert_eq!(from(FIRST_FOLDER_FD, "/f"), "/f");
-        assert_eq!(from(FIRST_FOLDER_FD, ""), "");
-        // a folder that the program opened itself
-        assert_eq!(from(60, "f"), "f");
     }
 
     /// `/dev/fd/N` opens the file of descriptor N anew, also a deleted one, and

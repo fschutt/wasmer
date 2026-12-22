@@ -98,7 +98,6 @@ pub(crate) fn path_open_syscall<M: MemorySize>(
     // - __WASI_O_TRUNC (truncate size to 0)
 
     let path_string = unsafe { get_input_str_ok!(&memory, path, path_len) };
-    let path_string = ctx.data().state.fs.path_from(dirfd, path_string);
     Span::current().record("path", path_string.as_str());
 
     let out_fd = wasi_try_ok!(path_open_internal_mode(

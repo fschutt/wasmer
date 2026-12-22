@@ -30,7 +30,6 @@ pub fn path_symlink<M: MemorySize>(
     let old_path_str = unsafe { get_input_str_ok!(&memory, old_path, old_path_len) };
     Span::current().record("old_path", old_path_str.as_str());
     let new_path_str = unsafe { get_input_str_ok!(&memory, new_path, new_path_len) };
-    let new_path_str = ctx.data().state.fs.path_from(fd, new_path_str);
     Span::current().record("new_path", new_path_str.as_str());
 
     wasi_try_ok!(path_symlink_internal(

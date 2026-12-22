@@ -23,7 +23,6 @@ pub fn path_unlink_file<M: MemorySize>(
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
     let path_str = unsafe { get_input_str_ok!(&memory, path, path_len) };
-    let path_str = ctx.data().state.fs.path_from(fd, path_str);
     Span::current().record("path", path_str.as_str());
 
     let ret = path_unlink_file_internal(&mut ctx, fd, &path_str)?;

@@ -29,7 +29,6 @@ pub fn path_filestat_get<M: MemorySize>(
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
     let mut path_string = unsafe { get_input_str!(&memory, path, path_len) };
-    let mut path_string = ctx.data().state.fs.path_from(fd, path_string);
 
     // Convert relative paths into absolute paths
     // let path_str = if path_string == "." {
@@ -137,7 +136,6 @@ pub fn path_filestat_get_old<M: MemorySize>(
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
     let path_string = unsafe { get_input_str!(&memory, path, path_len) };
-    let path_string = ctx.data().state.fs.path_from(fd, path_string);
     Span::current().record("path", path_string.as_str());
 
     let stat = wasi_try!(path_filestat_get_internal(
