@@ -48,7 +48,8 @@ use wasmer_wasix_types::{
 use webc::metadata::annotations::Wasi;
 
 pub use super::handles::*;
-use super::{Linker, WasiState, context_switching::ContextSwitchingEnvironment};
+use super::{Linker, SignalCallback, WasiState, context_switching::ContextSwitchingEnvironment};
+use crate::os::task::signal::HandlerRun;
 
 fn add_command_env_defaults(environment: &mut Vec<Vec<u8>>, defaults: Vec<String>) {
     let mut names = environment
@@ -157,6 +158,7 @@ impl WasiEnvInit {
                 envs: std::sync::Mutex::new(self.state.envs.lock().unwrap().deref().clone()),
                 signals: std::sync::Mutex::new(self.state.signals.lock().unwrap().deref().clone()),
                 signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
+                sigactions: std::sync::Mutex::new(*self.state.sigactions.lock().unwrap()),
                 preopen: self.state.preopen.clone(),
             },
             runtime: self.runtime.clone(),
@@ -752,13 +754,16 @@ impl WasiEnv {
         Ok(())
     }
 
-    /// Processes any signals that are batched up or any forced exit codes
-    pub fn process_signals_and_exit(ctx: &mut FunctionEnvMut<'_, Self>) -> WasiResult<bool> {
+    /// Processes any signals that are batched up or any forced exit codes.
+    ///
+    /// Tells which guest handlers ran, so that a blocking call can end with EINTR or go
+    /// on (see [`AfterHandler`]); ignored signals and host-only wake-ups run none.
+    pub fn process_signals_and_exit(ctx: &mut FunctionEnvMut<'_, Self>) -> WasiResult<HandlerRun> {
         let env = ctx.data();
         if env.replaced_by_exec {
             return match env.should_exit() {
                 Some(forced_exit) => Err(WasiError::Exit(forced_exit)),
-                None => Ok(Ok(false)),
+                None => Ok(Ok(HandlerRun::None)),
             };
         }
 
@@ -767,6 +772,18 @@ impl WasiEnv {
         let env_inner = env
             .try_inner()
             .ok_or_else(|| WasiError::Exit(Errno::Fault.into()))?;
+        // SIGKILL ends the process whatever the guest registered; it never reaches a handler.
+        let killed = env
+            .thread
+            .signals()
+            .lock()
+            .unwrap()
+            .0
+            .contains(&Signal::Sigkill);
+        if killed {
+            let exit_code = env.thread.set_or_get_exit_code_for_signal(Signal::Sigkill);
+            return Err(WasiError::Exit(exit_code));
+        }
         let inner = env_inner.main_module_instance_handles();
         // Ask the process, not just this instance: a spawned thread has its own
         // WasiModuleInstanceHandles and never sees the main instance's
@@ -782,19 +799,16 @@ impl WasiEnv {
             let signals = env.thread.pop_signals();
             if !signals.is_empty() {
                 for sig in signals {
-                    if sig == Signal::Sigint
-                        || sig == Signal::Sigquit
-                        || sig == Signal::Sigkill
-                        || sig == Signal::Sigabrt
-                        || sig == Signal::Sigpipe
-                    {
+                    // No handler: the POSIX default action applies (SIGTERM, SIGHUP, SIGUSR1, ... end the process)
+                    if crate::os::task::signal::default_action_terminates(sig) {
                         let exit_code = env.thread.set_or_get_exit_code_for_signal(sig);
                         return Err(WasiError::Exit(exit_code));
                     } else {
                         tracing::trace!(pid=%env.pid(), ?sig, "Signal ignored");
                     }
                 }
-                return Ok(Ok(true));
+                // No handler ran: an ignored signal does not interrupt a call.
+                return Ok(Ok(HandlerRun::None));
             }
         }
 
@@ -807,7 +821,7 @@ impl WasiEnv {
     }
 
     /// Processes any signals that are batched up
-    pub(crate) fn process_signals(ctx: &mut FunctionEnvMut<'_, Self>) -> WasiResult<bool> {
+    pub(crate) fn process_signals(ctx: &mut FunctionEnvMut<'_, Self>) -> WasiResult<HandlerRun> {
         // If a signal handler has never been set then we need to handle signals
         // differently
         let env = ctx.data();
@@ -818,7 +832,7 @@ impl WasiEnv {
         // reach another syscall ("failed to deserialize the rewind result").
         // The signals stay queued for the next syscall.
         if env.thread.has_rewind() {
-            return Ok(Ok(false));
+            return Ok(Ok(HandlerRun::None));
         }
         let env_inner = env
             .try_inner()
@@ -829,9 +843,10 @@ impl WasiEnv {
             // but the guest callback belongs only to the instance that
             // registered it. A sibling instance must discard its copy after
             // the process-wide registration suppressed the default disposition;
-            // otherwise that copy remains queued forever.
-            let drained = !env.thread.pop_signals().is_empty();
-            return Ok(Ok(drained));
+            // otherwise that copy remains queued forever. No handler runs on this
+            // instance, so its call is not interrupted.
+            env.thread.pop_signals();
+            return Ok(Ok(HandlerRun::None));
         }
 
         // Check for any signals that we need to trigger
@@ -840,7 +855,7 @@ impl WasiEnv {
             let signals = env.thread.pop_signals();
             Self::process_signals_internal(ctx, signals)?
         } else {
-            false
+            HandlerRun::None
         };
 
         Ok(Ok(ret))
@@ -849,7 +864,7 @@ impl WasiEnv {
     pub(crate) fn process_signals_internal(
         ctx: &mut FunctionEnvMut<'_, Self>,
         mut signals: Vec<Signal>,
-    ) -> Result<bool, WasiError> {
+    ) -> Result<HandlerRun, WasiError> {
         let env = ctx.data();
         let env_inner = env
             .try_inner()
@@ -883,11 +898,15 @@ impl WasiEnv {
                 }
             }
 
+            let mut run = HandlerRun::None;
             for signal in signals {
                 // Skip over Sigwakeup, which is host-side-only
                 if matches!(signal, Signal::Sigwakeup) {
                     continue;
                 }
+                // Linux goes by the action at delivery: the callback may change it
+                // (SA_RESETHAND, or a handler that calls sigaction).
+                let action = *ctx.data().state.sigactions.lock().unwrap();
 
                 tracing::trace!(
                     pid=%ctx.data().pid(),
@@ -895,27 +914,41 @@ impl WasiEnv {
                     "processing signal via handler",
                 );
                 let mut asyncify = AsyncifyCallWrapper::new(ctx.as_ref());
-                if let Err(err) = handler.call_wrapped(ctx, &mut asyncify, signal as i32) {
-                    match err.downcast::<WasiError>() {
-                        Ok(wasi_err) => {
-                            tracing::warn!(
-                                pid=%ctx.data().pid(),
-                                wasi_err=&wasi_err as &dyn std::error::Error,
-                                "signal handler wasi error",
-                            );
-                            return Err(wasi_err);
-                        }
-                        Err(runtime_err) => {
-                            // anything other than a kill command should report
-                            // the error, killed things may not gracefully close properly
-                            if signal != Signal::Sigkill {
+                // A reporting callback says whether a handler ran (not for a blocked,
+                // ignored or default signal); a plain one leaves it to proc_sigaction.
+                let called = match &handler {
+                    SignalCallback::Plain(f) => f
+                        .call_wrapped(ctx, &mut asyncify, signal as i32)
+                        .map(|()| action.has_handler(signal)),
+                    SignalCallback::Reporting(f) => f
+                        .call_wrapped(ctx, &mut asyncify, signal as i32)
+                        .map(|ran| ran != 0),
+                };
+                match called {
+                    Ok(true) => run = run.and(action.restarts(signal)),
+                    Ok(false) => {}
+                    Err(err) => {
+                        match err.downcast::<WasiError>() {
+                            Ok(wasi_err) => {
                                 tracing::warn!(
                                     pid=%ctx.data().pid(),
-                                    runtime_err=&runtime_err as &dyn std::error::Error,
-                                    "signal handler runtime error",
+                                    wasi_err=&wasi_err as &dyn std::error::Error,
+                                    "signal handler wasi error",
                                 );
+                                return Err(wasi_err);
                             }
-                            return Err(WasiError::Exit(Errno::Intr.into()));
+                            Err(runtime_err) => {
+                                // anything other than a kill command should report
+                                // the error, killed things may not gracefully close properly
+                                if signal != Signal::Sigkill {
+                                    tracing::warn!(
+                                        pid=%ctx.data().pid(),
+                                        runtime_err=&runtime_err as &dyn std::error::Error,
+                                        "signal handler runtime error",
+                                    );
+                                }
+                                return Err(WasiError::Exit(Errno::Intr.into()));
+                            }
                         }
                     }
                 }
@@ -924,10 +957,10 @@ impl WasiEnv {
                     "signal processed",
                 );
             }
-            Ok(true)
+            Ok(run)
         } else {
             tracing::trace!("no signal handler");
-            Ok(false)
+            Ok(HandlerRun::None)
         }
     }
 

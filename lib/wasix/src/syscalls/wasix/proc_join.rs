@@ -10,7 +10,11 @@ use crate::{WasiProcess, syscalls::*};
 #[derive(Serialize, Deserialize)]
 enum JoinStatusResult {
     Nothing,
-    ExitNormal(WasiProcessId, ExitCode),
+    /// WNOHANG and no child has changed state: the pid reads as `Some(0)`, which waitpid
+    /// returns as 0 with every libc (one that maps the status `Nothing` to 0, and one
+    /// that returns the pid as it reads it).
+    Running,
+    Exited(WasiProcessId, ExitCode),
     Err(Errno),
 }
 
@@ -52,14 +56,25 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
                     tag: JoinStatusType::Nothing,
                     u: JoinStatusUnion { nothing: 0 },
                 },
-                JoinStatusResult::ExitNormal(pid, exit_code) => {
+                JoinStatusResult::Running => {
+                    let option_pid = OptionPid {
+                        tag: OptionTag::Some,
+                        pid: 0,
+                    };
+                    pid_ptr.write(&view, option_pid).ok();
+                    JoinStatus {
+                        tag: JoinStatusType::Nothing,
+                        u: JoinStatusUnion { nothing: 0 },
+                    }
+                }
+                JoinStatusResult::Exited(pid, exit_code) => {
                     let option_pid = OptionPid {
                         tag: OptionTag::Some,
                         pid: pid.raw() as Pid,
                     };
                     pid_ptr.write(&view, option_pid).ok();
 
-                    JoinStatus::exit_normal(exit_code)
+                    JoinStatus::exited(exit_code)
                 }
                 JoinStatusResult::Err(err) => {
                     ret = err;
@@ -115,26 +130,32 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
 
             // We wait for any process to exit (if it takes too long
             // then we go into a deep sleep)
-            let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
-                let child_exit = process.join_any_child().await;
-                match child_exit {
-                    Ok(Some((pid, exit_code))) => {
-                        tracing::trace!(%pid, %exit_code, "triggered child join");
-                        trace!(ret_id = pid.raw(), exit_code = exit_code.raw());
-                        JoinStatusResult::ExitNormal(pid, exit_code)
+            let res = __asyncify_with_deep_sleep::<M, _, _>(
+                ctx,
+                AfterHandler::InterruptUnlessRestart,
+                async move {
+                    let child_exit = process.join_any_child().await;
+                    match child_exit {
+                        Ok(Some((pid, exit_code))) => {
+                            tracing::trace!(%pid, %exit_code, "triggered child join");
+                            trace!(ret_id = pid.raw(), exit_code = exit_code.raw());
+                            JoinStatusResult::Exited(pid, exit_code)
+                        }
+                        Ok(None) => {
+                            tracing::trace!("triggered child join (no child)");
+                            JoinStatusResult::Err(Errno::Child)
+                        }
+                        Err(err) => {
+                            tracing::trace!(%err, "error triggered on child join");
+                            JoinStatusResult::Err(err)
+                        }
                     }
-                    Ok(None) => {
-                        tracing::trace!("triggered child join (no child)");
-                        JoinStatusResult::Err(Errno::Child)
-                    }
-                    Err(err) => {
-                        tracing::trace!(%err, "error triggered on child join");
-                        JoinStatusResult::Err(err)
-                    }
-                }
-            })?;
+                },
+            )?;
             return match res {
                 AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),
+                // A signal handler ran first: waitpid gives EINTR, no child is reaped.
+                AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
                 AsyncifyAction::Unwind => Ok(Errno::Success),
             };
         }
@@ -157,6 +178,7 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
         inner.children.retain(|c| c.pid != pid);
         process
     };
+    let was_child = process.is_some();
 
     // Otherwise it could be the case that we are waiting for a process
     // that is not a child of this process but may still be running
@@ -177,20 +199,36 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
         if flags.contains(JoinFlags::NON_BLOCKING) {
             if let Some(status) = process.try_join() {
                 let exit_code = status.unwrap_or_else(|_| Errno::Child.into());
-                ret_result(ctx, JoinStatusResult::ExitNormal(pid, exit_code))
+                ret_result(ctx, JoinStatusResult::Exited(pid, exit_code))
             } else {
-                ret_result(ctx, JoinStatusResult::Nothing)
+                // Still running: WNOHANG reaps nothing, so the child stays a child.
+                if was_child {
+                    ctx.data().process.lock().children.push(process);
+                }
+                ret_result(ctx, JoinStatusResult::Running)
             }
         } else {
             // Wait for the process to finish
             let process2 = process.clone();
-            let res = __asyncify_with_deep_sleep::<M, _, _>(ctx, async move {
-                let exit_code = process.join().await.unwrap_or_else(|_| Errno::Child.into());
-                tracing::trace!(%exit_code, "triggered child join");
-                JoinStatusResult::ExitNormal(pid, exit_code)
-            })?;
+            let res = __asyncify_with_deep_sleep::<M, _, _>(
+                ctx,
+                AfterHandler::InterruptUnlessRestart,
+                async move {
+                    let exit_code = process.join().await.unwrap_or_else(|_| Errno::Child.into());
+                    tracing::trace!(%exit_code, "triggered child join");
+                    JoinStatusResult::Exited(pid, exit_code)
+                },
+            )?;
             match res {
                 AsyncifyAction::Finish(ctx, result) => ret_result(ctx, result),
+                // A signal handler ran first: waitpid gives EINTR and the child stays
+                // unreaped, so it goes back into the list of children it was taken from.
+                AsyncifyAction::Interrupted(ctx) => {
+                    if was_child {
+                        ctx.data().process.lock().children.push(process2);
+                    }
+                    Ok(Errno::Intr)
+                }
                 AsyncifyAction::Unwind => Ok(Errno::Success),
             }
         }

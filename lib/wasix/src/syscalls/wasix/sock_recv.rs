@@ -40,15 +40,23 @@ pub fn sock_recv<M: MemorySize>(
         let pid = ctx.data().pid();
         let tid = ctx.data().tid();
 
-        let res = sock_recv_internal::<M>(
-            &mut ctx,
-            sock,
-            ri_data,
-            ri_data_len,
-            ri_flags,
-            ro_data_len,
-            ro_flags,
-        )?;
+        // A signal that ends the wait runs here; the recv goes on with SA_RESTART and
+        // ends with EINTR without it.
+        let res = loop {
+            let res = sock_recv_internal::<M>(
+                &mut ctx,
+                sock,
+                ri_data,
+                ri_data_len,
+                ri_flags,
+                ro_data_len,
+                ro_flags,
+            )?;
+            if res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)? {
+                continue;
+            }
+            break res;
+        };
 
         sock_recv_internal_handler(ctx, res, ro_data_len, ro_flags)
     }
@@ -115,7 +123,7 @@ pub(super) fn sock_recv_internal<M: MemorySize>(
     let memory = unsafe { env.memory_view(ctx) };
     let peek = (ri_flags & __WASI_SOCK_RECV_INPUT_PEEK) != 0;
     let nonblocking_flag = (ri_flags & __WASI_SOCK_RECV_INPUT_DONT_WAIT) != 0;
-    let data = wasi_try_ok_ok!(__sock_asyncify(
+    let data = wasi_try_ok_ok!(__sock_asyncify_until_signal(
         env,
         sock,
         Rights::SOCK_RECV,
@@ -142,11 +150,12 @@ pub(super) fn sock_recv_internal<M: MemorySize>(
                     .unwrap_or(Duration::from_secs(30));
 
                 let local_read = match socket
+                    // After the first data, a readv takes only what is there.
                     .recv(
                         env.tasks().deref(),
                         buf.as_mut_uninit(),
                         Some(timeout),
-                        nonblocking,
+                        nonblocking || total_read > 0,
                         peek,
                     )
                     .await
