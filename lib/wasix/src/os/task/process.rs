@@ -25,7 +25,8 @@ use wasmer_wasix_types::{
 };
 
 use crate::{
-    WasiThread, WasiThreadHandle, WasiThreadId, os::task::signal::WasiSignalInterval,
+    VirtualTaskManager, WasiThread, WasiThreadHandle, WasiThreadId,
+    os::task::signal::{MIN_SIGNAL_INTERVAL, WasiSignalInterval, next_signal_tick},
     syscalls::platform_clock_time_get,
 };
 
@@ -163,6 +164,8 @@ pub struct WasiProcessInner {
     pub thread_count: u32,
     /// Signals that will be triggered at specific intervals
     pub signal_intervals: HashMap<Signal, WasiSignalInterval>,
+    /// The generation of the last timer set in `signal_intervals`
+    pub signal_interval_generation: u64,
     /// List of all the children spawned from this thread
     pub children: Vec<WasiProcess>,
     /// Represents a checkpoint which blocks all the threads
@@ -436,6 +439,7 @@ impl WasiProcess {
                 threads: Default::default(),
                 thread_count: Default::default(),
                 signal_intervals: Default::default(),
+                signal_interval_generation: 0,
                 children: Default::default(),
                 checkpoint: WasiProcessCheckpoint::Execute,
                 wakers: Default::default(),
@@ -797,28 +801,77 @@ impl WasiProcess {
         })
     }
 
-    /// Signals one of the threads every interval
-    pub fn signal_interval(&self, signal: Signal, interval: Option<Duration>, repeat: bool) {
+    /// Raises `signal` in this process after every `interval` (once unless
+    /// `repeat`); `None` stops the signal's timer. A host task on `tasks`
+    /// sleeps and raises the signal, so it arrives like any other signal: at
+    /// the next syscall of a running thread, and it wakes a thread that is
+    /// blocked in a syscall.
+    pub fn signal_interval(
+        &self,
+        signal: Signal,
+        interval: Option<Duration>,
+        repeat: bool,
+        tasks: &Arc<dyn VirtualTaskManager>,
+    ) {
         let mut inner = self.inner.0.lock().unwrap();
-
-        let interval = match interval {
-            None => {
-                inner.signal_intervals.remove(&signal);
-                return;
-            }
-            Some(a) => a,
+        let Some(interval) = interval else {
+            inner.signal_intervals.remove(&signal);
+            return;
         };
-
-        let now = platform_clock_time_get(Snapshot0Clockid::Monotonic, 1_000_000).unwrap() as u128;
+        let interval = interval.max(MIN_SIGNAL_INTERVAL);
+        inner.signal_interval_generation += 1;
+        let generation = inner.signal_interval_generation;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        // Replaces the signal's old timer, whose task ends when its `stop`
+        // is dropped here
         inner.signal_intervals.insert(
             signal,
             WasiSignalInterval {
                 signal,
                 interval,
-                last_signal: now,
                 repeat,
+                generation,
+                stop,
             },
         );
+        drop(inner);
+
+        let process = Arc::downgrade(&self.inner);
+        let sleeper = tasks.clone();
+        let start = monotonic_nanos();
+        let interval_ns = interval.as_nanos();
+        let spawned = tasks.task_shared(Box::new(move || {
+            Box::pin(async move {
+                let mut tick: u128 = 1;
+                loop {
+                    // sleep until the tick is due, not for a whole interval,
+                    // so the wake latency does not add up
+                    let due = start + tick * interval_ns;
+                    let wait = due.saturating_sub(monotonic_nanos());
+                    let wait = Duration::from_nanos(u64::try_from(wait).unwrap_or(u64::MAX));
+                    tokio::select! {
+                        _ = sleeper.sleep_now(wait) => {}
+                        // set again, stopped, or the process ended
+                        _ = &mut stopped => return,
+                    }
+                    let Some(inner) = process.upgrade() else {
+                        return;
+                    };
+                    if !raise_signal_interval(&inner, signal, generation) {
+                        return;
+                    }
+                    tick = next_signal_tick(start, interval_ns, tick, monotonic_nanos());
+                }
+            })
+        }));
+        if let Err(err) = spawned {
+            tracing::warn!(
+                pid = %self.pid,
+                ?signal,
+                error = &err as &dyn std::error::Error,
+                "failed to start the interval timer"
+            );
+        }
     }
 
     /// Returns the number of active threads for this process
@@ -902,10 +955,12 @@ impl WasiProcess {
         tracing::trace!(%pid, %exit_code, "process-terminate");
         // FIXME: this is wrong, threads might still be running!
         // Need special logic for the main thread.
-        let guard = self.inner.0.lock().unwrap();
+        let mut guard = self.inner.0.lock().unwrap();
         for thread in guard.threads.values() {
             thread.set_status_finished(Ok(exit_code))
         }
+        // stops the host tasks of the interval timers
+        guard.signal_intervals.clear();
     }
 }
 
@@ -964,6 +1019,46 @@ fn signal_threads_internal(process: &LockableWasiProcessInner, signal: Signal) {
     for thread in guard.threads.values() {
         thread.signal(signal);
     }
+}
+
+/// The monotonic clock in nanoseconds, which interval timers count on
+fn monotonic_nanos() -> u128 {
+    platform_clock_time_get(Snapshot0Clockid::Monotonic, 1)
+        .map_or(0, |now| u128::try_from(now).unwrap_or(0))
+}
+
+/// Raises the signal of an interval timer that expired, if the timer is still
+/// the one of `generation`. Returns whether the timer runs on.
+///
+/// The signal goes to the process's own threads. `signal_process` would
+/// forward it to the children while the process waits for them, but a timer
+/// belongs to the process that set it.
+pub(crate) fn raise_signal_interval(
+    process: &LockableWasiProcessInner,
+    signal: Signal,
+    generation: u64,
+) -> bool {
+    let mut guard = process.0.lock().unwrap();
+    let Some(timer) = guard.signal_intervals.get(&signal) else {
+        return false;
+    };
+    if timer.generation != generation {
+        return false;
+    }
+    if guard.threads.is_empty() {
+        // the process has ended
+        guard.signal_intervals.remove(&signal);
+        return false;
+    }
+    let repeat = timer.repeat;
+    if !repeat {
+        guard.signal_intervals.remove(&signal);
+    }
+    trace!(pid = %guard.pid, ?signal, "signal-interval");
+    for thread in guard.threads.values() {
+        thread.signal(signal);
+    }
+    repeat
 }
 
 pub(super) fn wake_atomic_waiters(process: &WasiProcessInner, signal: Signal) {
