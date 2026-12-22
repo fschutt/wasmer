@@ -68,7 +68,15 @@ pub(crate) fn path_filestat_get_internal(
     path_string: &str,
 ) -> Result<Filestat, Errno> {
     if let Some(named) = state.fs.fd_named_by(fd, path_string) {
-        return stat_of_fd(state, named).map_err(no_such_fd);
+        let mut stat = stat_of_fd(state, named).map_err(no_such_fd)?;
+        // WASI has no type for a pipe, and cat of the uutils refuses /dev/fd/63
+        // without one. A file that can be read is the only type that does no harm:
+        // diff takes two devices or two sockets for one and does not read them. A
+        // newer libc gets S_IFIFO from `path_filestat_get2`.
+        if stat.st_filetype == Filetype::Unknown {
+            stat.st_filetype = Filetype::RegularFile;
+        }
+        return Ok(stat);
     }
     let root_dir = state.fs.get_dir_fd(fd)?;
     let (file_inode, owner) = state.fs.get_owned_inode_at_path_from_inode(
