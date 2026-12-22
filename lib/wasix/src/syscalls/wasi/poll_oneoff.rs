@@ -290,17 +290,15 @@ where
                         continue;
                     }
 
-                    // If the timeout duration is zero then this is an immediate check rather than
-                    // a sleep itself
-                    if clock_info.timeout == 0 {
-                        time_to_sleep = Duration::MAX;
-                    } else if clock_info.timeout == 1 {
-                        time_to_sleep = Duration::ZERO;
-                        clock_subs.push((clock_info, s.userdata));
+                    // A timeout of zero is an immediate check, as in WASI preview1: select()
+                    // with a zero timeout and ioctl(FIONREAD) of the libc pass it. poll()
+                    // passes 1 for the same, from when zero meant to wait forever.
+                    let sleep = if clock_info.timeout <= 1 {
+                        Duration::ZERO
                     } else {
                         // if the timeout is specified as an absolute time in the future,
                         // we should calculate the duration we need to sleep
-                        time_to_sleep = if clock_info
+                        if clock_info
                             .flags
                             .contains(Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
                         {
@@ -317,10 +315,11 @@ where
                         } else {
                             // if the timeout is not absolute, just use it as duration
                             Duration::from_nanos(clock_info.timeout)
-                        };
-
-                        clock_subs.push((clock_info, s.userdata));
-                    }
+                        }
+                    };
+                    // the first clock that is due ends the wait
+                    time_to_sleep = time_to_sleep.min(sleep);
+                    clock_subs.push((clock_info, s.userdata));
                     continue;
                 } else {
                     error!("polling not implemented for these clocks yet");
