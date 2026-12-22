@@ -226,6 +226,86 @@ mod tests {
 
     use super::*;
 
+    /// A guest thread whose host side panics (a panic injected while the
+    /// thread handle is alive) finishes with an error, not with success: the
+    /// process must not end with exit code 0 after a host panic.
+    #[test]
+    fn a_thread_whose_host_side_panics_does_not_finish_with_success() {
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let handle = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        let thread = handle.as_thread();
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _handle = handle;
+            panic!("injected host panic");
+        }));
+        assert!(unwound.is_err());
+        let status = thread.try_join().expect("the thread is finished");
+        assert!(status.is_err(), "status after a host panic: {status:?}");
+
+        // without a panic the dropped handle still means success
+        let handle = process
+            .new_thread(
+                WasiMemoryLayout::default(),
+                ThreadStartType::ThreadSpawn { start_ptr: 0 },
+            )
+            .unwrap();
+        let thread = handle.as_thread();
+        drop(handle);
+        assert!(matches!(thread.try_join(), Some(Ok(_))));
+    }
+
+    /// A host panic on a thread other than main ends the whole process: main
+    /// may wait for that thread forever, so it finishes with an error and gets
+    /// SIGKILL, and the process no longer reads as running.
+    #[test]
+    fn a_host_panic_on_another_thread_ends_the_whole_process() {
+        use wasmer_wasix_types::types::Signal;
+
+        let p = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = p.new_process(ModuleHash::random()).unwrap();
+        let main = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        let worker = process
+            .new_thread(
+                WasiMemoryLayout::default(),
+                ThreadStartType::ThreadSpawn { start_ptr: 0 },
+            )
+            .unwrap();
+        assert!(process.try_join().is_none());
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _worker = worker;
+            panic!("injected host panic");
+        }));
+        assert!(unwound.is_err());
+
+        let main_status = main.try_join().expect("main is finished");
+        assert!(main_status.is_err(), "main after a host panic: {main_status:?}");
+        assert!(main.has_signal(&[Signal::Sigkill]));
+        let process_status = process.try_join().expect("the process is finished");
+        assert!(
+            process_status.is_err(),
+            "process after a host panic: {process_status:?}"
+        );
+
+        // main's own handle still drops cleanly afterwards
+        drop(main);
+        assert_eq!(process.active_threads(), 0);
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {
