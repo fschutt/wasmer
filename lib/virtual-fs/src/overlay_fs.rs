@@ -726,6 +726,15 @@ where
         None
     }
 
+    fn links_from_own_root(&self) -> bool {
+        self.primary.links_from_own_root()
+            || self
+                .secondaries
+                .filesystems()
+                .into_iter()
+                .any(|fs| fs.links_from_own_root())
+    }
+
     fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
         // Writes go to the primary; a directory only the read-only
         // secondaries have holds nothing to flush.

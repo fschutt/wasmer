@@ -1,3 +1,4 @@
+use crate::host_place::{Place, Volume};
 use crate::{
     DirEntry, FileKey, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig,
     Owner, ReadDir, Result, VirtualFile,
@@ -21,7 +22,7 @@ use tokio::runtime::Handle;
 #[derive(Debug, Clone)]
 pub struct FileSystem {
     handle: Handle,
-    root: PathBuf,
+    volume: Arc<Volume>,
     /// Owners the guest recorded with `set_owner`, by host device and inode:
     /// an engine without privileges cannot chown, and the key follows the file
     /// through renames and hard links. Clones share the table.
@@ -69,38 +70,35 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     ret
 }
 
-fn path_suffix_to_guest_absolute(stripped: &Path) -> PathBuf {
-    let mut stripped = stripped.to_string_lossy().into_owned();
-    if std::path::MAIN_SEPARATOR == '\\' {
-        stripped = stripped.replace('\\', "/");
-    }
-
-    PathBuf::from(format!("/{}", stripped.trim_start_matches('/')))
-}
-
-fn strip_host_root(root: &Path, target: &Path) -> Option<PathBuf> {
-    target
-        .strip_prefix(root)
-        .ok()
-        .map(path_suffix_to_guest_absolute)
-}
-
-fn host_root_relative_target(root: &Path, target: PathBuf) -> PathBuf {
+/// The target of the link at `link` (relative to the volume). A link made on the host
+/// can name a place in the volume by its host path, which a guest does not know: it
+/// becomes the way there from the link. Every other target stays as it is written, and an
+/// absolute one is a path of the guest.
+fn guest_target(root: &Path, link: &Path, target: PathBuf) -> PathBuf {
     if root == Path::new("/") || !target.is_absolute() {
         return target;
     }
-
-    if let Some(target) = strip_host_root(root, &target) {
+    let inside = target.strip_prefix(root).ok().map(Path::to_owned);
+    let inside = inside.or_else(|| {
+        let canonical = canonicalize(&target).ok()?;
+        canonical.strip_prefix(root).ok().map(Path::to_owned)
+    });
+    let Some(inside) = inside else {
         return target;
+    };
+    let up = link
+        .parent()
+        .map_or(0, |folder| folder.components().count());
+    let way: PathBuf = std::iter::repeat_n(Component::ParentDir, up)
+        .chain(inside.components())
+        .collect();
+    if way.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else if std::path::MAIN_SEPARATOR == '\\' {
+        PathBuf::from(way.to_string_lossy().replace('\\', "/"))
+    } else {
+        way
     }
-
-    if let Ok(canonical_target) = canonicalize(&target)
-        && let Some(target) = strip_host_root(root, &canonical_target)
-    {
-        return target;
-    }
-
-    target
 }
 
 impl FileSystem {
@@ -109,27 +107,44 @@ impl FileSystem {
 
         Ok(FileSystem {
             handle,
-            root,
+            volume: Arc::new(Volume::new(&root)),
             owners: Default::default(),
         })
     }
 
-    fn prepare_path(&self, path: &Path) -> Result<PathBuf> {
+    /// `path` of the guest, relative to the volume.
+    fn relative(&self, path: &Path) -> Result<PathBuf> {
         let path = normalize_path(path);
 
         if matches!(path.components().next(), Some(Component::Prefix(..))) {
             return Err(FsError::InvalidInput);
         }
 
-        if self.root != Path::new("/") && path.starts_with(&self.root) {
+        let root = self.volume.root();
+        if root != Path::new("/") && path.starts_with(root) {
             return Err(FsError::InvalidInput);
         }
 
-        let path = path.strip_prefix("/").unwrap_or(&path);
-        let path = self.root.join(path);
+        Ok(path.strip_prefix("/").unwrap_or(&path).to_owned())
+    }
 
-        debug_assert!(path.starts_with(&self.root));
-        Ok(path)
+    /// The place of the last name of `path`, for a call that follows no link there.
+    fn entry(&self, path: &Path) -> Result<Place> {
+        Ok(self.volume.entry(&self.relative(path)?)?)
+    }
+
+    /// [`Self::entry`] of anything but the volume itself, which is not made, moved or removed.
+    fn below_root(&self, path: &Path) -> Result<Place> {
+        let path = self.relative(path)?;
+        if path.as_os_str().is_empty() {
+            return Err(FsError::BaseNotDirectory);
+        }
+        Ok(self.volume.entry(&path)?)
+    }
+
+    /// The place that `path` leads to.
+    fn target(&self, path: &Path) -> Result<Place> {
+        Ok(self.volume.target(&self.relative(path)?)?)
     }
 
     /// `md` (made from `host`) with the owner the guest recorded, if any.
@@ -204,33 +219,44 @@ fn file_time(nanos: u64) -> FileTime {
 
 impl crate::FileSystem for FileSystem {
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
-        let path = self.prepare_path(path)?;
+        let link = self.relative(path)?;
+        let target = fs::read_link(self.volume.entry(&link)?)?;
+        Ok(guest_target(self.volume.root(), &link, target))
+    }
 
-        let target = fs::read_link(path)?;
-        Ok(host_root_relative_target(&self.root, target))
+    /// The link is one of the host, so it is there after the program too. Only where no
+    /// call of a guest can follow it out of the volume; elsewhere WASIX keeps it in memory.
+    #[cfg(unix)]
+    fn create_symlink(&self, source: &Path, target: &Path) -> Result<()> {
+        if !self.volume.is_confined() {
+            return Err(FsError::Unsupported);
+        }
+        std::os::unix::fs::symlink(source, self.entry(target)?).map_err(Into::into)
     }
 
     #[cfg(unix)]
     fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let path = self.prepare_path(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & 0o1777))?;
+        fs::set_permissions(
+            self.target(path)?,
+            fs::Permissions::from_mode(mode & 0o1777),
+        )?;
         Ok(())
     }
 
     #[cfg(unix)]
     fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
-        let path = self.prepare_path(path)?;
-        let key = file_key(&fs::symlink_metadata(path)?).ok_or(FsError::Unsupported)?;
+        let key =
+            file_key(&fs::symlink_metadata(self.entry(path)?)?).ok_or(FsError::Unsupported)?;
         self.owners.write().unwrap().insert(key, (uid, gid));
         Ok(())
     }
 
     fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
-        let path = self.prepare_path(path)?;
-        let old = fs::symlink_metadata(&path)?;
+        let place = self.entry(path)?;
+        let old = fs::symlink_metadata(&place)?;
         filetime::set_symlink_file_times(
-            &path,
+            &place,
             atime.map_or_else(|| FileTime::from_last_access_time(&old), file_time),
             mtime.map_or_else(|| FileTime::from_last_modification_time(&old), file_time),
         )?;
@@ -240,37 +266,29 @@ impl crate::FileSystem for FileSystem {
     #[cfg(unix)]
     fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let path = self.prepare_path(path)?;
-        if path.parent().is_none() {
-            return Err(FsError::BaseNotDirectory);
-        }
+        let place = self.below_root(path)?;
         // The host's umask can only take bits away, so the directory never
         // shows more than `mode`; the chmod then gives it exactly `mode`.
-        fs::DirBuilder::new().mode(mode & 0o777).create(&path)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o1777))?;
+        fs::DirBuilder::new().mode(mode & 0o777).create(&place)?;
+        fs::set_permissions(
+            self.target(path)?,
+            fs::Permissions::from_mode(mode & 0o1777),
+        )?;
         Ok(())
     }
 
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
-        let path = self.prepare_path(path)?;
+        let place = self.target(path)?;
+        let folder = Path::new("/").join(self.relative(path)?);
 
-        let read_dir = fs::read_dir(path)?;
-        let mut data = read_dir
+        let mut data = fs::read_dir(&place)?
             .map(|entry| {
                 let entry = entry?;
-
-                let path = entry
-                    .path()
-                    .strip_prefix(&self.root)
-                    .map_err(|_| FsError::InvalidData)?
-                    .to_owned();
-                let path = Path::new("/").join(path);
-
                 let metadata = fs::symlink_metadata(entry.path())?;
                 let converted = metadata.clone().try_into()?;
 
                 Ok(DirEntry {
-                    path,
+                    path: folder.join(entry.file_name()),
                     metadata: Ok(self.with_recorded_owner(&metadata, converted)),
                 })
             })
@@ -281,11 +299,11 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
-        let path = self.prepare_path(path)?;
+        let place = self.target(path)?;
 
         // The type of an entry comes with the entry on most systems, so this asks nothing but
         // the folder itself.
-        fs::read_dir(path)?
+        fs::read_dir(&place)?
             .map(|entry| {
                 let entry = entry?;
                 Ok(ListedEntry {
@@ -298,90 +316,43 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
-        let path = self.prepare_path(path)?;
-
-        if path.parent().is_none() {
-            return Err(FsError::BaseNotDirectory);
-        }
-
-        fs::create_dir(path).map_err(Into::into)
+        fs::create_dir(self.below_root(path)?).map_err(Into::into)
     }
 
     fn remove_dir(&self, path: &Path) -> Result<()> {
-        let path = self.prepare_path(path)?;
+        let place = self.below_root(path)?;
 
-        if path.parent().is_none() {
-            return Err(FsError::BaseNotDirectory);
-        }
-
+        let host = fs::symlink_metadata(&place)?;
         // https://github.com/rust-lang/rust/issues/86442
         // DirectoryNotEmpty is not implemented consistently
-        if path.is_dir()
-            && fs::read_dir(&path)
-                .map(|mut s| s.next().is_some())
-                .unwrap_or(false)
+        if host.is_dir()
+            && self
+                .target(path)
+                .is_ok_and(|folder| fs::read_dir(&folder).is_ok_and(|mut s| s.next().is_some()))
         {
             return Err(FsError::DirectoryNotEmpty);
         }
-        let host = fs::symlink_metadata(&path).ok();
-        fs::remove_dir(&path)?;
-        if let Some(host) = host {
-            self.forget_owner_if_last_link(&host);
-        }
+        fs::remove_dir(&place)?;
+        self.forget_owner_if_last_link(&host);
         Ok(())
     }
 
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            use filetime::{FileTime, set_file_mtime};
-            let norm_from = normalize_path(from);
-            let norm_to = normalize_path(to);
-
-            if norm_from.parent().is_none() {
-                return Err(FsError::BaseNotDirectory);
-            }
-            if norm_to.parent().is_none() {
-                return Err(FsError::BaseNotDirectory);
-            }
-
-            let from = self.prepare_path(from)?;
-            let to = self.prepare_path(to)?;
-
-            if !from.exists() {
-                return Err(FsError::EntryNotFound);
-            }
-            let from_parent = from.parent().unwrap();
-            let to_parent = to.parent().unwrap();
-            if !from_parent.exists() {
-                return Err(FsError::EntryNotFound);
-            }
-            if !to_parent.exists() {
-                return Err(FsError::EntryNotFound);
-            }
-            fs::rename(&from, &to).map_err(FsError::from)?;
-            let _ = set_file_mtime(&to, FileTime::now()).map(|_| ());
-            Ok(())
+            fs::rename(self.below_root(from)?, self.below_root(to)?).map_err(Into::into)
         })
     }
 
     // Creates the link on disk. Without this method, WASIX only keeps the link
     // in memory, and it is lost when the program exits.
     fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
-        let source = self.prepare_path(source)?;
-        let target = self.prepare_path(target)?;
-
-        fs::hard_link(source, target).map_err(Into::into)
+        fs::hard_link(self.entry(source)?, self.entry(target)?).map_err(Into::into)
     }
 
     fn remove_file(&self, path: &Path) -> Result<()> {
-        let path = self.prepare_path(path)?;
-
-        if path.parent().is_none() {
-            return Err(FsError::BaseNotDirectory);
-        }
-
-        let host = fs::symlink_metadata(&path).ok();
-        fs::remove_file(&path)?;
+        let place = self.below_root(path)?;
+        let host = fs::symlink_metadata(&place).ok();
+        fs::remove_file(&place)?;
         if let Some(host) = host {
             self.forget_owner_if_last_link(&host);
         }
@@ -393,38 +364,31 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
-        let path = self.prepare_path(path).ok()?;
-        host_lock_key(&fs::metadata(path).ok()?)
+        host_lock_key(&fs::metadata(self.target(path).ok()?).ok()?)
     }
 
     fn metadata(&self, path: &Path) -> Result<Metadata> {
-        let path = self.prepare_path(path)?;
-
-        self.host_metadata(fs::metadata(path)?)
+        self.host_metadata(fs::metadata(self.target(path)?)?)
     }
 
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata> {
-        let path = self.prepare_path(path)?;
-
-        self.host_metadata(fs::symlink_metadata(path)?)
+        self.host_metadata(fs::symlink_metadata(self.entry(path)?)?)
     }
 
     fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
-        let path = self.prepare_path(path)?;
-
-        crate::host_statfs::host_statfs(&path).map_err(Into::into)
+        crate::host_statfs::host_statfs(&self.target(path)?).map_err(Into::into)
     }
 
     fn sync_dir(&self, path: &Path) -> Result<()> {
-        let path = self.prepare_path(path)?;
+        let place = self.target(path)?;
 
-        if !fs::metadata(&path)?.is_dir() {
+        if !fs::metadata(&place)?.is_dir() {
             return Err(FsError::BaseNotDirectory);
         }
         // A directory opened read-only flushes its entries with fsync on
         // Unix. Windows has no handle to flush a directory through.
         #[cfg(unix)]
-        fs::File::open(&path)?.sync_all()?;
+        fs::File::open(&place)?.sync_all()?;
         Ok(())
     }
 }
@@ -513,7 +477,7 @@ impl crate::FileOpener for FileSystem {
         path: &Path,
         conf: &OpenOptionsConfig,
     ) -> Result<Box<dyn VirtualFile + Send + Sync + 'static>> {
-        let path = self.prepare_path(path)?;
+        let path = self.relative(path)?;
 
         // TODO: handle create implying write, etc.
         let read = conf.read();
@@ -542,24 +506,50 @@ impl crate::FileOpener for FileSystem {
             use std::os::unix::fs::OpenOptionsExt;
             oo.mode(mode & 0o777);
         }
-        let file = oo.open(&path)?;
+        #[cfg(unix)]
+        let (flags, new_mode) = (
+            open_flags(conf, append)?,
+            create_mode.unwrap_or(0o666) & 0o777,
+        );
+        #[cfg(not(unix))]
+        let (flags, new_mode) = (0, 0);
+        let file = self.volume.open(&path, &oo, flags, new_mode)?;
         // The host's umask may have taken bits away; give it exactly `mode`.
         #[cfg(unix)]
         if let Some(mode) = create_mode {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(mode & 0o1777))?;
         }
-        Ok(file).map(|file| {
-            Box::new(File::new(
-                self.handle.clone(),
-                file,
-                path.to_owned(),
-                read,
-                write,
-                append,
-            )) as Box<dyn VirtualFile + Send + Sync + 'static>
-        })
+        let host_path = self.volume.root().join(&path);
+        let mut file = File::new(self.handle.clone(), file, host_path, read, write, append);
+        file.volume = Some((self.volume.clone(), path));
+        Ok(Box::new(file))
     }
+}
+
+/// `conf` as the flags of `open(2)`, as the standard library has them.
+#[cfg(unix)]
+fn open_flags(conf: &OpenOptionsConfig, append: bool) -> Result<i32> {
+    let access = match (conf.read(), conf.write(), append) {
+        (true, false, false) => libc::O_RDONLY,
+        (false, true, false) => libc::O_WRONLY,
+        (true, true, false) => libc::O_RDWR,
+        (false, _, true) => libc::O_WRONLY | libc::O_APPEND,
+        (true, _, true) => libc::O_RDWR | libc::O_APPEND,
+        (false, false, false) => return Err(FsError::InvalidInput),
+    };
+    let writes = conf.write() || append;
+    if !writes && (conf.create() || conf.create_new() || conf.truncate()) {
+        return Err(FsError::InvalidInput);
+    }
+    let made = match (conf.create(), conf.truncate(), conf.create_new()) {
+        (_, _, true) => libc::O_CREAT | libc::O_EXCL,
+        (true, true, false) => libc::O_CREAT | libc::O_TRUNC,
+        (true, false, false) => libc::O_CREAT,
+        (false, true, false) => libc::O_TRUNC,
+        (false, false, false) => 0,
+    };
+    Ok(access | made)
 }
 
 /// A thin wrapper around `std::fs::File`
@@ -569,6 +559,8 @@ pub struct File {
     inner: tfs::File,
     inner_std: fs::File,
     pub host_path: PathBuf,
+    /// The volume it was opened in, and its path there.
+    volume: Option<(Arc<Volume>, PathBuf)>,
     /// Whether this is a regular file. It is asked at the first read, write or seek, so that a
     /// file which is only opened and closed does not pay for it. A regular file reads, writes and
     /// seeks on the calling thread. Every other kind of file (a FIFO, a character device, a
@@ -612,6 +604,7 @@ impl File {
             inner_std: file,
             inner: async_file,
             host_path,
+            volume: None,
             regular: None,
             seek_result: None,
         }
@@ -727,7 +720,11 @@ impl VirtualFile for File {
     }
 
     fn unlink(&mut self) -> Result<()> {
-        fs::remove_file(&self.host_path).map_err(Into::into)
+        match &self.volume {
+            Some((volume, path)) => fs::remove_file(volume.entry(path)?),
+            None => fs::remove_file(&self.host_path),
+        }
+        .map_err(Into::into)
     }
 
     fn get_special_fd(&self) -> Option<u32> {

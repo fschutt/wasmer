@@ -180,6 +180,10 @@ impl WebcVolumeFileSystem {
 }
 
 impl FileSystem for WebcVolumeFileSystem {
+    fn links_from_own_root(&self) -> bool {
+        true
+    }
+
     fn readlink(&self, path: &Path) -> crate::Result<PathBuf> {
         let path = normalize(path).map_err(|_| FsError::InvalidInput)?;
 
