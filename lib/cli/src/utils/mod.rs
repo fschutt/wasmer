@@ -1,8 +1,8 @@
 //! Utility functions for the WebAssembly module
 
-pub(crate) #[cfg(unix)]
+#[cfg(unix)]
 mod limits;
-mod package_wizard;
+pub(crate) mod package_wizard;
 pub(crate) mod prompts;
 pub(crate) mod render;
 pub(crate) mod timestamp;
