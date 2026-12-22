@@ -1,6 +1,9 @@
 //! The engine's `/proc` view: `/proc/mounts` and `/proc/self/mounts`, rendered
 //! on each open from the live mount table, in Linux's format, so `getmntent`
-//! and `fopen("/proc/mounts")` see the guest's mounts.
+//! and `fopen("/proc/mounts")` see the guest's mounts; and `/proc/self/exe`, a
+//! symlink to the running program. The view is shared by every process of
+//! the file system, so it holds no program: each process's
+//! [`WasiFs`](super::WasiFs) resolves `/proc/self/exe` to its own.
 //!
 //! The view only exists when the guest's root has no `/proc` of its own.
 
@@ -18,6 +21,9 @@ pub(crate) enum ProcNode {
     Dir,
     /// `/proc/mounts` and `/proc/self/mounts`.
     Mounts,
+    /// `/proc/self/exe`. Here it is a symlink without a target, as for a
+    /// process that runs no program file.
+    SelfExe,
 }
 
 pub(crate) const PROC_DIR: &str = "/proc";
@@ -27,6 +33,7 @@ pub(crate) fn proc_node(path: &Path) -> Option<ProcNode> {
     match path.to_str()? {
         "/proc" | "/proc/self" => Some(ProcNode::Dir),
         "/proc/mounts" | "/proc/self/mounts" => Some(ProcNode::Mounts),
+        "/proc/self/exe" => Some(ProcNode::SelfExe),
         _ => None,
     }
 }
@@ -40,7 +47,7 @@ pub(crate) fn under_proc(path: &Path) -> bool {
 pub(crate) fn proc_dir_entries(path: &Path, root: &MountFileSystem) -> Vec<DirEntry> {
     let names: &[(&str, ProcNode)] = match path.to_str() {
         Some("/proc") => &[("mounts", ProcNode::Mounts), ("self", ProcNode::Dir)],
-        Some("/proc/self") => &[("mounts", ProcNode::Mounts)],
+        Some("/proc/self") => &[("exe", ProcNode::SelfExe), ("mounts", ProcNode::Mounts)],
         _ => &[],
     };
     names
@@ -52,7 +59,7 @@ pub(crate) fn proc_dir_entries(path: &Path, root: &MountFileSystem) -> Vec<DirEn
         .collect()
 }
 
-/// The metadata of a `/proc` node: read-only directories and files.
+/// The metadata of a `/proc` node: read-only directories, files and symlinks.
 pub(crate) fn proc_metadata(node: ProcNode, root: &MountFileSystem) -> Metadata {
     match node {
         ProcNode::Dir => Metadata {
@@ -62,6 +69,13 @@ pub(crate) fn proc_metadata(node: ProcNode, root: &MountFileSystem) -> Metadata 
         ProcNode::Mounts => Metadata {
             ft: FileType::new_file(),
             len: render_mounts(root).len() as u64,
+            ..Default::default()
+        },
+        ProcNode::SelfExe => Metadata {
+            ft: FileType {
+                symlink: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
     }
@@ -165,6 +179,11 @@ mod tests {
             proc_node(Path::new("/proc/self/mounts")),
             Some(ProcNode::Mounts)
         );
+        assert_eq!(
+            proc_node(Path::new("/proc/self/exe")),
+            Some(ProcNode::SelfExe)
+        );
+        assert_eq!(proc_node(Path::new("/proc/exe")), None);
         assert_eq!(proc_node(Path::new("/proc/cpuinfo")), None);
         assert_eq!(proc_node(Path::new("/procx")), None);
         assert!(under_proc(Path::new("/proc/cpuinfo")));
