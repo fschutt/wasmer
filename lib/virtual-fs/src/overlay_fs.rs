@@ -725,6 +725,15 @@ where
         }
         None
     }
+
+    fn sync_dir(&self, path: &Path) -> Result<(), FsError> {
+        // Writes go to the primary; a directory only the read-only
+        // secondaries have holds nothing to flush.
+        match self.primary.sync_dir(path) {
+            Err(e) if should_continue(e) => Ok(()),
+            other => other,
+        }
+    }
 }
 
 impl<P, S> FileOpener for OverlayFileSystem<P, S>

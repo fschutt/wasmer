@@ -123,6 +123,11 @@ where
     fn lock_key_at(&self, path: &std::path::Path) -> Option<crate::FileKey> {
         self.0.lock_key_at(path)
     }
+
+    #[tracing::instrument(level = "trace", skip(self), err)]
+    fn sync_dir(&self, path: &std::path::Path) -> crate::Result<()> {
+        self.0.sync_dir(path)
+    }
 }
 
 impl<F> FileOpener for TraceFileSystem<F>

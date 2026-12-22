@@ -93,4 +93,8 @@ impl FileSystem for ArcFileSystem {
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
         self.fs.lock_key_at(path)
     }
+
+    fn sync_dir(&self, path: &Path) -> Result<()> {
+        self.fs.sync_dir(path)
+    }
 }
