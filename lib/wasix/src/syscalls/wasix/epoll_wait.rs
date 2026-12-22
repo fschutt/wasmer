@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     WasiInodes,
     fs::{InodeValFilePollGuard, InodeValFilePollGuardJoin},
-    os::epoll::{EpollFd, drain_ready_events},
+    os::epoll::{EpollFd, drain_ready_events, rearm_level_triggered},
     state::PollEventSet,
     syscalls::*,
 };
@@ -45,6 +45,8 @@ pub fn epoll_wait<M: MemorySize + 'static>(
             _ => return Ok(Errno::Inval),
         }
     };
+
+    let epoll_state_of_call = epoll_state.clone();
 
     // We enter a controlled loop that will continuously poll and react to
     // epoll events until something of interest needs to be returned to the
@@ -142,6 +144,9 @@ pub fn epoll_wait<M: MemorySize + 'static>(
     {
         return Ok(process_events(&ctx, events));
     }
+
+    // After a rewind the call is over: only here a wait begins.
+    rearm_level_triggered(&epoll_state_of_call);
 
     // We use asyncify with a deep sleep to wait on new IO events
     let res = __asyncify_with_deep_sleep::<M, Result<Vec<(EpollFd, EpollType)>, Errno>, _>(

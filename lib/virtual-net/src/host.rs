@@ -344,6 +344,10 @@ impl VirtualTcpListener for LocalTcpListener {
     }
 
     fn set_handler(&mut self, mut handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
+        // the kernel does not tell again of what was taken from it already
+        if !self.backlog.is_empty() {
+            handler.push_interest(InterestType::Readable);
+        }
         if let HandlerGuardState::ExternalHandler(guard) = &mut self.handler_guard {
             match guard.replace_handler(handler) {
                 Ok(()) => return Ok(()),
@@ -810,6 +814,10 @@ impl VirtualSocket for LocalTcpStream {
     }
 
     fn set_handler(&mut self, mut handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
+        // the kernel does not tell again of what was taken from it already
+        if !self.buffer.is_empty() {
+            handler.push_interest(InterestType::Readable);
+        }
         if let HandlerGuardState::ExternalHandler(guard) = &mut self.handler_guard {
             match guard.replace_handler(handler) {
                 Ok(()) => return Ok(()),
