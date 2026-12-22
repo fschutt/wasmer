@@ -486,6 +486,9 @@ fn path_open_internal_with_symlink_depth(
                         let mut existing = handle.as_ref().unwrap().write().unwrap();
                         *existing = file;
                     }
+                    if minimum_rights.truncate {
+                        inode.stat.write().unwrap().st_size = 0;
+                    }
                 }
 
                 if let Some(file_handle) = handle.as_ref()
