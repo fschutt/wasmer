@@ -943,6 +943,28 @@ where
 thread_local! {
     static YIELDER: Cell<Option<NonNull<Yielder<(), UnwindReason>>>> = const { Cell::new(None) };
     static TRAP_HANDLER: AtomicPtr<TrapHandlerContext> = const { AtomicPtr::new(ptr::null_mut()) };
+    /// The Wasm stack this thread runs on, lowest usable address and size.
+    static WASM_STACK: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// How deep the Wasm stack was when it called the host.
+    static WASM_STACK_TOP: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The stack that Wasm code of a thread runs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmStack {
+    /// The bytes that are left below the code that called the host.
+    pub left: usize,
+    /// All of its bytes.
+    pub size: usize,
+}
+
+/// The Wasm stack below a host function that Wasm code called, or `None`
+/// outside of one. Wasm code cannot see this stack; a program that ends a
+/// deep recursion itself has to ask for it.
+pub fn wasm_stack() -> Option<WasmStack> {
+    let (limit, size) = WASM_STACK.get();
+    let left = WASM_STACK_TOP.get().checked_sub(limit)?;
+    (size != 0 && left <= size).then_some(WasmStack { left, size })
 }
 
 /// Read-only information that is used by signal handlers to handle and recover
@@ -1135,6 +1157,19 @@ fn on_wasm_stack<F: FnOnce() -> T + 'static, T: 'static>(
     let stack = acquire_stack(stack_size);
     let mut stack = scopeguard::guard(stack, release_stack);
 
+    // Its bounds for `wasm_stack`, without the guard page at the low end. A
+    // host function can run Wasm code again, on another stack.
+    let page = region::page::size();
+    let (low, high) = (stack.limit().get() + page, stack.base().get());
+    let outer = (
+        WASM_STACK.replace((low, high.saturating_sub(low))),
+        WASM_STACK_TOP.replace(0),
+    );
+    defer! {
+        WASM_STACK.set(outer.0);
+        WASM_STACK_TOP.set(outer.1);
+    }
+
     // Create a coroutine with a new stack to run the function on.
     let coro = ScopedCoroutine::with_stack(&mut *stack, move |yielder, ()| {
         // Save the yielder to TLS so that it can be used later.
@@ -1191,6 +1226,9 @@ pub fn on_host_stack<F: FnOnce() -> T, T>(f: F) -> T {
     defer! {
         YIELDER.with(|cell| cell.set(yielder_ptr));
     }
+
+    // This frame is still on the Wasm stack.
+    WASM_STACK_TOP.set(&raw const yielder_ptr as usize);
 
     // on_parent_stack requires the closure to be Send so that the Yielder
     // cannot be called from the parent stack. This is not a problem for us
