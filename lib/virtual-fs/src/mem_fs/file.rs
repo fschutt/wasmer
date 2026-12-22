@@ -178,6 +178,20 @@ impl VirtualFile for FileHandle {
         Err(crate::FsError::UnknownError)
     }
 
+    /// The memory filesystem keeps the bits in the node's metadata, so a
+    /// later `metadata()` reports them. As on the host, rwx and the sticky bit
+    /// (0o1777) are kept, and nothing checks the bits on access.
+    fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
+        let mut fs = self.filesystem.inner.write().map_err(|_| FsError::Lock)?;
+        match fs.storage.get_mut(self.inode) {
+            Some(node) => {
+                node.metadata_mut().mode = Some(mode & 0o1777);
+                Ok(())
+            }
+            None => Err(FsError::UnknownError),
+        }
+    }
+
     fn size(&self) -> u64 {
         let fs = match self.filesystem.inner.read() {
             Ok(fs) => fs,
@@ -342,6 +356,8 @@ impl VirtualFile for FileHandle {
                         created: src.created_time(),
                         modified: src.last_modified(),
                         len: src.size(),
+                        mode: None,
+                        owner: None,
                     };
 
                     *inode = Node::CustomFile(CustomFileNode {
@@ -375,6 +391,8 @@ impl VirtualFile for FileHandle {
                         created: 1,
                         modified: 1,
                         len: src.len() as u64,
+                        mode: None,
+                        owner: None,
                     };
 
                     *inode = Node::ReadOnlyFile(ReadOnlyFileNode {
@@ -662,6 +680,66 @@ mod test_virtual_file {
 
         assert!(matches!(file.set_len(7), Ok(())), "setting a new length");
         assert_eq!(file.size(), 7, "file has a new length");
+    }
+
+    /// A new file's mode is unknown (0); `set_mode` keeps the bits for later
+    /// `metadata()` calls.
+    #[tokio::test]
+    async fn set_mode_is_kept_in_the_metadata() {
+        let fs = FileSystem::default();
+
+        let mut file = fs
+            .new_open_options()
+            .write(true)
+            .create_new(true)
+            .open(path!("/tool"))
+            .expect("failed to create a new file");
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, None);
+
+        assert!(matches!(file.set_mode(0o755), Ok(())), "setting a mode");
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, Some(0o755));
+
+        assert!(matches!(file.set_mode(0o5640), Ok(())), "setting a mode");
+        assert_eq!(fs.metadata(path!("/tool")).unwrap().mode, Some(0o1640));
+    }
+
+    #[tokio::test]
+    async fn a_create_mode_an_owner_and_a_directory_mode_are_kept() {
+        let fs = FileSystem::default();
+
+        // A create mode applies to the file this open creates...
+        let _file = fs
+            .new_open_options()
+            .write(true)
+            .create(true)
+            .create_mode(Some(0o4600))
+            .open(path!("/made"))
+            .expect("failed to create a new file");
+        assert_eq!(fs.metadata(path!("/made")).unwrap().mode, Some(0o600));
+        // ...and not to one that exists.
+        let _again = fs
+            .new_open_options()
+            .write(true)
+            .create(true)
+            .create_mode(Some(0o644))
+            .open(path!("/made"))
+            .expect("failed to open the file");
+        assert_eq!(fs.metadata(path!("/made")).unwrap().mode, Some(0o600));
+
+        assert_eq!(fs.metadata(path!("/made")).unwrap().owner, None);
+        fs.set_owner(path!("/made"), 1234, 4321).unwrap();
+        assert_eq!(
+            fs.metadata(path!("/made")).unwrap().owner,
+            Some(crate::Owner::Guest {
+                uid: 1234,
+                gid: 4321
+            })
+        );
+
+        fs.create_dir_mode(path!("/shared"), 0o1777).unwrap();
+        assert_eq!(fs.metadata(path!("/shared")).unwrap().mode, Some(0o1777));
+        fs.create_dir(path!("/plain")).unwrap();
+        assert_eq!(fs.metadata(path!("/plain")).unwrap().mode, None);
     }
 
     #[tokio::test]

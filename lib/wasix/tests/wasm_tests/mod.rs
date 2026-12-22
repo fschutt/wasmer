@@ -274,6 +274,8 @@ struct Config {
     prefilled_files: Vec<(PathBuf, String)>,
     expected_files: Vec<(PathBuf, String)>,
     program_name: Option<String>,
+    /// `##Identity: uid:gid`, the user and group the program starts as.
+    identity: Option<(u32, u32)>,
     default_mapped_directories: bool,
     minimal_libc: Option<String>,
     // Used for configuration display name purpose.
@@ -320,6 +322,7 @@ impl Config {
             prefilled_files: Vec::new(),
             expected_files: Vec::new(),
             program_name: None,
+            identity: None,
             default_mapped_directories: true,
             minimal_libc: None,
             sysroot_version: None,
@@ -614,6 +617,12 @@ fn process_directive(
         }
         "ProgramName" => {
             config.program_name = Some(arg.to_owned());
+        }
+        "Identity" => {
+            let (uid, gid) = arg
+                .split_once(':')
+                .with_context(|| format!("Identity takes uid:gid, got {arg:?}"))?;
+            config.identity = Some((uid.trim().parse()?, gid.trim().parse()?));
         }
         "DefaultMappedDirectories" => {
             config.default_mapped_directories = arg.parse::<bool>()?;
@@ -1247,6 +1256,9 @@ fn run_integration_test(config: Config) -> Result<libtest_mimic::Completion> {
             }
             if config.blocking_sleep {
                 runner.capabilities_mut().threading.enable_blocking_sleep = true;
+            }
+            if let Some((uid, gid)) = config.identity {
+                runner.with_identity(uid, gid);
             }
             Ok(())
         },
