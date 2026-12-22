@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use virtual_fs::FileSystem;
+use virtual_fs::{FileSystem, FsError};
 
 use crate::VIRTUAL_ROOT_FD;
 
@@ -28,7 +28,11 @@ impl JournalEffector {
     ) -> anyhow::Result<()> {
         // see `VIRTUAL_ROOT_FD` for details as to why this exists
         if fd == VIRTUAL_ROOT_FD {
-            ctx.data().state.fs.root_fs.create_dir(Path::new(path))?;
+            match ctx.data().state.fs.root_fs.create_dir(Path::new(path)) {
+                // The file system may have outlived the program that made the directory.
+                Ok(()) | Err(FsError::AlreadyExists) => {}
+                Err(err) => return Err(err.into()),
+            }
         } else {
             crate::syscalls::path_create_directory_internal(ctx, fd, path).map_err(|err| {
                 anyhow::format_err!(

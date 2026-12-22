@@ -890,7 +890,6 @@ mod tests {
         builder.preopen_vfs_dirs(["/".to_string()]).unwrap();
         let env = builder.build().unwrap();
         let fs = &env.state.fs.root_fs;
-        fs.create_dir(Path::new("/bin")).unwrap();
         fs.create_dir(Path::new("/pkg")).unwrap();
 
         let mut target = fs
