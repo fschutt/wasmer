@@ -41,6 +41,9 @@ mod file_key;
 pub mod host_fs;
 #[cfg(feature = "host-fs")]
 pub mod host_statfs;
+#[cfg(all(test, feature = "host-fs"))]
+#[path = "sync_dir_test.rs"]
+mod sync_dir_tests;
 pub mod mem_fs;
 pub mod mount_fs;
 pub mod null_file;
@@ -185,6 +188,12 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
         let _ = path;
         None
     }
+
+    /// Make the entries of the directory at `path` durable, as `fsync` of
+    /// a directory does. File systems with nothing to flush succeed.
+    fn sync_dir(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl dyn FileSystem + 'static {
@@ -274,6 +283,10 @@ where
 
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
         (**self).lock_key_at(path)
+    }
+
+    fn sync_dir(&self, path: &Path) -> Result<()> {
+        (**self).sync_dir(path)
     }
 }
 
