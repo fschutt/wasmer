@@ -1,16 +1,17 @@
 //! WebC container support for running WASI modules
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Error};
 use tracing::Instrument;
 use virtual_fs::{ArcBoxFile, FileSystem, VirtualFile};
 use wasmer::{Engine, Module};
 use wasmer_types::ModuleHash;
+use wasmer_wasix_types::types::{__WASI_STDERR_FILENO, __WASI_STDOUT_FILENO};
 use webc::metadata::{Command, annotations::Wasi};
 
 use crate::{
-    Runtime, WasiEnvBuilder, WasiError, WasiRuntimeError,
+    Runtime, WasiEnv, WasiEnvBuilder, WasiError, WasiRuntimeError,
     bin_factory::BinaryPackage,
     capabilities::Capabilities,
     journal::{DynJournal, DynReadableJournal, SnapshotTrigger},
@@ -413,12 +414,18 @@ impl WasiRunner {
         let runtime = env.runtime.clone();
         let tasks = runtime.task_manager().clone();
 
+        let output = Output::of(&env);
         let mut task_handle =
             crate::bin_factory::spawn_exec_module(module, env, &runtime).context("Spawn failed")?;
 
         #[cfg(feature = "ctrlc")]
         task_handle.install_ctrlc_handler();
-        let task_handle = async move { task_handle.wait_finished().await }.in_current_span();
+        let task_handle = async move {
+            let result = task_handle.wait_finished().await;
+            output.ended(&runtime).await;
+            result
+        }
+        .in_current_span();
 
         let result = tasks.spawn_and_block_on(task_handle)?;
         let exit_code = result
@@ -511,6 +518,7 @@ impl WasiRunner {
         }
 
         let env = builder.build()?;
+        let output = Output::of(&env);
         let runtime = env.runtime.clone();
         let command_name = command_name.to_string();
         let tasks = runtime.task_manager().clone();
@@ -530,9 +538,9 @@ impl WasiRunner {
                 #[cfg(feature = "ctrlc")]
                 task_handle.install_ctrlc_handler();
 
-                task_handle
-                    .wait_finished()
-                    .await
+                let result = task_handle.wait_finished().await;
+                output.ended(&runtime).await;
+                result
                     .map_err(|err| {
                         // We do our best to recover the error
                         let msg = err.to_string();
@@ -573,6 +581,40 @@ impl crate::runners::Runner for WasiRunner {
         runtime: Arc<dyn Runtime + Send + Sync>,
     ) -> Result<(), Error> {
         self.run_command(command_name, pkg, RuntimeOrEngine::Runtime(runtime))
+    }
+}
+
+/// The standard output and error of a run.
+struct Output(Vec<crate::fs::InodeGuard>);
+
+impl Output {
+    /// How long a run goes on for the output of programs that its first program has
+    /// left behind. The runner of GitHub waits as long at the end of a step.
+    const LONGEST: Duration = Duration::from_secs(10);
+
+    fn of(env: &WasiEnv) -> Output {
+        let stream = |fd| env.state.fs.get_fd(fd).ok().map(|entry| entry.inode);
+        Output(
+            [__WASI_STDOUT_FILENO, __WASI_STDERR_FILENO]
+                .into_iter()
+                .filter_map(stream)
+                .collect(),
+        )
+    }
+
+    /// Waits until no program has the output open any more: `make 2> >(tee log)` is
+    /// done when `tee` is, and not before it wrote. On a terminal nobody waits for a
+    /// program in the background, as with every shell.
+    async fn ended(&self, runtime: &Arc<dyn Runtime + Send + Sync>) {
+        if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+            return;
+        }
+        let pause = Duration::from_millis(5);
+        let mut waited = Duration::ZERO;
+        while waited < Self::LONGEST && self.0.iter().any(|stream| stream.handle_count() > 0) {
+            runtime.task_manager().sleep_now(pause).await;
+            waited += pause;
+        }
     }
 }
 
