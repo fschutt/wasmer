@@ -810,12 +810,28 @@ fn path_open_internal_with_symlink_depth(
                 shared_config,
             ) {
                 Ok(handle) => Some(handle),
-                Err(err) => {
-                    if err == Errno::Exist {
-                        return Ok(Err(Errno::Perm));
-                    }
-                    return Ok(Err(err));
+                // Another thread or process made the file since it was looked up. For
+                // O_EXCL that is an error; else it is opened as any file that is there.
+                Err(Errno::Exist)
+                    if !o_flags.contains(Oflags::EXCL) && symlink_depth < MAX_SYMLINKS =>
+                {
+                    drop(fd_map);
+                    return path_open_internal_with_symlink_depth(
+                        env,
+                        dirfd,
+                        dirflags,
+                        path,
+                        o_flags,
+                        fs_rights_base,
+                        fs_rights_inheriting,
+                        fs_flags,
+                        fd_flags,
+                        with_fd,
+                        create_mode,
+                        symlink_depth + 1,
+                    );
                 }
+                Err(err) => return Ok(Err(err)),
             };
 
             state.record_creator(&new_file_host_path);
