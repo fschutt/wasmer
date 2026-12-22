@@ -39,6 +39,9 @@ pub fn fd_datasync(mut ctx: FunctionEnvMut<'_, WasiEnv>, fd: WasiFd) -> Result<E
     drop(fd_entry);
 
     Ok(wasi_try_ok!(__asyncify(&mut ctx, None, async move {
-        FlushPoller { file }.await.map(|_| Errno::Success)
+        FlushPoller { file: file.clone() }.await?;
+        let mut file = file.write().unwrap();
+        file.sync(true).map_err(fs_error_into_wasi_err)?;
+        Ok(Errno::Success)
     })?))
 }

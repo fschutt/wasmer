@@ -193,6 +193,10 @@ impl VirtualFile for TraceFile {
         self.file.set_append(on)
     }
 
+    fn sync(&mut self, data_only: bool) -> crate::Result<()> {
+        self.file.sync(data_only)
+    }
+
     #[tracing::instrument(level = "trace", skip(self), fields(path=%self.path.display()), err)]
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         self.file.set_len(new_size)

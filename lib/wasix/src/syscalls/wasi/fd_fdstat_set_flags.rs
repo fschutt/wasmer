@@ -46,6 +46,9 @@ pub(crate) fn fd_fdstat_set_flags_internal(
         return Ok(Errno::Access);
     }
 
-    fd_entry.flags = flags;
+    // As on Linux, a file that was opened to write through to the disk goes on
+    // doing so: fcntl(F_SETFL) changes neither O_SYNC nor O_DSYNC.
+    let kept = Fdflags::SYNC | Fdflags::DSYNC | Fdflags::RSYNC;
+    fd_entry.flags = (flags - kept) | (fd_entry.flags & kept);
     Ok(Errno::Success)
 }

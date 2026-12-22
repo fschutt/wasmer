@@ -50,6 +50,10 @@ impl VirtualFile for DualWriteFile {
         self.inner.set_len(new_size)
     }
 
+    fn sync(&mut self, data_only: bool) -> crate::Result<()> {
+        self.inner.sync(data_only)
+    }
+
     fn unlink(&mut self) -> Result<()> {
         self.inner.unlink()
     }

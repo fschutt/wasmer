@@ -783,6 +783,17 @@ impl VirtualFile for File {
         host_lock_key(&self.inner_std.metadata().ok()?)
     }
 
+    fn sync(&mut self, data_only: bool) -> Result<()> {
+        if !self.is_regular() {
+            return Ok(());
+        }
+        Ok(if data_only {
+            self.inner_std.sync_data()
+        } else {
+            self.inner_std.sync_all()
+        }?)
+    }
+
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let cursor = match self.inner_std.stream_position() {
             Ok(a) => a,
