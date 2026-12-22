@@ -53,6 +53,15 @@ where
         self.0.set_owner(path, uid, gid)
     }
 
+    fn set_times(
+        &self,
+        path: &std::path::Path,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+    ) -> crate::Result<()> {
+        self.0.set_times(path, atime, mtime)
+    }
+
     fn create_dir_mode(&self, path: &std::path::Path, mode: u32) -> crate::Result<()> {
         self.0.create_dir_mode(path, mode)
     }

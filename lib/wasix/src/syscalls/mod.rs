@@ -1162,8 +1162,9 @@ pub(crate) fn parse_delimited_env_list(s: &str) -> Result<Vec<(String, String)>,
     parse_env_entries(envs)
 }
 
+/// The time of day, as the times of a file have it.
 pub(crate) fn get_current_time_in_nanos() -> Result<Timestamp, Errno> {
-    let now = platform_clock_time_get(Snapshot0Clockid::Monotonic, 1_000_000).unwrap() as u128;
+    let now = platform_clock_time_get(Snapshot0Clockid::Realtime, 1_000_000)?;
     Ok(now as Timestamp)
 }
 

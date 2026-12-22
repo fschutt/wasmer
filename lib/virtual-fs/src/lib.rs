@@ -121,6 +121,14 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
         let _ = (path, uid, gid);
         Err(FsError::Unsupported)
     }
+    /// Sets the access and the modification time (nanoseconds since the epoch)
+    /// of the file, directory or symbolic link at `path`; `None` leaves a time
+    /// as it is. A symbolic link at the end of the path is not followed. A file
+    /// system that keeps no times answers [`FsError::Unsupported`].
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        let _ = (path, atime, mtime);
+        Err(FsError::Unsupported)
+    }
     /// Creates a directory with the permission bits `mode & 0o1777`, as
     /// `mkdir(path, mode)` does: the directory never shows another mode. The
     /// default creates it and then sets the mode, so a file system that keeps
@@ -222,6 +230,10 @@ where
 
     fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
         (**self).set_owner(path, uid, gid)
+    }
+
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        (**self).set_times(path, atime, mtime)
     }
 
     fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {

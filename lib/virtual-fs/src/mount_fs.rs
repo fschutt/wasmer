@@ -680,6 +680,22 @@ impl FileSystem for MountFileSystem {
         }
     }
 
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        let path = self.prepare_path(path)?;
+        if let Some(node) = self.exact_node(&path)
+            && node.fs.is_none()
+        {
+            // A directory the mount table made up: it has no times to change.
+            return Err(FsError::PermissionDenied);
+        }
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved
+                .fs
+                .set_times(&resolved.delegated_path, atime, mtime),
+            None => Err(FsError::EntryNotFound),
+        }
+    }
+
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<()> {
         let target = self.prepare_path(target)?;
 
