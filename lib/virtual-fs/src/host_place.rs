@@ -180,9 +180,9 @@ mod linux {
         // SAFETY: the call gave a new descriptor, which belongs to nobody else.
         let folder = unsafe { OwnedFd::from_raw_fd(fd) };
         // the kernel has openat2, and /proc leads to the folder
+        // (its name is good only while it is open)
         let same = open_below(&folder, Path::new(""), FOLDER, 0)
-            .and_then(|again| path_of(&again))
-            .is_ok_and(|path| path.is_dir());
+            .is_ok_and(|again| path_of(&again).is_ok_and(|path| path.is_dir()));
         same.then_some(folder)
     }
 
