@@ -372,7 +372,7 @@ impl Drop for WasiThreadRunGuard {
 pub(crate) struct ThreadStopper {
     /// Ends the running code of the thread's store with `TrapCode::HostInterrupt`.
     pub interrupt: Arc<dyn Fn() + Send + Sync>,
-    pub program: Weak<crate::WasiState>,
+    pub program: Weak<crate::state::WasiState>,
     pub tasks: Arc<dyn crate::VirtualTaskManager>,
 }
 

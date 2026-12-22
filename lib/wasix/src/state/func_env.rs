@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use tracing::trace;
 use wasmer::{
     AsStoreMut, AsStoreRef, ExportError, FunctionEnv, Imports, Instance, Memory, Module, Store,
