@@ -266,7 +266,7 @@ impl crate::FileSystem for FileSystem {
     #[cfg(unix)]
     fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let place = self.below_root(path)?;
+        let place = self.entry(path)?;
         // The host's umask can only take bits away, so the directory never
         // shows more than `mode`; the chmod then gives it exactly `mode`.
         fs::DirBuilder::new().mode(mode & 0o777).create(&place)?;
@@ -316,7 +316,7 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
-        fs::create_dir(self.below_root(path)?).map_err(Into::into)
+        fs::create_dir(self.entry(path)?).map_err(Into::into)
     }
 
     fn remove_dir(&self, path: &Path) -> Result<()> {
@@ -1796,7 +1796,8 @@ mod tests {
         assert!(bar_metadata.ft.dir);
         assert!(bar_metadata.accessed >= foo_metadata.accessed);
         assert_eq!(bar_metadata.created, foo_metadata.created);
-        assert!(bar_metadata.modified > foo_metadata.modified);
+        // as on Linux: a new name is no change of the file
+        assert_eq!(bar_metadata.modified, foo_metadata.modified);
 
         let root_metadata = fs.metadata(bar).unwrap();
         assert!(
