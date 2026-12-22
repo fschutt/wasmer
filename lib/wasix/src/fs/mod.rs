@@ -73,6 +73,8 @@ use crate::{
 // `RLIMIT_NOFILE` on Linux). Other OSes commonly override the default, so
 // use a Linux-like 64k ceiling until WASIX models per-process fd limits.
 pub(crate) const MAX_FD: WasiFd = (64 * 1024) - 1;
+/// Where a program starts to look for its folders (WASI preview1).
+const FIRST_FOLDER_FD: WasiFd = 3;
 
 pub(crate) struct FlushPoller {
     pub(crate) file: VirtualFileLock,
@@ -785,7 +787,12 @@ pub type DirListing = Arc<Vec<(String, Filetype, u64)>>;
 /// stay consistent under concurrency.
 pub struct WasiFs {
     //pub repo: Repo,
-    pub preopen_fds: RwLock<Vec<u32>>,
+    /// The folder descriptors (preopens) of the running program, in the order
+    /// they were made, each under the number the program found it at when it
+    /// started. Its libc remembers these numbers for good. The program may put
+    /// something else there (`exec 3>&1`), so the entry is kept here as well:
+    /// see [`Self::get_dir_fd`] and [`Self::seat_folders`].
+    folders: RwLock<Vec<(WasiFd, Fd)>>,
     pub fd_map: RwLock<FdList>,
     pub current_dir: Mutex<String>,
     pub root_fs: WasiFsRoot,
@@ -973,7 +980,7 @@ impl WasiFs {
     /// Forking the WasiState is used when either fork or vfork is called
     pub fn fork(&self) -> Self {
         Self {
-            preopen_fds: RwLock::new(self.preopen_fds.read().unwrap().clone()),
+            folders: RwLock::new(self.folders.read().unwrap().clone()),
             fd_map: RwLock::new(self.fd_map.read().unwrap().clone()),
             current_dir: Mutex::new(self.current_dir.lock().unwrap().clone()),
             is_wasix: AtomicBool::new(self.is_wasix.load(Ordering::Acquire)),
@@ -993,12 +1000,13 @@ impl WasiFs {
     pub async fn close_cloexec_fds(&self) {
         let flush_targets = {
             let mut fd_map = self.fd_map.write().unwrap();
+            let folders = self.folders.read().unwrap();
             let to_close: Vec<WasiFd> = fd_map
                 .iter()
                 .filter_map(|(k, v)| {
                     if v.inner.fd_flags.contains(Fdflagsext::CLOEXEC)
                         && !v.is_stdio
-                        && !v.inode.is_preopened
+                        && !Self::is_folder_entry(&folders, k, v)
                     {
                         tracing::trace!(fd = %k, "Closing FD due to CLOEXEC flag");
                         Some(k)
@@ -1007,6 +1015,7 @@ impl WasiFs {
                     }
                 })
                 .collect();
+            drop(folders);
             let mut flush_targets = Vec::new();
             for fd in to_close {
                 let outcome = self.close_fd_locked(&mut fd_map, fd);
@@ -1020,6 +1029,47 @@ impl WasiFs {
         for file in flush_targets {
             Self::flush_file_best_effort(file).await;
         }
+    }
+
+    /// Whether `fd` still holds the folder that the program found there.
+    fn is_folder_entry(folders: &[(WasiFd, Fd)], fd: WasiFd, entry: &Fd) -> bool {
+        folders.iter().any(|(number, folder)| {
+            *number == fd && Arc::ptr_eq(&folder.inode.inner, &entry.inode.inner)
+        })
+    }
+
+    /// Gives a new program its folders. A program finds them by asking for the
+    /// preopens from fd 3 on until one is missing, and it starts with the
+    /// descriptors of the program before it, which may have put something else
+    /// on these numbers. Each folder goes to the lowest free number from 3 on,
+    /// so every number up to the last folder is open; [`Self::prestat_fd`]
+    /// lets the search pass the others.
+    pub(crate) fn seat_folders(&self) {
+        let mut fd_map = self.fd_map.write().unwrap();
+        let mut folders = self.folders.write().unwrap();
+        for (number, folder) in folders.iter() {
+            if fd_map
+                .get(*number)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.inode.inner, &folder.inode.inner))
+            {
+                fd_map.remove(*number);
+            }
+        }
+        for (number, folder) in folders.iter_mut() {
+            *number = fd_map.insert_first_free_after(folder.clone(), FIRST_FOLDER_FD);
+        }
+    }
+
+    /// Remembers `fd` as a folder of the program.
+    fn add_folder(&self, fd: WasiFd) {
+        if let Ok(entry) = self.get_fd(fd) {
+            self.folders.write().unwrap().push((fd, entry));
+        }
+    }
+
+    /// Forgets the folders, before they are made again.
+    pub(crate) fn clear_folders(&self) {
+        self.folders.write().unwrap().clear();
     }
 
     /// Closes all file descriptors, flushing captured handles after dropping the map lock.
@@ -1181,7 +1231,7 @@ impl WasiFs {
         });
 
         let wasi_fs = Self {
-            preopen_fds: RwLock::new(vec![]),
+            folders: RwLock::new(vec![]),
             fd_map: RwLock::new(FdList::new()),
             current_dir: Mutex::new("/".to_string()),
             is_wasix: AtomicBool::new(false),
@@ -1973,7 +2023,7 @@ impl WasiFs {
 
             let (new_base_fd, new_path) =
                 self.resolve_symlink_target_path(symlink_kind, &path_to_symlink, &relative_path)?;
-            let new_base_inode = self.get_fd_inode(new_base_fd)?;
+            let new_base_inode = self.get_dir_inode(new_base_fd)?;
             let new_path = PosixPath::from_path(&new_path).as_str().to_owned();
 
             // We want to always follow symlinks unless we're resolving very
@@ -2165,7 +2215,7 @@ impl WasiFs {
         path: &str,
         follow_symlinks: bool,
     ) -> Result<(InodeGuard, InodeGuard), Errno> {
-        let base_inode = self.get_fd_inode(base)?;
+        let base_inode = self.get_dir_inode(base)?;
         self.get_owned_inode_at_path_from_inode(inodes, base_inode, path, follow_symlinks)
     }
 
@@ -2198,7 +2248,7 @@ impl WasiFs {
     ) -> Result<(InodeGuard, InodeGuard, String), Errno> {
         let (parent_dir, new_entity_name) = PosixPath::from_path(path).parent_path_and_name()?;
         let (parent, owner) = if parent_dir.as_str().is_empty() {
-            let parent = self.get_fd_inode(base)?;
+            let parent = self.get_dir_inode(base)?;
             let owner = self.owner_of(&parent)?;
             (parent, owner)
         } else {
@@ -2221,6 +2271,35 @@ impl WasiFs {
         } else {
             ret
         }
+    }
+
+    /// The descriptor that a path starts from. It is the folder that the
+    /// program found at this number, when something that is no directory
+    /// stands there now: the libc resolves absolute paths from the numbers it
+    /// saw at the start of the program, whatever the program does with them.
+    pub fn get_dir_fd(&self, fd: WasiFd) -> Result<Fd, Errno> {
+        let entry = self.get_fd(fd);
+        if let Ok(entry) = &entry
+            && matches!(
+                entry.inode.read().deref(),
+                Kind::Dir { .. } | Kind::Root { .. }
+            )
+        {
+            return Ok(entry.clone());
+        }
+        let folders = self.folders.read().unwrap();
+        match folders.iter().find(|(number, _)| *number == fd) {
+            Some((_, folder)) => Ok(folder.clone()),
+            None => entry,
+        }
+    }
+
+    /// The inode of [`Self::get_dir_fd`].
+    pub(crate) fn get_dir_inode(&self, fd: WasiFd) -> Result<InodeGuard, Errno> {
+        if fd == VIRTUAL_ROOT_FD {
+            return Ok(self.root_inode.clone());
+        }
+        self.get_dir_fd(fd).map(|entry| entry.inode)
     }
 
     pub fn get_fd_inode(&self, fd: WasiFd) -> Result<InodeGuard, Errno> {
@@ -2317,19 +2396,28 @@ impl WasiFs {
     }
 
     pub fn prestat_fd(&self, fd: WasiFd) -> Result<Prestat, Errno> {
-        // stdin, stdout and stderr carry `is_preopened` so that they are never
-        // closed like a normal fd, but they are not preopened directories:
-        // WASI preview1 wants `EBADF` for them, as for any other fd.
-        if fd != VIRTUAL_ROOT_FD && self.get_fd(fd)?.is_stdio {
+        // No program looks for its folders at stdin, stdout and stderr, and one that
+        // probes from fd 3 down ends there: WASI preview1 wants `EBADF` for them.
+        if fd < FIRST_FOLDER_FD {
             return Err(Errno::Badf);
         }
-        let inode = self.get_fd_inode(fd)?;
-
-        if inode.is_preopened {
-            Ok(self.prestat_fd_inner(inode.deref()))
-        } else {
-            Err(Errno::Badf)
+        if fd == VIRTUAL_ROOT_FD {
+            return Ok(self.prestat_fd_inner(self.root_inode.deref()));
         }
+        let entry = self.get_fd(fd)?;
+        let folders = self.folders.read().unwrap();
+        if Self::is_folder_entry(&folders, fd, &entry) {
+            return Ok(self.prestat_fd_inner(entry.inode.deref()));
+        }
+        // An ordinary descriptor among the folders: a program that looks for its
+        // folders stops at the first EBADF, and goes on after one that is none.
+        if folders.iter().any(|(number, _)| *number > fd) {
+            return Ok(Prestat {
+                pr_type: Preopentype::Unknown,
+                u: PrestatEnum::Dir { pr_name_len: 0 }.untagged(),
+            });
+        }
+        Err(Errno::Badf)
     }
 
     pub(crate) fn prestat_fd_inner(&self, inode_val: &InodeVal) -> Prestat {
@@ -2638,14 +2726,18 @@ impl WasiFs {
                 return Ok(None);
             }
 
-            // A program finds its folders by asking for the preopens from fd 3 on, until
-            // one is missing. A child starts with the fds of its parent: with one of them
-            // replaced (`exec 3>&1` in a shell), every program after it finds no file.
-            if let Some(target_fd) = fd_map.get(dst)
-                && !target_fd.is_stdio
-                && target_fd.inode.is_preopened
-            {
-                warn!("Refusing dup2({src}, {dst}) because FD {dst} is pre-opened");
+            // Anything but a directory may take the number of a folder of the
+            // program: see `get_dir_fd`. A directory there would answer for the
+            // folder, so absolute paths of the program would end in the wrong place.
+            let is_dir = matches!(
+                fd_entry.inode.read().deref(),
+                Kind::Dir { .. } | Kind::Root { .. }
+            );
+            let another_folder = |(number, folder): &(WasiFd, Fd)| {
+                *number == dst && !Arc::ptr_eq(&folder.inode.inner, &fd_entry.inode.inner)
+            };
+            if is_dir && self.folders.read().unwrap().iter().any(another_folder) {
+                warn!("Refusing dup2({src}, {dst}): FD {dst} is a folder of the program");
                 return Err(Errno::Notsup);
             }
 
@@ -2855,7 +2947,7 @@ impl WasiFs {
                 self.root_inode.clone(),
             )
             .map_err(|e| format!("Could not create root fd: {e}"))?;
-        self.preopen_fds.write().unwrap().push(fd);
+        self.add_folder(fd);
         Ok(())
     }
 
@@ -2916,7 +3008,7 @@ impl WasiFs {
                     }
                 }
             }
-            self.preopen_fds.write().unwrap().push(fd);
+            self.add_folder(fd);
         }
 
         for PreopenedDir {
@@ -3044,7 +3136,7 @@ impl WasiFs {
                     }
                 }
             }
-            self.preopen_fds.write().unwrap().push(fd);
+            self.add_folder(fd);
         }
 
         Ok(())
@@ -3285,7 +3377,7 @@ impl WasiFs {
             return CloseFdOutcome::not_found();
         };
 
-        if !fd_ref.is_stdio && fd_ref.inode.is_preopened {
+        if !fd_ref.is_stdio && Self::is_folder_entry(&self.folders.read().unwrap(), fd, fd_ref) {
             return CloseFdOutcome {
                 skipped_preopen: true,
                 removed: false,
@@ -3866,8 +3958,11 @@ mod tests {
     /// A guest's fd 3 is the root preopen, and a dup2 onto it is refused: the
     /// programs it starts look for their folders there. The engine finds the
     /// root through `VIRTUAL_ROOT_FD`, which no guest can replace.
+    /// `exec 3>&1` in a shell: the number of a folder is an ordinary descriptor
+    /// for the program, its own paths go on working, and the next program finds
+    /// every folder without a gap.
     #[tokio::test]
-    async fn dup2_onto_a_preopen_is_refused() {
+    async fn a_folder_descriptor_can_be_replaced_and_the_next_program_finds_its_folders() {
         let store = Store::default();
         let env = WasiEnvBuilder::new("test")
             .engine(store.engine().clone())
@@ -3875,16 +3970,58 @@ mod tests {
             .unwrap();
         let fs = &env.state.fs;
         assert!(VIRTUAL_ROOT_FD > MAX_FD);
-        assert_eq!(fs.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
+        let folders_of = |fs: &WasiFs| -> Vec<WasiFd> {
+            // what a libc does at the start of a program
+            let mut found = vec![];
+            for fd in FIRST_FOLDER_FD.. {
+                match fs.prestat_fd(fd) {
+                    Ok(stat) if matches!(stat.pr_type, Preopentype::Dir) => found.push(fd),
+                    Ok(_) => {}
+                    Err(err) => {
+                        assert_eq!(err, Errno::Badf);
+                        break;
+                    }
+                }
+            }
+            found
+        };
+        let before = folders_of(fs);
+        assert_eq!(before.first(), Some(&3));
+        let root = fs.get_fd_inode(3).unwrap();
 
-        let child = fs.fork();
-        assert_eq!(child.dup2_for_spawn(__WASI_STDIN_FILENO, 3).unwrap_err(), Errno::Notsup);
-        assert_eq!(fs.dup2_at(__WASI_STDOUT_FILENO, 3).unwrap_err(), Errno::Notsup);
-        for fs in [&child, fs] {
-            assert!(fs.get_fd(3).unwrap().inode.is_preopened);
-            assert!(!fs.get_fd(3).unwrap().is_stdio);
-            assert!(fs.get_fd_inode(VIRTUAL_ROOT_FD).unwrap().is_preopened);
-        }
+        fs.dup2_at(__WASI_STDOUT_FILENO, 3).unwrap();
+        assert_ne!(fs.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
+        assert!(Arc::ptr_eq(&fs.get_dir_inode(3).unwrap().inner, &root.inner));
+
+        let next = fs.fork();
+        next.seat_folders();
+        assert_eq!(folders_of(&next).len(), before.len());
+        assert!(!folders_of(&next).contains(&3));
+        assert_ne!(next.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
+
+        // closed again: the folder is back at 3, and nothing is left behind
+        next.close_fd(3).unwrap();
+        next.seat_folders();
+        assert_eq!(folders_of(&next), before);
+        assert_eq!(next.fd_map.read().unwrap().last_fd(), before.last().copied());
+
+        // a folder itself cannot be closed, and no other directory takes its place
+        next.close_fd(3).unwrap();
+        assert_eq!(folders_of(&next), before);
+        let other = next.create_fd(
+            ALL_RIGHTS,
+            ALL_RIGHTS,
+            Fdflags::empty(),
+            Fdflagsext::empty(),
+            Fd::READ,
+            next.create_inode_with_default_stat(
+                &env.state.inodes,
+                Kind::Dir { parent: root.downgrade(), path: "/x".into(), entries: Default::default() },
+                false,
+                "x".into(),
+            ),
+        );
+        assert_eq!(next.dup2_at(other.unwrap(), 3).unwrap_err(), Errno::Notsup);
     }
 
     #[tokio::test]

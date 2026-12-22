@@ -66,7 +66,7 @@ pub(crate) fn path_create_directory_internal_mode(
 ) -> Result<(), Errno> {
     let env = ctx.data();
     let (memory, state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-    let working_dir = state.fs.get_fd(fd)?;
+    let working_dir = state.fs.get_dir_fd(fd)?;
     let (parent_inode, owner, dir_name) =
         state
             .fs

@@ -382,7 +382,7 @@ impl WasiEnv {
             if let Ok(mut map) = self.state.fs.fd_map.write() {
                 map.clear();
             }
-            self.state.fs.preopen_fds.write().unwrap().clear();
+            self.state.fs.clear_folders();
             *self.state.fs.current_dir.lock().unwrap() = "/".to_string();
 
             // We need to rebuild the basic file descriptors
