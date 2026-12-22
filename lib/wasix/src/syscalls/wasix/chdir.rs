@@ -63,26 +63,55 @@ pub fn chdir_internal(env: &WasiEnv, path: &str) -> Result<(), Errno> {
         .fs
         .get_inode_at_path(&state.inodes, crate::VIRTUAL_ROOT_FD, &path, true)?;
 
-    let resolved_path = {
-        let guard = inode.read();
-        match guard.deref() {
-            Kind::Dir { path, .. } => {
-                let resolved_path = crate::fs::PosixPath::from_path(path).as_str().to_owned();
-                if state
-                    .fs
-                    .root_fs
-                    .read_dir(Path::new(&resolved_path))
-                    .is_err()
-                {
-                    return Err(Errno::Noent);
-                }
-                resolved_path
-            }
-            Kind::Root { .. } => "/".to_string(),
-            _ => return Err(Errno::Notdir),
-        }
-    };
-
-    state.fs.set_current_dir(&resolved_path);
+    enter_dir(state, &inode)?;
     Ok(())
+}
+
+/// ### `fd_chdir()`
+/// Makes the folder behind a descriptor the current directory, as `fchdir`
+/// does: also a folder whose path the program does not know, or that was
+/// renamed since it was opened.
+#[instrument(level = "trace", skip_all, fields(%fd), ret)]
+pub fn fd_chdir(mut ctx: FunctionEnvMut<'_, WasiEnv>, fd: WasiFd) -> Result<Errno, WasiError> {
+    WasiEnv::do_pending_operations(&mut ctx)?;
+
+    let path = wasi_try_ok!(fd_chdir_internal(ctx.data(), fd));
+
+    #[cfg(feature = "journal")]
+    if ctx.data().enable_journal {
+        JournalEffector::save_chdir(&mut ctx, path).map_err(|err| {
+            tracing::error!("failed to chdir event - {}", err);
+            WasiError::Exit(ExitCode::from(Errno::Fault))
+        })?;
+    }
+
+    Ok(Errno::Success)
+}
+
+/// Changes to the folder behind `fd` and gives its path.
+pub(crate) fn fd_chdir_internal(env: &WasiEnv, fd: WasiFd) -> Result<String, Errno> {
+    let entry = env.state.fs.get_fd(fd)?;
+    enter_dir(&env.state, &entry.inode)
+}
+
+/// Makes `inode` the current directory and gives its path.
+fn enter_dir(state: &WasiState, inode: &InodeGuard) -> Result<String, Errno> {
+    let resolved_path = match inode.read().deref() {
+        Kind::Dir { path, .. } => {
+            let resolved_path = crate::fs::PosixPath::from_path(path).as_str().to_owned();
+            if state
+                .fs
+                .root_fs
+                .read_dir(Path::new(&resolved_path))
+                .is_err()
+            {
+                return Err(Errno::Noent);
+            }
+            resolved_path
+        }
+        Kind::Root { .. } => "/".to_string(),
+        _ => return Err(Errno::Notdir),
+    };
+    state.fs.set_current_dir(&resolved_path);
+    Ok(resolved_path)
 }
