@@ -48,7 +48,24 @@ pub(crate) fn fd_filestat_get_internal(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
     fd: WasiFd,
 ) -> Result<Filestat, Errno> {
-    stat_of_fd(ctx.data().get_wasi_state(), fd)
+    let state = ctx.data().get_wasi_state();
+    let mut stat = stat_of_fd(state, fd)?;
+    // WASI has no type for a pipe, and libuv takes a standard stream without one for
+    // no handle: `echo 'process.exit(3)' | node -` read nothing and ended with 0. A
+    // device is the other thing that is read once and has no size. Not for the other
+    // descriptors: diff takes two devices without a number for the same one, and
+    // `diff <(a) <(b)` found no difference. A newer libc gets S_IFIFO from
+    // `fd_filestat_get2`.
+    if fd <= __WASI_STDERR_FILENO
+        && stat.st_filetype == Filetype::Unknown
+        && matches!(
+            state.fs.get_fd(fd)?.inode.read().deref(),
+            Kind::PipeRx { .. } | Kind::PipeTx { .. } | Kind::DuplexPipe { .. }
+        )
+    {
+        stat.st_filetype = Filetype::CharacterDevice;
+    }
+    Ok(stat)
 }
 
 /// The metadata of the open file `fd`.
