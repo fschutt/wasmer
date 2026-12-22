@@ -170,7 +170,8 @@ impl BinFactory {
                     }
                     Executable::Module(module) => {
                         commit_script_args(&env, rewritten_args);
-                        return spawn_exec_module(module, env, &self.runtime);
+                        let exe = ExePathGuard::set(&env, &name);
+                        return exe.keep_if_ok(spawn_exec_module(module, env, &self.runtime));
                     }
                     Executable::BinaryPackage(pkg) => {
                         let exe_path = {
