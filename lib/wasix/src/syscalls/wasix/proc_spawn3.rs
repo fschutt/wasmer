@@ -382,6 +382,8 @@ mod tests {
         let view = memory.view(&store);
         let mut env = WasiEnvBuilder::new("test")
             .engine(wasmer::Engine::default())
+            .preopen_dir("/")
+            .unwrap()
             .build()
             .unwrap();
         let name = b"/dev/null";
