@@ -311,13 +311,20 @@ pub(crate) fn apply_fd_op<M: MemorySize>(
             // The child may already use this descriptor, for example as stdin.
             // Close it so the file can be opened in its place.
             let _ = env.state.fs.close_fd(op.fd);
+            // A parent that names no rights (cargo 0.99 for /dev/null) means a file
+            // to read: a descriptor without any right would be of no use.
+            let rights = if op.fs_rights_base.is_empty() {
+                Rights::FD_READ
+            } else {
+                op.fs_rights_base
+            };
             match path_open_internal(
                 env,
                 VIRTUAL_ROOT_FD,
                 op.dirflags,
                 &name,
                 op.oflags,
-                op.fs_rights_base,
+                rights,
                 op.fs_rights_inheriting,
                 op.fdflags,
                 op.fdflagsext,
@@ -365,6 +372,29 @@ mod tests {
             fdflags: Fdflags::empty(),
             fdflagsext: Fdflagsext::empty(),
         }
+    }
+
+    /// cargo 0.99 opens /dev/null as the input of rustc and names no rights.
+    #[tokio::test]
+    async fn a_file_opened_without_rights_can_be_read() {
+        let mut store = Store::default();
+        let memory = Memory::new(&mut store, MemoryType::new(1, None, false)).unwrap();
+        let view = memory.view(&store);
+        let mut env = WasiEnvBuilder::new("test")
+            .engine(wasmer::Engine::default())
+            .build()
+            .unwrap();
+        let name = b"/dev/null";
+        view.write(0, name).unwrap();
+        let op = ProcSpawnFdOp::<Memory32> {
+            cmd: ProcSpawnFdOpName::Open,
+            name: 0,
+            name_len: name.len() as u32,
+            ..dup2_op(0, 0)
+        };
+        assert_eq!(apply_fd_op(&mut env, &view, &op), Ok(()));
+        let rights = env.state.fs.get_fd(0).unwrap().inner.rights;
+        assert!(rights.contains(Rights::FD_READ) && !rights.contains(Rights::FD_WRITE));
     }
 
     #[tokio::test]
