@@ -80,8 +80,8 @@ pub(crate) fn path_link_internal(
 ) -> Result<(), Errno> {
     let env = ctx.data();
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-    let source_fd = state.fs.get_fd(old_fd)?;
-    let target_fd = state.fs.get_fd(new_fd)?;
+    let source_fd = state.fs.get_dir_fd(old_fd)?;
+    let target_fd = state.fs.get_dir_fd(new_fd)?;
 
     Span::current().record("old_path", old_path);
     Span::current().record("new_path", new_path);

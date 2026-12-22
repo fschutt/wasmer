@@ -70,7 +70,7 @@ pub fn path_chmod<M: MemorySize>(
     let path_string = unsafe { get_input_str_ok!(&memory, path, path_len) };
     Span::current().record("path", path_string.as_str());
 
-    let dir = wasi_try_ok!(state.fs.get_fd(fd));
+    let dir = wasi_try_ok!(state.fs.get_dir_fd(fd));
     let (inode, owner) = wasi_try_ok!(state.fs.get_owned_inode_at_path_from_inode(
         inodes,
         dir.inode.clone(),
