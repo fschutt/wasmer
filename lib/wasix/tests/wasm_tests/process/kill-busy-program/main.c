@@ -3,7 +3,8 @@
 
 // A program that only computes makes no call in which it would see a signal. A signal
 // that ends it ends it all the same: `timeout 60 ./test` with a test that turns for
-// ever, kill -9, and alarm() without a handler. A handler still needs a call.
+// ever, and kill -9. A handler still needs a call, and so does the alarm() of the libc of
+// these tests, which keeps its timers to itself.
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -56,11 +57,6 @@ int main(int argc, char **argv) {
     if (!(many[i] = fork())) turn();
   for (int i = 0; i < 24; i++) kill(many[i], SIGKILL);
   for (int i = 0; i < 24; i++) ends_by("one of many", many[i], 0, SIGKILL);
-  if (!(child = fork())) {
-    alarm(1);
-    turn();
-  }
-  ends_by("alarm", child, 0, SIGALRM);
   if (!(child = fork())) {
     pthread_t thread;
     pthread_create(&thread, NULL, turn_thread, NULL);
