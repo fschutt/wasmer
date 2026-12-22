@@ -14,7 +14,9 @@ static volatile sig_atomic_t second;
 
 static void on_pipe(int sig) {
   (void)sig;
-  calls++;
+  // Only once: the signal of this write is blocked while the handler runs and
+  // comes after it, and one that writes each time never ends, on Linux either.
+  if (calls++ > 0) return;
   if (write(fds[1], "x", 1) < 0) second = errno;
 }
 
