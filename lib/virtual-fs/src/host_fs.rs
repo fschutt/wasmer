@@ -1799,7 +1799,7 @@ mod tests {
         // as on Linux: a new name is no change of the file
         assert_eq!(bar_metadata.modified, foo_metadata.modified);
 
-        let root_metadata = fs.metadata(bar).unwrap();
+        let root_metadata = fs.metadata(Path::new("/")).unwrap();
         assert!(
             root_metadata.modified > foo_metadata.modified,
             "the parent modified time was updated"
