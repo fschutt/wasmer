@@ -123,16 +123,26 @@ pub(crate) fn path_unlink_file_internal(
             let mut guard = removed_inode.read();
             match guard.deref() {
                 Kind::File { handle, path, .. } => {
-                    if let Some(h) = handle {
-                        let mut h = h.write().unwrap();
-                        wasi_try_ok!(h.unlink().map_err(fs_error_into_wasi_err));
-                    } else {
-                        // File is closed
-                        // problem with the abstraction, we can't call unlink because there's no handle
-                        // drop mutable borrow on `path`
-                        let path = path.clone();
-                        drop(guard);
-                        wasi_try_ok!(state.fs_remove_file(path));
+                    // An open file is deleted through its handle, a closed one by its path
+                    let removed = match handle {
+                        Some(handle) => {
+                            let removed = handle.write().unwrap().unlink();
+                            drop(guard);
+                            removed.map_err(fs_error_into_wasi_err)
+                        }
+                        None => {
+                            let path = path.clone();
+                            drop(guard);
+                            state.fs_remove_file(path)
+                        }
+                    };
+                    if let Err(err) = removed {
+                        // nothing was deleted: the name and the link count come back
+                        removed_inode.stat.write().unwrap().st_nlink += 1;
+                        if let Kind::Dir { entries, .. } = parent_inode.write().deref_mut() {
+                            entries.insert(child_name, removed_inode.clone());
+                        }
+                        return Ok(err);
                     }
                 }
                 Kind::Dir { .. } | Kind::Root { .. } => return Ok(Errno::Isdir),
