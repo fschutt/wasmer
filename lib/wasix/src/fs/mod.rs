@@ -2548,12 +2548,7 @@ impl WasiFs {
         fd_flags: Fdflagsext,
         open_flags: u16,
         inode: InodeGuard,
-        idx: Option<WasiFd>,
     ) -> Fd {
-        let is_stdio = matches!(
-            idx,
-            Some(__WASI_STDIN_FILENO) | Some(__WASI_STDOUT_FILENO) | Some(__WASI_STDERR_FILENO)
-        );
         Fd {
             inner: FdInner {
                 rights,
@@ -2566,7 +2561,9 @@ impl WasiFs {
             },
             open_flags,
             inode,
-            is_stdio,
+            // only the streams of the engine itself (`create_std_dev_inner`) are: a file
+            // that is opened as descriptor 1 is a file, with an offset of its own
+            is_stdio: false,
         }
     }
 
@@ -2593,7 +2590,6 @@ impl WasiFs {
             fd_flags,
             open_flags,
             inode,
-            idx,
         );
 
         match idx {
@@ -2861,6 +2857,92 @@ impl WasiFs {
             idx,
             exclusive,
         )
+    }
+
+    /// The descriptor that a path names: `/dev/stdin`, `/dev/stdout`,
+    /// `/dev/stderr`, `/dev/fd/N` and `/proc/self/fd/N`. These belong to one
+    /// program, so they are answered here and not by the file system, which all
+    /// programs share. `path` starts at the folder `dirfd`.
+    pub(crate) fn fd_named_by(&self, dirfd: WasiFd, path: &str) -> Option<WasiFd> {
+        let name = path.rsplit('/').next()?;
+        let number = match name {
+            "stdin" => __WASI_STDIN_FILENO,
+            "stdout" => __WASI_STDOUT_FILENO,
+            "stderr" => __WASI_STDERR_FILENO,
+            _ if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) => {
+                name.parse().ok()?
+            }
+            _ => return None,
+        };
+        let by_name = !name.starts_with(|c: char| c.is_ascii_digit());
+
+        let mut folder = path[..path.len() - name.len()].to_owned();
+        if !path.starts_with('/') {
+            folder = match self.get_dir_inode(dirfd).ok()?.read().deref() {
+                Kind::Root { .. } => format!("/{folder}"),
+                Kind::Dir { path, .. } => {
+                    format!("{}/{folder}", PosixPath::from_path(path).as_str())
+                }
+                _ => return None,
+            };
+        }
+        let mut parts = folder.split('/').filter(|part| !matches!(*part, "" | "."));
+        let named = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("dev"), None, _, _) => by_name,
+            (Some("dev"), Some("fd"), None, _) => !by_name,
+            (Some("proc"), Some("self"), Some("fd"), None) => {
+                !by_name && self.root_fs.proc_path(Path::new("/proc/self")).is_some()
+            }
+            _ => false,
+        };
+        named.then_some(number)
+    }
+
+    /// The absolute path of the file or folder behind `entry`, when that path
+    /// still leads to it: not for a pipe, a stream of the engine or a file that
+    /// was deleted.
+    pub(crate) fn path_of_open_file(&self, inodes: &WasiInodes, entry: &Fd) -> Option<String> {
+        let path = match entry.inode.read().deref() {
+            Kind::File { path, fd: None, .. } | Kind::Dir { path, .. } => {
+                PosixPath::from_path(path).as_str().to_owned()
+            }
+            Kind::Root { .. } => "/".to_owned(),
+            _ => return None,
+        };
+        if !path.starts_with('/') {
+            return None;
+        }
+        let found = self
+            .get_inode_at_path(inodes, VIRTUAL_ROOT_FD, &path, false)
+            .ok()?;
+        Arc::ptr_eq(&found.inner, &entry.inode.inner).then_some(path)
+    }
+
+    /// Opens what is behind `source` once more, at `at` or at the first free
+    /// number. A deleted file gets an offset of its own; a stream has none, so
+    /// this is a duplicate then.
+    pub(crate) fn open_fd_again(
+        &self,
+        source: WasiFd,
+        fs_flags: Fdflags,
+        fd_flags: Fdflagsext,
+        at: Option<WasiFd>,
+    ) -> Result<WasiFd, Errno> {
+        let mut fd_map = self.fd_map.write().unwrap();
+        let mut entry = fd_map.get(source).ok_or(Errno::Noent)?.clone();
+        Self::ensure_file_handle_present(&entry)?;
+        if matches!(entry.inode.read().deref(), Kind::File { fd: None, .. }) {
+            entry.inner.offset = Arc::default();
+            entry.inner.ofd = Arc::default();
+        }
+        entry.inner.flags = fs_flags;
+        entry.inner.fd_flags = fd_flags;
+        match at {
+            None => Ok(fd_map.insert_first_free(entry)),
+            Some(at) if at > MAX_FD => Err(Errno::Badf),
+            Some(at) if fd_map.insert(true, at, entry) => Ok(at),
+            Some(_) => Err(Errno::Exist),
+        }
     }
 
     pub fn clone_fd(&self, fd: WasiFd) -> Result<WasiFd, Errno> {
@@ -4040,6 +4122,83 @@ mod tests {
             ),
         );
         assert_eq!(next.dup2_at(other.unwrap(), 3).unwrap_err(), Errno::Notsup);
+    }
+
+    /// `/dev/fd/N` opens the file of descriptor N anew, also a deleted one, and
+    /// a stream of the engine is duplicated.
+    #[tokio::test]
+    async fn dev_fd_opens_the_file_behind_a_descriptor() {
+        let store = Store::default();
+        let env = WasiEnvBuilder::new("test")
+            .engine(store.engine().clone())
+            .build()
+            .unwrap();
+        let fs = &env.state.fs;
+        let open = |path: &str, o_flags: Oflags, at: Option<WasiFd>| {
+            crate::syscalls::path_open_internal(
+                &env,
+                VIRTUAL_ROOT_FD,
+                0,
+                path,
+                o_flags,
+                Rights::FD_READ | Rights::FD_WRITE,
+                Rights::empty(),
+                Fdflags::empty(),
+                Fdflagsext::empty(),
+                at,
+            )
+            .unwrap()
+        };
+        let offset = |fd: WasiFd| {
+            let entry = fs.get_fd(fd).unwrap();
+            entry.inner.offset.load(Ordering::Relaxed)
+        };
+        let same_file = |a: WasiFd, b: WasiFd| {
+            let (a, b) = (fs.get_fd_inode(a).unwrap(), fs.get_fd_inode(b).unwrap());
+            Arc::ptr_eq(&a.inner, &b.inner)
+        };
+
+        let fd = open("/tmp/f", Oflags::CREATE, None).unwrap();
+        fs.get_fd(fd).unwrap().inner.offset.store(2, Ordering::Relaxed);
+        let name = format!("/dev/fd/{fd}");
+        let again = open(&name, Oflags::empty(), None).unwrap();
+        assert!(again != fd && same_file(again, fd));
+        assert_eq!((offset(again), offset(fd)), (0, 2));
+        assert_eq!(open(&name, Oflags::empty(), Some(60)), Ok(60));
+        assert!(same_file(60, fd));
+
+        // the name leads to another file now
+        let tmp = fs
+            .get_inode_at_path(&env.state.inodes, VIRTUAL_ROOT_FD, "/tmp", true)
+            .unwrap();
+        match tmp.write().deref_mut() {
+            Kind::Dir { entries, .. } => entries.remove("f").unwrap(),
+            _ => unreachable!(),
+        };
+        let deleted = open(&name, Oflags::empty(), None).unwrap();
+        assert!(same_file(deleted, fd));
+        assert_eq!(offset(deleted), 0);
+
+        let stdin = open("/dev/stdin", Oflags::empty(), Some(61)).unwrap();
+        assert!(fs.get_fd(stdin).unwrap().is_stdio && same_file(stdin, 0));
+        assert_eq!(open("/dev/fd/77", Oflags::empty(), None), Err(Errno::Noent));
+        assert_eq!(
+            open("/dev/fd/0", Oflags::CREATE | Oflags::EXCL, None),
+            Err(Errno::Exist)
+        );
+
+        for (path, named) in [
+            ("dev/fd/4", Some(4)),
+            ("/dev//fd/./4", Some(4)),
+            ("/proc/self/fd/4", Some(4)),
+            ("/dev/stderr", Some(2)),
+            ("/dev/fd/stderr", None),
+            ("/dev/2", None),
+            ("/tmp/4", None),
+            ("/dev/fd/", None),
+        ] {
+            assert_eq!(fs.fd_named_by(VIRTUAL_ROOT_FD, path), named, "{path}");
+        }
     }
 
     #[tokio::test]
