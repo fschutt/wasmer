@@ -1,3 +1,4 @@
+//#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
 // A signal after exec is for the new program. The old one, which had a handler
 // of its own, is gone: `bash ./script.sh` started from a shell, and a child of
 // the script that sends it SIGUSR1.

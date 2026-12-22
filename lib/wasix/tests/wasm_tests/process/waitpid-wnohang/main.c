@@ -1,3 +1,4 @@
+//#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
 //#ExpectedStdout: wnohang: 0 at once while two children run
 //#ExpectedStdout: wnohang: reaps the child that exited
 //#ExpectedStdout: wnohang: 0 again for the child that runs

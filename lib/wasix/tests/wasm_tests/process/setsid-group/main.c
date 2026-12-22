@@ -1,3 +1,4 @@
+//#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
 // Process groups and sessions. A forked child calls setsid and forks a
 // grandchild; one kill(-pgid, SIGTERM) from the first process ends both,
 // while the first process, in another group, lives on. A child spawned with
