@@ -4,10 +4,16 @@ use crate::{
     os::task::OwnedTaskStatus,
     runtime::task_manager::{TaskWasm, TaskWasmRunProperties},
     state::context_switching::ContextSwitchingEnvironment,
-    syscalls::*,
+    syscalls::{
+        engine_unwind::{
+            engine_handle_rewind, engine_rewind, engine_unwind, engine_unwinds_through,
+        },
+        *,
+    },
+    utils::store::restore_store_snapshot,
 };
 use serde::{Deserialize, Serialize};
-use wasmer::Memory;
+use wasmer::{Memory, UnwindSnapshot};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ForkResult {
@@ -25,6 +31,22 @@ pub fn proc_fork<M: MemorySize>(
     mut copy_memory: Bool,
     pid_ptr: WasmPtr<Pid, M>,
 ) -> Result<Errno, WasiError> {
+    // A rewind by the engine ends in this call. The wasm stack is complete
+    // again only then, so nothing else runs before.
+    if let Some(result) = engine_handle_rewind::<ForkResult>(&mut ctx)? {
+        if result.pid == 0 {
+            trace!("engine rewind - i am child (ret={})", result.ret);
+        } else {
+            trace!(
+                "engine rewind - i am parent (child={}, ret={})",
+                result.pid, result.ret
+            );
+        }
+        let memory = unsafe { ctx.data().memory_view(&ctx) };
+        wasi_try_mem_ok!(pid_ptr.write(&memory, result.pid));
+        return Ok(result.ret);
+    }
+
     WasiEnv::do_pending_operations(&mut ctx)?;
 
     wasi_try_ok!(ctx.data().ensure_static_module().map_err(|_| {
@@ -60,6 +82,20 @@ pub fn proc_fork<M: MemorySize>(
 
     if let Some(vfork) = ctx.data().vfork.as_ref() {
         warn!("process forking not supported in an active vfork");
+        return Ok(Errno::Notsup);
+    }
+
+    // A module that the engine can unwind needs no asyncify exports.
+    let engine_unwinds = ctx
+        .data()
+        .inner()
+        .static_module_instance_handles()
+        .is_some_and(|handles| engine_unwinds_through(&handles.module_clone(), "proc_fork"));
+    if engine_unwinds && copy_memory == Bool::False {
+        // Such a module has no asyncify code that could run the child on
+        // the stack of the parent. Its libc builds `vfork` on
+        // `proc_fork_env` instead.
+        warn!("process forking without a copy of the memory needs asyncify");
         return Ok(Errno::Notsup);
     }
 
@@ -155,6 +191,11 @@ pub fn proc_fork<M: MemorySize>(
 
     // Perform the unwind action
     let snapshot = capture_store_snapshot(&mut ctx.as_store_mut());
+    if engine_unwinds {
+        return engine_unwind(ctx, move |ctx, stack| {
+            fork_with_unwound_stack::<M>(ctx, stack, snapshot, child_env, child_handle)
+        });
+    }
     unwind::<M, _>(ctx, move |mut ctx, mut memory_stack, rewind_stack| {
         let tasks = ctx.data().tasks().clone();
         let span = debug_span!(
@@ -274,6 +315,118 @@ pub fn proc_fork<M: MemorySize>(
             }
         }
     })
+}
+
+/// Forks the process when the engine has unwound the wasm stack to `stack`.
+///
+/// The child gets a copy of the memory, the globals of `globals` and the
+/// same wasm stack. Both processes then rewind into `proc_fork`.
+fn fork_with_unwound_stack<M: MemorySize>(
+    mut ctx: FunctionEnvMut<'_, WasiEnv>,
+    stack: UnwindSnapshot,
+    globals: StoreSnapshot,
+    child_env: WasiEnv,
+    child_handle: WasiThreadHandle,
+) -> OnCalledAction {
+    let child_pid = child_env.process.pid();
+    let resume = |ctx: &mut FunctionEnvMut<'_, WasiEnv>, result: ForkResult| {
+        let rewound = engine_rewind(ctx, &stack, result);
+        if rewound == Errno::Success {
+            return OnCalledAction::InvokeAgain;
+        }
+        warn!("failed - could not rewind the stack - errno={}", rewound);
+        OnCalledAction::Trap(Box::new(WasiError::Exit(rewound.into())))
+    };
+
+    if stack.is_store_bound() {
+        // A function reference or an extern reference on the wasm stack
+        // points into the store of the parent. A child cannot use it.
+        warn!("process forking not supported while the wasm stack holds a host reference");
+        ctx.data()
+            .process
+            .lock()
+            .children
+            .retain(|child| child.pid() != child_pid);
+        drop(child_handle);
+        drop(child_env);
+        return resume(
+            &mut ctx,
+            ForkResult {
+                pid: 0,
+                ret: Errno::Notsup,
+            },
+        );
+    }
+
+    let (module, spawn_type) = {
+        let env_inner = ctx.data().inner();
+        let instance_handles = env_inner.static_module_instance_handles().unwrap();
+        let module = instance_handles.module_clone();
+        let memory = instance_handles.memory_clone();
+        let spawn_type = SpawnType::AttachMemory(match memory.copy(&ctx.as_store_ref()) {
+            Ok(shared) => shared,
+            Err(e) => return OnCalledAction::Trap(Box::new(e)),
+        });
+        (module, spawn_type)
+    };
+
+    // Spawn a new process with this current execution environment
+    let tasks = child_env.tasks().clone();
+    let child_stack = stack.clone();
+    let child_globals = globals.clone();
+    let run = move |mut props: TaskWasmRunProperties| {
+        let ctx = props.ctx;
+        let mut store = props.store;
+
+        // Rewind the stack and carry on
+        {
+            trace!("rewinding child");
+            let mut ctx = ctx.env.clone().into_mut(&mut store);
+            restore_store_snapshot(&mut ctx, &child_globals);
+            let rewound = engine_rewind(
+                &mut ctx,
+                &child_stack,
+                ForkResult {
+                    pid: 0,
+                    ret: Errno::Success,
+                },
+            );
+            if rewound != Errno::Success {
+                warn!(
+                    "wasm rewind failed - could not rewind the stack - errno={}",
+                    rewound
+                );
+                return;
+            }
+        }
+
+        // Invoke the start function
+        run::<M>(ctx, store, child_handle, None);
+    };
+
+    tasks
+        .task_wasm(
+            TaskWasm::new(Box::new(run), child_env, module, false, false)
+                .with_globals(globals)
+                .with_memory(spawn_type),
+        )
+        .map_err(|err| {
+            warn!(
+                "failed to fork as the process could not be spawned - {}",
+                err
+            );
+            err
+        })
+        .ok();
+
+    // Rewind the stack and carry on
+    resume(
+        &mut ctx,
+        ForkResult {
+            pid: child_pid.raw() as Pid,
+            ret: Errno::Success,
+        },
+    )
 }
 
 fn run<M: MemorySize>(

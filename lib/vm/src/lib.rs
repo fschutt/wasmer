@@ -33,6 +33,7 @@ mod store;
 mod table;
 mod threadconditions;
 mod trap;
+mod unwind;
 mod vmcontext;
 
 #[cfg(feature = "experimental-host-interrupt")]
@@ -63,6 +64,7 @@ pub use crate::threadconditions::{
     ExpectedValue, ThreadConditions, ThreadConditionsHandle, WaiterError,
 };
 pub use crate::trap::*;
+pub use crate::unwind::VMUnwindState;
 pub use crate::vmcontext::{
     VMCallerCheckedAnyfunc, VMContext, VMDynamicFunctionContext, VMFunctionContext,
     VMFunctionImport, VMFunctionKind, VMGlobalDefinition, VMGlobalImport, VMMemoryDefinition,

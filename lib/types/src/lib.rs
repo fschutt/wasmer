@@ -36,6 +36,7 @@ pub mod target;
 mod trapcode;
 mod types;
 mod units;
+mod unwind;
 mod utils;
 mod value;
 mod vmoffsets;
@@ -78,6 +79,14 @@ pub use crate::stack::{FrameInfo, SourceLoc, TrapInformation};
 pub use crate::store_id::StoreId;
 pub use crate::table::TableStyle;
 pub use crate::trapcode::TrapCode;
+pub use crate::unwind::{
+    ASYNCIFY_START_UNWIND_EXPORT, UNWIND_FRAME_FLAG_NOT_A_SITE, UNWIND_FRAME_FLAG_STORE_BOUND,
+    UNWIND_FRAME_MAX_PAYLOAD, UNWIND_FRAME_PAYLOAD_OFFSET, UNWIND_FRAME_PAYLOAD_SIZE_OFFSET,
+    UNWIND_FRAME_SITE_OFFSET, UNWIND_STATE_NORMAL, UNWIND_STATE_REWINDING, UNWIND_STATE_UNWINDING,
+    UNWIND_STATE_WORD_OFFSET, UnwindError, UnwindException, UnwindFrame, UnwindImport,
+    UnwindPhase, UnwindSnapshot, module_unwinds_through, resolve_unwind_imports,
+    unwind_frame_ident,
+};
 pub use crate::utils::is_wasm;
 pub use crate::vmoffsets::{VMBuiltinFunctionIndex, VMOffsets, vmctx_offset};
 pub use serialize::MetadataHeader;

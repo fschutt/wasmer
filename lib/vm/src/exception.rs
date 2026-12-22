@@ -42,6 +42,20 @@ impl VMExceptionObj {
         }
     }
 
+    /// Creates a new VMExceptionObj from a payload that an unwind of the wasm
+    /// stack saved. It has no backtrace. The tag is assumed to be from the
+    /// same store as the VMExceptionObj itself.
+    pub fn from_saved_payload(tag: InternalStoreHandle<VMTag>, payload: Box<[RawValue]>) -> Self {
+        let payload = Box::into_raw(payload);
+        // SAFETY: [RawValue] and UnsafeCell[RawValue] have the same memory layout, and Box itself
+        // does not enable any niche optimizations (of the kind that break Outer<UnsafeCell<T>>).
+        Self {
+            tag: tag.index() as u32,
+            payload: unsafe { Box::from_raw(payload as *mut UnsafeCell<[RawValue]>) },
+            backtrace: Backtrace::from(Vec::new()),
+        }
+    }
+
     #[cfg_attr(
         not(any(
             all(target_family = "windows", target_env = "gnu"),

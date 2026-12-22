@@ -56,6 +56,7 @@ mod heap;
 mod table;
 mod trampoline;
 mod translator;
+mod unwind_plan;
 
 use cranelift_codegen::ir::TrapCode;
 
