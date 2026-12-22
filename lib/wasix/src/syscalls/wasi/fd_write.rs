@@ -454,6 +454,15 @@ pub(crate) fn fd_write_internal<M: MemorySize>(
                                 if should_update_cursor && written > 0 {
                                     cursor.store(offset + written as u64, Ordering::Release);
                                 }
+                                // O_SYNC and O_DSYNC: the write returns when it is on the disk.
+                                if written > 0
+                                    && fd_flags.intersects(Fdflags::SYNC | Fdflags::DSYNC)
+                                {
+                                    handle.flush().await.map_err(map_io_err)?;
+                                    handle
+                                        .sync(!fd_flags.contains(Fdflags::SYNC))
+                                        .map_err(fs_error_into_wasi_err)?;
+                                }
                                 Ok(written)
                             },
                         );
