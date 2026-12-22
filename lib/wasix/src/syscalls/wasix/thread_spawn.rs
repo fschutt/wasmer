@@ -286,6 +286,10 @@ fn handle_thread_result(
         trace!("thread exited cleanly without calling thread_exit");
         return Ok(None);
     };
+    if let Some(code) = env.data(&store).thread.exit_code_of_stop(&err) {
+        debug!(%tid, %pid, %code, "a signal ended a thread that only computed");
+        return Ok(Some(code));
+    }
     match err.downcast::<WasiError>() {
         Ok(WasiError::ThreadExit) => {
             trace!("thread exited cleanly");

@@ -238,6 +238,8 @@ sys = [
   "wasmer/js-serializable-module",
   "wasmer/sys",
   "wasmer/demangle",
+  # Ends a program that only computes: it makes no call in which it would see a signal.
+  "wasmer/experimental-host-interrupt",
   # We must ensure at least one compiler backend (or `headless`) is enabled for `wasmer/sys`.
   "wasmer/headless",
 ]

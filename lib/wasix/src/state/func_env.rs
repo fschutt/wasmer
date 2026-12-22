@@ -178,11 +178,26 @@ impl WasiFunctionEnv {
         let stack_high = main_module_handles.stack_high.clone();
         let tls_base = main_module_handles.tls_base.clone();
 
+        #[cfg(all(unix, feature = "sys"))]
+        let interrupt = store.as_store_ref().engine().is_sys().then(|| {
+            let interrupter = store.objects_mut().interrupter();
+            Arc::new(move || interrupter.interrupt()) as Arc<dyn Fn() + Send + Sync>
+        });
+
         let env = self.data_mut(store);
         if let Some(shared_memory) = shared_memory {
             env.process.register_memory(shared_memory);
         }
         env.set_inner(new_inner);
+        #[cfg(all(unix, feature = "sys"))]
+        if let Some(interrupt) = interrupt {
+            env.thread
+                .set_stopper(crate::os::task::thread::ThreadStopper {
+                    interrupt,
+                    program: Arc::downgrade(&env.state),
+                    tasks: env.tasks().clone(),
+                });
+        }
 
         env.state.fs.set_is_wasix(is_wasix_module);
 

@@ -4,7 +4,10 @@ use super::{
 };
 use crate::{
     WasiRuntimeError,
-    os::task::process::{WasiProcessId, WasiProcessInner, wake_atomic_waiters},
+    os::task::{
+        process::{WasiProcessId, WasiProcessInner, wake_atomic_waiters},
+        signal::default_action_terminates,
+    },
     state::LinkError,
     syscalls::HandleRewindType,
 };
@@ -16,6 +19,7 @@ use std::{
     ops::DerefMut,
     sync::{Arc, Condvar, Mutex, Weak},
     task::Waker,
+    time::Duration,
 };
 use wasmer::{ExportError, InstantiationError, MemoryError};
 use wasmer_wasix_types::{
@@ -362,6 +366,49 @@ impl Drop for WasiThreadRunGuard {
     }
 }
 
+/// Stops a thread from outside. A thread looks at its signals when it makes a
+/// call; one that only computes makes none, so a signal that ends the program has to
+/// stop its code.
+pub(crate) struct ThreadStopper {
+    /// Ends the running code of the thread's store with `TrapCode::HostInterrupt`.
+    pub interrupt: Arc<dyn Fn() + Send + Sync>,
+    pub program: Weak<crate::WasiState>,
+    pub tasks: Arc<dyn crate::VirtualTaskManager>,
+}
+
+impl std::fmt::Debug for ThreadStopper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThreadStopper").finish_non_exhaustive()
+    }
+}
+
+impl ThreadStopper {
+    /// How long a thread may compute on before a signal stops it.
+    const PATIENCE: Duration = Duration::from_secs(1);
+    /// How often it is stopped again: a stop can be missed when the thread is about
+    /// to enter its code (see `wasmer::Store::interrupter`).
+    const RETRY: Duration = Duration::from_millis(100);
+    const MOST_RETRIES: usize = 600;
+
+    /// Whether `signal` ends the program without a word of the program itself.
+    fn is_ended_by(&self, signal: Signal) -> bool {
+        if signal == Signal::Sigkill {
+            return true;
+        }
+        let Some(program) = self.program.upgrade() else {
+            return false;
+        };
+        let ignored = matches!(
+            program.signals.lock().unwrap().get(&signal),
+            Some(wasmer_wasix_types::wasi::Disposition::Ignore)
+        );
+        let callback = program.signal_handler_registered.load(Ordering::SeqCst);
+        !ignored
+            && default_action_terminates(signal)
+            && !(callback && program.sigactions.lock().unwrap().has_handler(signal))
+    }
+}
+
 /// Represents the memory layout of the parts that the thread itself uses
 pub use wasmer_wasix_types::wasix::WasiMemoryLayout;
 
@@ -396,6 +443,9 @@ struct WasiThreadState {
     #[cfg(feature = "journal")]
     check_pointing: AtomicBool,
     deep_sleeping: AtomicBool,
+    stopper: Mutex<Option<ThreadStopper>>,
+    /// The signal for which the thread was stopped.
+    stopped_by: Mutex<Option<Signal>>,
 
     // Registers the task termination with the ControlPlane on drop.
     // Never accessed, since it's a drop guard.
@@ -423,6 +473,8 @@ impl WasiThread {
                 #[cfg(feature = "journal")]
                 check_pointing: AtomicBool::new(false),
                 deep_sleeping: AtomicBool::new(false),
+                stopper: Mutex::new(None),
+                stopped_by: Mutex::new(None),
                 _task_count_guard: guard,
             }),
             layout,
@@ -496,10 +548,72 @@ impl WasiThread {
         tracing::trace!(%tid, "signal-thread({:?})", signal);
 
         let mut guard = self.state.signals.lock().unwrap();
-        if !guard.0.contains(&signal) {
+        let is_new = !guard.0.contains(&signal);
+        if is_new {
             guard.0.push(signal);
         }
         guard.1.drain(..).for_each(|w| w.wake());
+        drop(guard);
+        if is_new {
+            self.stop_if_it_does_not_listen(signal);
+        }
+    }
+
+    /// Says how the code of this thread is stopped. A new program in the same
+    /// thread has a store of its own and says it again.
+    pub(crate) fn set_stopper(&self, stopper: ThreadStopper) {
+        *self.state.stopper.lock().unwrap() = Some(stopper);
+    }
+
+    /// Stops the thread when `signal` ends the program and still waits after a
+    /// moment: the thread has made no call since.
+    fn stop_if_it_does_not_listen(&self, signal: Signal) {
+        let (interrupt, tasks) = match self.state.stopper.lock().unwrap().as_ref() {
+            Some(stopper) if stopper.is_ended_by(signal) => {
+                (stopper.interrupt.clone(), stopper.tasks.clone())
+            }
+            _ => return,
+        };
+        if self.state.status.status().is_finished() {
+            return;
+        }
+        let state = Arc::downgrade(&self.state);
+        let sleeper = tasks.clone();
+        let spawned = tasks.task_shared(Box::new(move || {
+            Box::pin(async move {
+                sleeper.sleep_now(ThreadStopper::PATIENCE).await;
+                for _ in 0..ThreadStopper::MOST_RETRIES {
+                    {
+                        let Some(state) = state.upgrade() else {
+                            return;
+                        };
+                        let waits = state.signals.lock().unwrap().0.contains(&signal);
+                        if !waits || state.status.status().is_finished() {
+                            return;
+                        }
+                        state.stopped_by.lock().unwrap().get_or_insert(signal);
+                    }
+                    interrupt();
+                    sleeper.sleep_now(ThreadStopper::RETRY).await;
+                }
+            })
+        }));
+        if let Err(err) = spawned {
+            tracing::warn!(
+                ?signal,
+                error = &err as &dyn std::error::Error,
+                "failed to watch a thread that was signalled"
+            );
+        }
+    }
+
+    /// The exit code of a thread whose code was stopped for a signal.
+    pub(crate) fn exit_code_of_stop(&self, err: &wasmer::RuntimeError) -> Option<ExitCode> {
+        if err.clone().to_trap() != Some(wasmer_types::TrapCode::HostInterrupt) {
+            return None;
+        }
+        let signal = (*self.state.stopped_by.lock().unwrap())?;
+        Some(self.set_or_get_exit_code_for_signal(signal))
     }
 
     /// [`WasiThread::signal`] for a host thread that unwinds from a panic: a
@@ -675,7 +789,10 @@ impl Drop for WasiThreadHandleProtected {
         let id = self.thread.tid();
         if let Some(inner) = Weak::upgrade(&self.inner) {
             // Unwinding from a panic: a poisoned lock must not panic again (abort).
-            let mut inner = inner.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut inner = inner
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let panicking = std::thread::panicking();
             if let Some(ctrl) = inner.threads.remove(&id) {
                 // A thread whose host side panicked did not finish: its status must
