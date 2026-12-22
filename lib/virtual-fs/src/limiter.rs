@@ -8,6 +8,12 @@ pub use self::tracked_vec::TrackedVec;
 pub trait FsMemoryLimiter: Send + Sync + std::fmt::Debug {
     fn on_grow(&self, grown_bytes: usize) -> std::result::Result<(), FsError>;
     fn on_shrink(&self, shrunk_bytes: usize);
+
+    /// The most bytes the file system may hold, if the limiter caps it.
+    /// `statfs` reports it as the size of the file system.
+    fn capacity(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub type DynFsMemoryLimiter = Arc<dyn FsMemoryLimiter + Send + Sync>;
