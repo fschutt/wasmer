@@ -113,7 +113,7 @@ pub struct Wasi {
     #[clap(long = "env-file", name = "PATH")]
     pub(crate) env_file: Option<PathBuf>,
 
-    /// Forward all host env variables to guest
+    /// Forward all host env variables to guest, except WASMER_HOST_PANIC_TAG
     #[clap(long, env)]
     pub(crate) forward_host_env: bool,
 
