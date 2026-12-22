@@ -409,7 +409,7 @@ where
                 Errno::Child.into()
             }))));
         }
-        if env.thread.has_signals_or_subscribe(cx.waker()) {
+        if !env.replaced_by_exec && env.thread.has_signals_or_subscribe(cx.waker()) {
             let has_exit = {
                 let signals = env.thread.signals().lock().unwrap();
                 signals
