@@ -178,7 +178,8 @@ impl BinFactory {
                             // entrypoint is a failed spawn, not a rewrite.
                             let cmd = package_command_by_name(&pkg, name.as_str())?;
                             commit_script_args(&env, rewritten_args);
-                            env.prepare_spawn(cmd);
+                            let itself = env.state.fs.exe_path().as_ref() == Some(&name);
+                            env.prepare_spawn(cmd, itself);
                         }
 
                         let exe = ExePathGuard::set(&env, &name);
