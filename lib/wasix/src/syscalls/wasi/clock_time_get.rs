@@ -35,13 +35,19 @@ pub fn clock_time_get<M: MemorySize>(
     let env = ctx.data();
     let memory = unsafe { env.memory_view(&ctx) };
 
-    let mut t_out = wasi_try_ok!(platform_clock_time_get(clock_id, precision));
-    {
-        let guard = env.state.clock_offset.lock().unwrap();
-        if let Some(offset) = guard.get(&clock_id) {
-            t_out += *offset;
-        }
-    };
+    let t_out = wasi_try_ok!(guest_clock(env, clock_id, precision));
     wasi_try_mem_ok!(time.write(&memory, t_out as Timestamp));
     Ok(Errno::Success)
+}
+
+/// The time a clock shows to the program: the one of the host and what
+/// `clock_time_set` moved it by.
+pub(crate) fn guest_clock(
+    env: &WasiEnv,
+    clock_id: Snapshot0Clockid,
+    precision: Timestamp,
+) -> Result<i64, Errno> {
+    let now = platform_clock_time_get(clock_id, precision)?;
+    let offsets = env.state.clock_offset.lock().unwrap();
+    Ok(now + offsets.get(&clock_id).copied().unwrap_or(0))
 }
