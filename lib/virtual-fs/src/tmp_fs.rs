@@ -100,4 +100,8 @@ impl FileSystem for TmpFileSystem {
     fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
         self.fs.statfs(path)
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<crate::FileKey> {
+        self.fs.lock_key_at(path)
+    }
 }

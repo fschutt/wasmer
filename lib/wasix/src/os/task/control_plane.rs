@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use super::file_locks::FileLockTable;
 use crate::{WasiProcess, WasiProcessId};
 use wasmer_types::ModuleHash;
 
@@ -75,6 +76,9 @@ struct State {
 
     /// The listening AF_UNIX sockets of every process of this engine, by name.
     unix_sockets: Arc<virtual_net::unix::UnixSocketRegistry>,
+    /// Advisory file locks (flock, fcntl record locks) of every process of
+    /// this instance.
+    file_locks: Arc<FileLockTable>,
 
     /// Mutable state.
     mutable: RwLock<MutableState>,
@@ -96,6 +100,7 @@ impl WasiControlPlane {
                 config,
                 task_count: Arc::new(AtomicUsize::new(0)),
                 unix_sockets: virtual_net::unix::UnixSocketRegistry::new(),
+                file_locks: Arc::new(FileLockTable::new()),
                 mutable: RwLock::new(MutableState {
                     process_seed: 0,
                     processes: Default::default(),
@@ -111,6 +116,11 @@ impl WasiControlPlane {
     /// Get the current count of active tasks (threads).
     fn active_task_count(&self) -> usize {
         self.state.task_count.load(Ordering::SeqCst)
+    }
+
+    /// The advisory file lock table that all processes of this instance share.
+    pub(crate) fn file_locks(&self) -> &Arc<FileLockTable> {
+        &self.state.file_locks
     }
 
     /// Returns the configuration for this control plane

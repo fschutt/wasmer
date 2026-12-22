@@ -110,6 +110,10 @@ where
     fn statfs(&self, path: &std::path::Path) -> crate::Result<crate::FsStats> {
         self.0.statfs(path)
     }
+
+    fn lock_key_at(&self, path: &std::path::Path) -> Option<crate::FileKey> {
+        self.0.lock_key_at(path)
+    }
 }
 
 impl<F> FileOpener for TraceFileSystem<F>
@@ -177,6 +181,10 @@ impl VirtualFile for TraceFile {
 
     fn unlink(&mut self) -> crate::Result<()> {
         self.file.unlink()
+    }
+
+    fn lock_key(&self) -> Option<crate::FileKey> {
+        self.file.lock_key()
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(path=%self.path.display()))]
