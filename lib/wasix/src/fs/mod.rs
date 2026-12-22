@@ -3805,6 +3805,7 @@ mod tests {
     use virtual_fs::{RootFileSystemBuilder, TmpFileSystem};
     use wasmer::{Engine, Store};
     use wasmer_config::package::PackageId;
+    use wasmer_wasix_types::wasi::Oflags;
 
     use crate::WasiEnvBuilder;
 
