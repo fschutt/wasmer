@@ -173,16 +173,17 @@ impl BinFactory {
                         return spawn_exec_module(module, env, &self.runtime);
                     }
                     Executable::BinaryPackage(pkg) => {
-                        {
+                        let exe_path = {
                             // Resolve the command first: a package without this
                             // entrypoint is a failed spawn, not a rewrite.
                             let cmd = package_command_by_name(&pkg, name.as_str())?;
                             commit_script_args(&env, rewritten_args);
                             let itself = env.state.fs.exe_path().as_ref() == Some(&name);
                             env.prepare_spawn(cmd, itself);
-                        }
+                            self.name_for_itself(cmd, &name)
+                        };
 
-                        let exe = ExePathGuard::set(&env, &name);
+                        let exe = ExePathGuard::set(&env, &exe_path);
                         let spawned = spawn_exec(pkg, name.as_str(), env, &self.runtime).await;
                         return exe.keep_if_ok(spawned);
                     }
@@ -204,6 +205,22 @@ impl BinFactory {
 
             Err(SpawnError::ShebangLoop)
         })
+    }
+
+    /// Where a program of the command at `path` finds itself (`/proc/self/exe`).
+    /// A package may start a program under the name of another command, its
+    /// `argv[0]`: `clang` runs a small driver as `clang-16`, and that is the
+    /// command with the compiler that the driver starts.
+    fn name_for_itself(&self, command: &BinaryPackageCommand, path: &str) -> String {
+        let exec_name = match command.metadata().wasi() {
+            Ok(Some(wasi)) => wasi.exec_name,
+            _ => None,
+        };
+        exec_name
+            .filter(|name| !name.contains('/'))
+            .and_then(|name| Path::new(path).with_file_name(name).to_str().map(String::from))
+            .filter(|other| matches!(self.local.read().unwrap().get(other), Some(Some(_))))
+            .unwrap_or_else(|| path.to_string())
     }
 
     pub fn try_built_in(
