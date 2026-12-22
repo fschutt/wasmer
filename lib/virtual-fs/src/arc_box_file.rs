@@ -143,6 +143,10 @@ impl VirtualFile for ArcBoxFile {
         let inner = self.inner.lock().unwrap();
         inner.get_special_fd()
     }
+    fn sync(&mut self, data_only: bool) -> crate::Result<()> {
+        self.inner.lock().unwrap().sync(data_only)
+    }
+
     #[cfg(unix)]
     fn host_file(&mut self) -> Option<crate::HostFile> {
         self.inner.lock().unwrap().host_file()

@@ -609,6 +609,13 @@ pub trait VirtualFile:
         None
     }
 
+    /// Make what was written to the file outlast a loss of power (`fsync`), or
+    /// only its bytes and its size (`fdatasync`). The caller has flushed the
+    /// file. A file without a disk behind it has nothing to do.
+    fn sync(&mut self, _data_only: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// A descriptor of the host for the bytes of this file, so that the
     /// engine can map them into the memory of a program (`mmap`). A file in
     /// memory moves its bytes into an object of the host at the first call.
