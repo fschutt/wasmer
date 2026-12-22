@@ -29,6 +29,8 @@
 //! 2. Resolve the current subscription and drop stale/missing entries.
 //! 3. Atomically take readiness bits, clear `enqueued`, and map bits to output events.
 //! 4. Repair queue state if a race set new bits during draining.
+//! 5. A level-triggered subscription that was told is asked for its state again when the
+//!    next `epoll_wait` begins (`rearm_level_triggered`).
 //!
 //! ## Correctness model
 //!
@@ -39,6 +41,7 @@
 //!
 use std::{
     collections::VecDeque,
+    ops::Deref,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -56,7 +59,7 @@ use wasmer_wasix_types::wasi::{
 };
 
 use crate::{
-    fs::{InodeValFilePollGuard, InodeValFilePollGuardMode},
+    fs::{InodeGuard, InodeValFilePollGuardMode, InodeWeakGuard, Kind},
     state::{PollEvent, PollEventBuilder, WasiState},
     syscalls::poll_fd_guard,
 };
@@ -128,43 +131,87 @@ impl EpollFd {
     }
 }
 
+/// The file that a subscription watches. It does not hold it: a file whose
+/// descriptors are closed is gone, and its subscription with it. A socket is
+/// looked up through its inode, for it is another one after `connect` and
+/// `listen`.
 #[derive(Debug)]
 pub struct EpollJoinGuard {
-    /// Underlying poll registration guard.
-    fd_guard: InodeValFilePollGuard,
+    inode: InodeWeakGuard,
 }
 
 impl EpollJoinGuard {
-    fn new(fd_guard: InodeValFilePollGuard) -> Self {
-        Self { fd_guard }
+    fn new(inode: &InodeGuard) -> Self {
+        Self {
+            inode: inode.downgrade(),
+        }
+    }
+
+    /// Puts `handler` on the file. It hears at once of all that the file is ready
+    /// for now, then of each change. `again` replaces the handler that is there.
+    fn install(&self, mut handler: Box<EpollHandler>, again: bool) -> Result<(), Errno> {
+        let Some(inode) = self.inode.upgrade() else {
+            return Ok(());
+        };
+        match inode.read().deref() {
+            Kind::Socket { socket } => {
+                let mut inner = socket.inner.protected.write().unwrap();
+                if again {
+                    // only a new registration makes the system tell the state again
+                    inner.remove_handler();
+                }
+                inner.set_handler(handler).map_err(net_error_into_io_err)?;
+            }
+            Kind::EventNotifications { inner } => {
+                // a counter can always be written
+                handler.push_interest(InterestType::Writable);
+                inner.set_interest_handler(handler);
+            }
+            Kind::DuplexPipe { pipe } => {
+                handler.push_interest(write_readiness(pipe.is_write_closed()));
+                pipe.set_interest_handler(handler);
+            }
+            Kind::PipeRx { rx } => rx.set_interest_handler(handler),
+            // This end takes no handler: it can be written until the other end is closed.
+            Kind::PipeTx { tx } => handler.push_interest(write_readiness(tx.is_write_closed())),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn is_gone(&self) -> bool {
+        self.inode
+            .upgrade()
+            .is_none_or(|inode| inode.handle_count() == 0)
+    }
+}
+
+/// What the write end of a pipe tells: it takes all, until nobody can read it.
+fn write_readiness(closed: bool) -> InterestType {
+    if closed {
+        InterestType::Error
+    } else {
+        InterestType::Writable
     }
 }
 
 impl Drop for EpollJoinGuard {
     fn drop(&mut self) {
         // Dropping a subscription must detach its interest handler from the source.
-        match &self.fd_guard.mode {
-            InodeValFilePollGuardMode::File(_) => {
-                // Intentionally ignored, epoll doesn't work with files
-            }
-            InodeValFilePollGuardMode::Socket { inner } => {
-                let mut inner = inner.protected.write().unwrap();
-                inner.remove_handler();
-            }
-            InodeValFilePollGuardMode::EventNotifications(inner) => {
-                inner.remove_interest_handler();
-            }
-            InodeValFilePollGuardMode::DuplexPipe { pipe } => {
-                let inner = pipe.write().unwrap();
-                inner.remove_interest_handler();
-            }
-            InodeValFilePollGuardMode::PipeRx { rx } => {
-                let inner = rx.write().unwrap();
-                inner.remove_interest_handler();
-            }
-            InodeValFilePollGuardMode::PipeTx { .. } => {
-                // Intentionally ignored, the sending end of a pipe can't have an interest handler
-            }
+        let Some(inode) = self.inode.upgrade() else {
+            return;
+        };
+        // A file that is being closed is locked and lets its handler go itself,
+        // which may be what ends this subscription.
+        let Ok(kind) = inode.kind.try_read() else {
+            return;
+        };
+        match kind.deref() {
+            Kind::Socket { socket } => socket.inner.protected.write().unwrap().remove_handler(),
+            Kind::EventNotifications { inner } => drop(inner.remove_interest_handler()),
+            Kind::DuplexPipe { pipe } => drop(pipe.remove_interest_handler()),
+            Kind::PipeRx { rx } => drop(rx.remove_interest_handler()),
+            _ => {}
         }
     }
 }
@@ -175,6 +222,8 @@ pub struct EpollState {
     subscriptions: StdMutex<FnvHashMap<WasiFd, Arc<EpollSubState>>>,
     /// Ready queue of subscriptions with potentially pending bits.
     ready: StdMutex<VecDeque<ReadyItem>>,
+    /// The level-triggered subscriptions that were told since the last wait began.
+    told: StdMutex<Vec<ReadyItem>>,
     /// Wake primitive for blocked `epoll_wait`.
     notify: Notify,
 }
@@ -191,6 +240,7 @@ impl EpollState {
         Self {
             subscriptions: StdMutex::new(FnvHashMap::default()),
             ready: StdMutex::new(VecDeque::new()),
+            told: StdMutex::new(Vec::new()),
             notify: Notify::new(),
         }
     }
@@ -235,11 +285,15 @@ impl EpollState {
         event: &EpollEventCtl,
     ) -> Result<(EpollFd, Arc<EpollSubState>), Errno> {
         let mut subscriptions = self.subscriptions.lock().unwrap();
-        if subscriptions.contains_key(&fd) {
+        // A subscription whose file was closed is none: the number belongs to
+        // another file now.
+        let old = subscriptions.get(&fd);
+        if old.is_some_and(|old| !old.is_gone()) {
             return Err(Errno::Exist);
         }
 
-        let (epoll_fd, sub_state) = self.build_pending_subscription(fd, event, 1);
+        let generation = old.map_or(1, |old| old.next_generation());
+        let (epoll_fd, sub_state) = self.build_pending_subscription(fd, event, generation);
         subscriptions.insert(fd, sub_state.clone());
         Ok((epoll_fd, sub_state))
     }
@@ -332,6 +386,12 @@ impl EpollSubState {
     /// Adds a registration guard that will detach handlers when dropped.
     pub fn add_join(&self, join: EpollJoinGuard) {
         self.joins.lock().unwrap().push(join);
+    }
+
+    /// Whether the file it watches was closed.
+    fn is_gone(&self) -> bool {
+        let joins = self.joins.lock().unwrap();
+        !joins.is_empty() && joins.iter().all(EpollJoinGuard::is_gone)
     }
 
     /// Detaches and drops all registered handlers for this subscription.
@@ -432,36 +492,6 @@ fn pending_bits_to_event(bits: u8, mask: EpollType) -> EpollType {
     event
 }
 
-fn prime_immediate_writable_if_applicable(
-    event: &EpollFd,
-    fd_guard: &InodeValFilePollGuard,
-    epoll_state: &Arc<EpollState>,
-    sub_state: &Arc<EpollSubState>,
-) {
-    if !event.events().contains(EpollType::EPOLLOUT) {
-        return;
-    }
-
-    // Some fd kinds are effectively writable immediately (for example eventfd-like
-    // notifications and pipe write-ends), but may not emit a writable transition.
-    // Prime EPOLLOUT once at registration so level-triggered epoll can observe them.
-    let writable_now = matches!(
-        fd_guard.mode,
-        InodeValFilePollGuardMode::EventNotifications(_) | InodeValFilePollGuardMode::PipeTx { .. }
-    );
-
-    if !writable_now {
-        return;
-    }
-
-    sub_state
-        .pending_bits
-        .fetch_or(WRITABLE_BIT, Ordering::AcqRel);
-    if sub_state.mark_enqueued() {
-        epoll_state.enqueue_ready(event.fd(), sub_state.generation());
-    }
-}
-
 /// Re-enqueues a subscription if new pending bits arrived during/after consumer drain.
 fn repair_ready_queue_after_drain(
     epoll_state: &Arc<EpollState>,
@@ -511,7 +541,15 @@ pub(crate) fn drain_ready_events(
         let event = sub_state.fd_meta();
         let readiness = pending_bits_to_event(bits, event.events());
         if readiness != EpollType::empty() {
+            let events = event.events();
             ret.push((event, readiness));
+            if events.contains(EpollType::EPOLLONESHOT) {
+                // quiet until EPOLL_CTL_MOD
+                sub_state.detach_joins();
+                sub_state.take_pending_bits();
+            } else if !events.contains(EpollType::EPOLLET) {
+                epoll_state.told.lock().unwrap().push(item);
+            }
         }
         repair_ready_queue_after_drain(epoll_state, item.fd, &sub_state);
 
@@ -611,40 +649,41 @@ pub(crate) fn register_epoll_handler(
         },
     };
 
+    // the rights of the descriptor, and whether it can be watched at all
     let fd_guard = poll_fd_guard(state, peb.build(), event.fd(), s)?;
-    let handler = EpollHandler::new(event.fd(), epoll_state.clone(), sub_state.clone());
+    if matches!(fd_guard.mode, InodeValFilePollGuardMode::File(_)) {
+        // Intentionally ignored, epoll doesn't work with files
+        return Ok(None);
+    }
+    let handler = EpollHandler::new(event.fd(), epoll_state, sub_state);
+    let join = EpollJoinGuard::new(&state.fs.get_fd(event.fd())?.inode);
+    join.install(handler, false)?;
+    Ok(Some(join))
+}
 
-    match &fd_guard.mode {
-        InodeValFilePollGuardMode::File(_) => {
-            // Intentionally ignored, epoll doesn't work with files
-            return Ok(None);
+/// Tells the subscriptions that the last `epoll_wait` told once more if they are
+/// still ready: without `EPOLLET` a descriptor is told as long as it is ready,
+/// and not at each change only. The handlers are put on their files again, which
+/// makes these tell their present state.
+///
+/// To be called once for each `epoll_wait`, before it waits: the program had its
+/// chance to read what it was told.
+pub(crate) fn rearm_level_triggered(epoll_state: &Arc<EpollState>) {
+    let told = std::mem::take(&mut *epoll_state.told.lock().unwrap());
+    for item in told {
+        let Some(sub_state) = epoll_state.subscription(item.fd) else {
+            continue;
+        };
+        if sub_state.generation() != item.generation {
+            continue;
         }
-        InodeValFilePollGuardMode::Socket { inner, .. } => {
-            let mut inner = inner.protected.write().unwrap();
-            inner.set_handler(handler).map_err(net_error_into_io_err)?;
-            drop(inner);
-        }
-        InodeValFilePollGuardMode::EventNotifications(inner) => inner.set_interest_handler(handler),
-        InodeValFilePollGuardMode::DuplexPipe { pipe } => {
-            let inner = pipe.write().unwrap();
-            inner.set_interest_handler(handler);
-        }
-        InodeValFilePollGuardMode::PipeRx { rx } => {
-            let inner = rx.write().unwrap();
-            inner.set_interest_handler(handler);
-        }
-        InodeValFilePollGuardMode::PipeTx { .. } => {
-            // The sending end of a pipe can't have an interest handler, since we
-            // only support "readable" interest on pipes; they're considered to
-            // always be writable.
-            prime_immediate_writable_if_applicable(event, &fd_guard, &epoll_state, &sub_state);
-            return Ok(None);
+        for join in sub_state.joins.lock().unwrap().iter() {
+            let handler = EpollHandler::new(item.fd, epoll_state.clone(), sub_state.clone());
+            if let Err(err) = join.install(handler, true) {
+                tracing::debug!(fd = item.fd, %err, "could not ask a descriptor for its state");
+            }
         }
     }
-
-    prime_immediate_writable_if_applicable(event, &fd_guard, &epoll_state, &sub_state);
-
-    Ok(Some(EpollJoinGuard::new(fd_guard)))
 }
 
 /// Increments stale-generation dequeue metric.
@@ -660,8 +699,9 @@ pub(crate) fn epoll_empty_dequeue_entry() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::RwLock;
-    use virtual_fs::Pipe;
+    use crate::fs::{InodeVal, WasiInodes};
+    use std::{io::Write, sync::RwLock};
+    use virtual_fs::{Pipe, PipeTx};
 
     fn test_epoll_event_ctl(fd: WasiFd) -> EpollEventCtl {
         EpollEventCtl {
@@ -706,6 +746,107 @@ mod tests {
             ),
             generation,
         ))
+    }
+
+    /// The two ends of a pipe as files.
+    fn test_pipe() -> (WasiInodes, PipeTx, InodeGuard) {
+        let inodes = WasiInodes::new();
+        let (tx, rx) = Pipe::new().split();
+        let rx = inodes.add_inode_val(InodeVal {
+            stat: RwLock::default(),
+            is_preopened: false,
+            name: RwLock::new("pipe".into()),
+            kind: RwLock::new(Kind::PipeRx { rx }),
+        });
+        rx.acquire_handle();
+        (inodes, tx, rx)
+    }
+
+    /// A subscription of `events` on `file`, and what a wait that begins now is told.
+    fn test_watch(events: EpollType, file: &InodeGuard) -> impl Fn() -> EpollType + use<> {
+        let epoll_state = Arc::new(EpollState::new());
+        let event = EpollEventCtl {
+            events,
+            ..test_epoll_event_ctl(5)
+        };
+        let (_, sub) = epoll_state.prepare_add(5, &event).unwrap();
+        let join = EpollJoinGuard::new(file);
+        let handler = EpollHandler::new(5, epoll_state.clone(), sub.clone());
+        join.install(handler, false).unwrap();
+        sub.add_join(join);
+        move || {
+            rearm_level_triggered(&epoll_state);
+            let told = drain_ready_events(&epoll_state, 8);
+            assert!(told.len() <= 1);
+            told.first().map_or(EpollType::empty(), |(_, ready)| *ready)
+        }
+    }
+
+    #[test]
+    fn a_ready_descriptor_is_told_until_it_is_read_and_then_its_end() {
+        let (_inodes, mut tx, file) = test_pipe();
+        let none = EpollType::empty();
+        // written before it is watched
+        tx.write_all(b"ab").unwrap();
+        let level = test_watch(EpollType::EPOLLIN, &file);
+        assert_eq!(level(), EpollType::EPOLLIN);
+        assert_eq!(level(), EpollType::EPOLLIN);
+
+        let mut rx = match file.read().deref() {
+            Kind::PipeRx { rx } => rx.clone(),
+            _ => unreachable!(),
+        };
+        assert_eq!(rx.try_read(&mut [0; 1]), Some(1));
+        assert_eq!(level(), EpollType::EPOLLIN);
+        assert_eq!(rx.try_read(&mut [0; 1]), Some(1));
+        assert_eq!(level(), none);
+        tx.write_all(b"c").unwrap();
+        assert_eq!(level(), EpollType::EPOLLIN);
+        assert_eq!(rx.try_read(&mut [0; 1]), Some(1));
+        assert_eq!(level(), none);
+
+        // a second writer keeps the pipe open
+        let second = tx.clone();
+        drop(tx);
+        assert_eq!(level(), none);
+        drop(second);
+        assert_eq!(level(), EpollType::EPOLLHUP);
+        assert_eq!(level(), EpollType::EPOLLHUP);
+    }
+
+    #[test]
+    fn edge_and_one_shot_subscriptions_are_told_once() {
+        for flag in [EpollType::EPOLLET, EpollType::EPOLLONESHOT] {
+            let (_inodes, mut tx, file) = test_pipe();
+            tx.write_all(b"a").unwrap();
+            let wait = test_watch(EpollType::EPOLLIN | flag, &file);
+            assert_eq!(wait(), EpollType::EPOLLIN);
+            assert_eq!(wait(), EpollType::empty());
+            tx.write_all(b"b").unwrap();
+            let after = if flag == EpollType::EPOLLET {
+                EpollType::EPOLLIN
+            } else {
+                EpollType::empty()
+            };
+            assert_eq!(wait(), after);
+        }
+    }
+
+    /// The number of a closed file can be watched again for another file, and a
+    /// subscription keeps no file open.
+    #[test]
+    fn a_closed_file_leaves_its_subscription() {
+        let epoll_state = Arc::new(EpollState::new());
+        let event = test_epoll_event_ctl(5);
+        let (_, sub) = epoll_state.prepare_add(5, &event).unwrap();
+        let (_inodes, tx, file) = test_pipe();
+        sub.add_join(EpollJoinGuard::new(&file));
+        assert_eq!(epoll_state.prepare_add(5, &event).err(), Some(Errno::Exist));
+        assert!(!tx.is_write_closed());
+        file.drop_one_handle();
+        assert!(tx.is_write_closed());
+        let (_, next) = epoll_state.prepare_add(5, &event).unwrap();
+        assert!(next.generation() > sub.generation());
     }
 
     #[test]
@@ -914,23 +1055,8 @@ mod tests {
         let sub = Arc::new(EpollSubState::new(EpollFd::from_event_ctl(55, &event), 1));
         epoll_state.insert_subscription(55, sub.clone());
 
-        let (tx, _rx) = Pipe::new().split();
-        sub.add_join(EpollJoinGuard::new(InodeValFilePollGuard {
-            fd: 55,
-            peb: PollEventBuilder::new().build(),
-            subscription: Subscription {
-                userdata: 0,
-                type_: Eventtype::FdRead,
-                data: SubscriptionUnion {
-                    fd_readwrite: SubscriptionFsReadwrite {
-                        file_descriptor: 55,
-                    },
-                },
-            },
-            mode: InodeValFilePollGuardMode::PipeTx {
-                tx: Arc::new(RwLock::new(Box::new(tx))),
-            },
-        }));
+        let (_inodes, _tx, rx) = test_pipe();
+        sub.add_join(EpollJoinGuard::new(&rx));
 
         let leaked_ref = sub.clone();
         assert_eq!(leaked_ref.joins.lock().unwrap().len(), 1);
