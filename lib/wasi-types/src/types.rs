@@ -19,6 +19,7 @@ pub use subscription::*;
 
 pub mod file {
     use crate::wasi::{Fd, Rights};
+    use wasmer_derive::ValueType;
 
     pub use crate::wasi::{EventFdFlags, FileDelta, LookupFlags, Oflags};
 
@@ -28,6 +29,28 @@ pub mod file {
 
     pub const EVENT_FD_FLAGS_SEMAPHORE: EventFdFlags = 1;
     pub const EVENT_FD_FLAGS_NONBLOCK: EventFdFlags = 1 << 2;
+
+    /// The record lock that `fd_lock_range` reads and writes: 32 bytes,
+    /// align 8, little endian.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, ValueType)]
+    #[repr(C)]
+    pub struct FileLock {
+        /// RDLCK = 0, WRLCK = 1, UNLCK = 2 (Linux's F_RDLCK, F_WRLCK, F_UNLCK).
+        pub l_type: u16,
+        /// SET = 0, CUR = 1, END = 2: what `start` counts from.
+        pub whence: u16,
+        /// 0 on input and on output.
+        pub reserved0: u32,
+        /// First byte, relative to `whence`.
+        pub start: i64,
+        /// Bytes: 0 means to the end of the file and beyond, < 0 means the
+        /// `-len` bytes before `start`.
+        pub len: i64,
+        /// GETLK output: the WASIX pid of the holder. Ignored on input.
+        pub pid: u32,
+        /// 0 on input and on output.
+        pub reserved1: u32,
+    }
 
     pub const __WASI_LOOKUP_SYMLINK_FOLLOW: LookupFlags = 1;
 
