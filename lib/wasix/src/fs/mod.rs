@@ -73,6 +73,8 @@ use crate::{
 // `RLIMIT_NOFILE` on Linux). Other OSes commonly override the default, so
 // use a Linux-like 64k ceiling until WASIX models per-process fd limits.
 pub(crate) const MAX_FD: WasiFd = (64 * 1024) - 1;
+/// The file type of a pipe in a Linux `st_mode`.
+const S_IFIFO: u32 = 0o010000;
 /// Where a program starts to look for its folders (WASI preview1).
 const FIRST_FOLDER_FD: WasiFd = 3;
 
@@ -3362,7 +3364,14 @@ impl WasiFs {
             valid: Filestat2Ext::UID | Filestat2Ext::GID,
             ..Filestat2Ext::default()
         };
-        if let Some(mode) = md.and_then(|md| md.mode) {
+        let mode = match kind {
+            // WASI has no file type for a pipe, so its mode carries the type as well
+            Kind::PipeRx { .. } | Kind::PipeTx { .. } | Kind::DuplexPipe { .. } => {
+                Some(S_IFIFO | 0o600)
+            }
+            _ => md.and_then(|md| md.mode),
+        };
+        if let Some(mode) = mode {
             ext.mode = mode;
             ext.valid |= Filestat2Ext::MODE;
         }
