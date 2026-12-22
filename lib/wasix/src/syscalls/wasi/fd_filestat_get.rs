@@ -48,8 +48,11 @@ pub(crate) fn fd_filestat_get_internal(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
     fd: WasiFd,
 ) -> Result<Filestat, Errno> {
-    let env = ctx.data();
-    let state = env.get_wasi_state();
+    stat_of_fd(ctx.data().get_wasi_state(), fd)
+}
+
+/// The metadata of the open file `fd`.
+pub(crate) fn stat_of_fd(state: &WasiState, fd: WasiFd) -> Result<Filestat, Errno> {
     let fd_entry = state.fs.get_fd(fd)?;
     if !fd_entry.inner.rights.contains(Rights::FD_FILESTAT_GET) {
         return Err(Errno::Access);
