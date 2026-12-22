@@ -315,10 +315,13 @@ fn run<M: MemorySize>(
         ContextSwitchingEnvironment::run_main_context(&ctx, store, start.into(), params)
     };
     if let Err(err) = err {
+        // A program that only computes was stopped for a signal: it ends by that signal.
+        let stopped = ctx.data(&store).thread.exit_code_of_stop(&err);
         match err.downcast::<WasiError>() {
             Ok(WasiError::Exit(exit_code)) => {
                 ret = exit_code;
             }
+            Ok(WasiError::ThreadExit) => {}
             Ok(WasiError::DeepSleep(deep)) => {
                 trace!(%pid, %tid, "entered a deep sleep");
 
@@ -345,7 +348,16 @@ fn run<M: MemorySize>(
                 };
                 return Errno::Success.into();
             }
-            _ => {}
+            Ok(WasiError::UnknownWasiVersion) => ret = Errno::Noexec.into(),
+            Ok(WasiError::DlSymbolResolutionFailed(_)) => ret = Errno::Nolink.into(),
+            Err(err) => {
+                ret = stopped.unwrap_or_else(|| {
+                    let err = WasiRuntimeError::from(err).display(&mut store).to_string();
+                    error!("{err}");
+                    eprintln!("{err}");
+                    Errno::Noexec.into()
+                });
+            }
         }
     }
     trace!(%pid, %tid, "child exited (code = {})", ret);

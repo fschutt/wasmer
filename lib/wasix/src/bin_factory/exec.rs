@@ -449,10 +449,13 @@ fn resume_vfork(
             Some(WasiError::ThreadExit) => (None, wasmer_wasix_types::wasi::ExitCode::from(0u16)),
             Some(WasiError::UnknownWasiVersion) => (None, Errno::Noexec.into()),
             Some(WasiError::DlSymbolResolutionFailed(_)) => (None, Errno::Nolink.into()),
-            None => (
-                Some(WasiRuntimeError::from(err.clone())),
-                Errno::Unknown.into(),
-            ),
+            None => match ctx.data(&store).thread.exit_code_of_stop(err) {
+                Some(code) => (None, code),
+                None => (
+                    Some(WasiRuntimeError::from(err.clone())),
+                    Errno::Unknown.into(),
+                ),
+            },
         },
     };
 
