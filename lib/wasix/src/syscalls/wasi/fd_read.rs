@@ -49,7 +49,24 @@ pub fn fd_read<M: MemorySize>(
         ctx = wasi_try_ok!(maybe_snapshot_once::<M>(ctx, SnapshotTrigger::FirstStdin)?);
     }
 
-    let res = fd_read_internal::<M>(&mut ctx, fd, fd_entry, iovs, iovs_len, offset, nread, true)?;
+    // A signal that ends the wait on a pipe, socket or terminal runs here; the read goes
+    // on with SA_RESTART and ends with EINTR without it.
+    let res = loop {
+        let res = fd_read_internal::<M>(
+            &mut ctx,
+            fd,
+            fd_entry.clone(),
+            iovs,
+            iovs_len,
+            offset,
+            nread,
+            true,
+        )?;
+        if res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)? {
+            continue;
+        }
+        break res;
+    };
     fd_read_internal_handler(ctx, res, nread)
 }
 
@@ -90,16 +107,23 @@ pub fn fd_pread<M: MemorySize>(
         let state = env.state.clone();
         wasi_try_ok!(state.fs.get_fd(fd))
     };
-    let res = fd_read_internal::<M>(
-        &mut ctx,
-        fd,
-        fd_entry,
-        iovs,
-        iovs_len,
-        offset as usize,
-        nread,
-        false,
-    )?;
+    // As fd_read: a signal that ends the wait on a pipe or terminal runs here.
+    let res = loop {
+        let res = fd_read_internal::<M>(
+            &mut ctx,
+            fd,
+            fd_entry.clone(),
+            iovs,
+            iovs_len,
+            offset as usize,
+            nread,
+            false,
+        )?;
+        if res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)? {
+            continue;
+        }
+        break res;
+    };
     fd_read_internal_handler::<M>(ctx, res, nread)
 }
 
@@ -168,62 +192,65 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
 
                     drop(guard);
 
-                    let res = __asyncify_light(
-                        env,
-                        if fd_flags.contains(Fdflags::NONBLOCK) {
-                            Some(Duration::ZERO)
-                        } else {
-                            None
-                        },
-                        async move {
-                            let mut handle = match handle.write() {
-                                Ok(a) => a,
-                                Err(_) => return Err(Errno::Fault),
-                            };
-                            if !is_stdio {
-                                handle
-                                    .seek(std::io::SeekFrom::Start(offset as u64))
-                                    .await
-                                    .map_err(map_io_err)?;
-                            }
+                    // A terminal or pipe on stdin waits for input, so a signal may end
+                    // the wait; a regular file read is never interrupted.
+                    let interruptible = is_stdio && !fd_flags.contains(Fdflags::NONBLOCK);
+                    let res = __asyncify_light_maybe_until_signal(env, interruptible, async move {
+                        let mut handle = match handle.write() {
+                            Ok(a) => a,
+                            Err(_) => return Err(Errno::Fault),
+                        };
+                        if !is_stdio {
+                            handle
+                                .seek(std::io::SeekFrom::Start(offset as u64))
+                                .await
+                                .map_err(map_io_err)?;
+                        }
 
-                            let mut total_read = 0usize;
+                        let mut total_read = 0usize;
 
-                            let iovs_arr =
-                                iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
-                            let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
-                            for iovs in iovs_arr.iter() {
-                                let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
-                                    .slice(&memory, iovs.buf_len)
-                                    .map_err(mem_error_to_wasi)?
-                                    .access()
-                                    .map_err(mem_error_to_wasi)?;
-                                let r = handle.read(buf.as_mut()).await.map_err(|err| {
-                                    let err = From::<std::io::Error>::from(err);
-                                    match err {
-                                        Errno::Again => {
-                                            if is_stdio {
-                                                Errno::Badf
-                                            } else {
-                                                Errno::Again
-                                            }
-                                        }
-                                        a => a,
-                                    }
-                                });
-                                let local_read = match r {
-                                    Ok(s) => s,
-                                    Err(_) if total_read > 0 => break,
-                                    Err(err) => return Err(err),
-                                };
-                                total_read += local_read;
-                                if local_read != buf.len() {
-                                    break;
+                        let iovs_arr = iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+                        for iovs in iovs_arr.iter() {
+                            let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
+                                .slice(&memory, iovs.buf_len)
+                                .map_err(mem_error_to_wasi)?
+                                .access()
+                                .map_err(mem_error_to_wasi)?;
+                            // After the first data, a readv takes only what is there.
+                            let r = if interruptible && total_read > 0 {
+                                match futures::FutureExt::now_or_never(handle.read(buf.as_mut())) {
+                                    Some(r) => r,
+                                    None => break,
                                 }
+                            } else {
+                                handle.read(buf.as_mut()).await
+                            };
+                            let r = r.map_err(|err| {
+                                let err = From::<std::io::Error>::from(err);
+                                match err {
+                                    Errno::Again => {
+                                        if is_stdio {
+                                            Errno::Badf
+                                        } else {
+                                            Errno::Again
+                                        }
+                                    }
+                                    a => a,
+                                }
+                            });
+                            let local_read = match r {
+                                Ok(s) => s,
+                                Err(_) if total_read > 0 => break,
+                                Err(err) => return Err(err),
+                            };
+                            total_read += local_read;
+                            if local_read != buf.len() {
+                                break;
                             }
-                            Ok(total_read)
-                        },
-                    );
+                        }
+                        Ok(total_read)
+                    });
                     let read = wasi_try_ok_ok!(res?.map_err(|err| match err {
                         Errno::Timedout => Errno::Again,
                         a => a,
@@ -243,43 +270,41 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                         .unwrap_or(Duration::from_secs(30));
 
                     let tasks = env.tasks().clone();
-                    let res = __asyncify_light(
-                        env,
-                        if fd_flags.contains(Fdflags::NONBLOCK) {
-                            Some(Duration::ZERO)
-                        } else {
-                            None
-                        },
-                        async move {
-                            let mut total_read = 0usize;
+                    let interruptible = !fd_flags.contains(Fdflags::NONBLOCK);
+                    let res = __asyncify_light_maybe_until_signal(env, interruptible, async move {
+                        let mut total_read = 0usize;
 
-                            let iovs_arr =
-                                iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
-                            let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
-                            for iovs in iovs_arr.iter() {
-                                let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
-                                    .slice(&memory, iovs.buf_len)
-                                    .map_err(mem_error_to_wasi)?
-                                    .access()
-                                    .map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+                        for iovs in iovs_arr.iter() {
+                            let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
+                                .slice(&memory, iovs.buf_len)
+                                .map_err(mem_error_to_wasi)?
+                                .access()
+                                .map_err(mem_error_to_wasi)?;
 
-                                let local_read = socket
-                                    .recv(
-                                        tasks.deref(),
-                                        buf.as_mut_uninit(),
-                                        Some(timeout),
-                                        nonblocking,
-                                        false,
-                                    )
-                                    .await?;
-                                total_read += local_read;
-                                if total_read != buf.len() {
-                                    break;
-                                }
+                            // After the first data, a readv takes only what is there.
+                            let local_read = match socket
+                                .recv(
+                                    tasks.deref(),
+                                    buf.as_mut_uninit(),
+                                    Some(timeout),
+                                    nonblocking || total_read > 0,
+                                    false,
+                                )
+                                .await
+                            {
+                                Ok(n) => n,
+                                Err(_) if total_read > 0 => break,
+                                Err(err) => return Err(err),
+                            };
+                            total_read += local_read;
+                            if total_read != buf.len() {
+                                break;
                             }
-                            Ok(total_read)
-                        },
-                    );
+                        }
+                        Ok(total_read)
+                    });
                     let res = res?.map_err(|err| match err {
                         Errno::Timedout => Errno::Again,
                         a => a,
@@ -299,46 +324,39 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
 
                     let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
 
-                    let res = __asyncify_light(
-                        env,
-                        if fd_flags.contains(Fdflags::NONBLOCK) {
-                            Some(Duration::ZERO)
-                        } else {
-                            None
-                        },
-                        async move {
-                            let mut total_read = 0usize;
+                    let interruptible = !fd_flags.contains(Fdflags::NONBLOCK);
+                    let res = __asyncify_light_maybe_until_signal(env, interruptible, async move {
+                        let mut total_read = 0usize;
 
-                            let iovs_arr =
-                                iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
-                            let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
-                            for iovs in iovs_arr.iter() {
-                                let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
-                                    .slice(&memory, iovs.buf_len)
-                                    .map_err(mem_error_to_wasi)?
-                                    .access()
-                                    .map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+                        for iovs in iovs_arr.iter() {
+                            let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
+                                .slice(&memory, iovs.buf_len)
+                                .map_err(mem_error_to_wasi)?
+                                .access()
+                                .map_err(mem_error_to_wasi)?;
 
-                                let local_read = match nonblocking {
-                                    true => match rx.try_read(buf.as_mut()) {
-                                        Some(amt) => amt,
-                                        None => {
-                                            return Err(Errno::Again);
-                                        }
-                                    },
-                                    false => {
-                                        virtual_fs::AsyncReadExt::read(&mut rx, buf.as_mut())
-                                            .await?
+                            // After the first data, a readv takes only what is there.
+                            let local_read = match nonblocking || total_read > 0 {
+                                true => match rx.try_read(buf.as_mut()) {
+                                    Some(amt) => amt,
+                                    None if total_read > 0 => break,
+                                    None => {
+                                        return Err(Errno::Again);
                                     }
-                                };
-                                total_read += local_read;
-                                if local_read != buf.len() {
-                                    break;
+                                },
+                                false => {
+                                    virtual_fs::AsyncReadExt::read(&mut rx, buf.as_mut()).await?
                                 }
+                            };
+                            total_read += local_read;
+                            if local_read != buf.len() {
+                                break;
                             }
-                            Ok(total_read)
-                        },
-                    );
+                        }
+                        Ok(total_read)
+                    });
 
                     let bytes_read = wasi_try_ok_ok!(res?.map_err(|err| match err {
                         Errno::Timedout => Errno::Again,
@@ -353,46 +371,39 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
 
                     let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
 
-                    let res = __asyncify_light(
-                        env,
-                        if fd_flags.contains(Fdflags::NONBLOCK) {
-                            Some(Duration::ZERO)
-                        } else {
-                            None
-                        },
-                        async move {
-                            let mut total_read = 0usize;
+                    let interruptible = !fd_flags.contains(Fdflags::NONBLOCK);
+                    let res = __asyncify_light_maybe_until_signal(env, interruptible, async move {
+                        let mut total_read = 0usize;
 
-                            let iovs_arr =
-                                iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
-                            let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
-                            for iovs in iovs_arr.iter() {
-                                let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
-                                    .slice(&memory, iovs.buf_len)
-                                    .map_err(mem_error_to_wasi)?
-                                    .access()
-                                    .map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs.slice(&memory, iovs_len).map_err(mem_error_to_wasi)?;
+                        let iovs_arr = iovs_arr.access().map_err(mem_error_to_wasi)?;
+                        for iovs in iovs_arr.iter() {
+                            let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
+                                .slice(&memory, iovs.buf_len)
+                                .map_err(mem_error_to_wasi)?
+                                .access()
+                                .map_err(mem_error_to_wasi)?;
 
-                                let local_read = match nonblocking {
-                                    true => match pipe.try_read(buf.as_mut()) {
-                                        Some(amt) => amt,
-                                        None => {
-                                            return Err(Errno::Again);
-                                        }
-                                    },
-                                    false => {
-                                        virtual_fs::AsyncReadExt::read(&mut pipe, buf.as_mut())
-                                            .await?
+                            // After the first data, a readv takes only what is there.
+                            let local_read = match nonblocking || total_read > 0 {
+                                true => match pipe.try_read(buf.as_mut()) {
+                                    Some(amt) => amt,
+                                    None if total_read > 0 => break,
+                                    None => {
+                                        return Err(Errno::Again);
                                     }
-                                };
-                                total_read += local_read;
-                                if local_read != buf.len() {
-                                    break;
+                                },
+                                false => {
+                                    virtual_fs::AsyncReadExt::read(&mut pipe, buf.as_mut()).await?
                                 }
+                            };
+                            total_read += local_read;
+                            if local_read != buf.len() {
+                                break;
                             }
-                            Ok(total_read)
-                        },
-                    );
+                        }
+                        Ok(total_read)
+                    });
 
                     let bytes_read = wasi_try_ok_ok!(res?.map_err(|err| match err {
                         Errno::Timedout => Errno::Again,
