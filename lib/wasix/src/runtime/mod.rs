@@ -168,6 +168,14 @@ pub trait InstantiationHook: fmt::Debug + Send + Sync + 'static {
         let _ = (module, store, instance, imported_memory, state);
         Ok(())
     }
+
+    /// Whether `module` has to run on the native stack of its thread, without
+    /// context switching: its host functions keep state that belongs to that
+    /// stack (a JavaScript engine does).
+    fn needs_thread_stack(&self, module: &wasmer::Module) -> bool {
+        let _ = module;
+        false
+    }
 }
 
 impl<H: InstantiationHook + ?Sized> InstantiationHook for Arc<H> {
@@ -197,6 +205,10 @@ impl<H: InstantiationHook + ?Sized> InstantiationHook for Arc<H> {
         state: InstantiationState,
     ) -> anyhow::Result<()> {
         (**self).configure_new_instance(module, store, instance, imported_memory, state)
+    }
+
+    fn needs_thread_stack(&self, module: &wasmer::Module) -> bool {
+        (**self).needs_thread_stack(module)
     }
 }
 
@@ -452,6 +464,12 @@ where
         _state: InstantiationState,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Whether a program of `module` runs without context switching
+    /// ([`InstantiationHook::needs_thread_stack`]).
+    fn needs_thread_stack(&self, _module: &wasmer::Module) -> bool {
+        false
     }
 
     /// Get a custom HTTP client
@@ -959,6 +977,12 @@ impl Runtime for PluggableRuntime {
         Ok(InstantiationState::new(states))
     }
 
+    fn needs_thread_stack(&self, module: &wasmer::Module) -> bool {
+        self.instantiation_hooks
+            .iter()
+            .any(|hook| hook.needs_thread_stack(module))
+    }
+
     fn configure_new_instance(
         &self,
         module: &wasmer::Module,
@@ -1220,6 +1244,14 @@ impl Runtime for OverriddenRuntime {
             inner: inner_state,
             own: own_states,
         }))
+    }
+
+    fn needs_thread_stack(&self, module: &wasmer::Module) -> bool {
+        self.inner.needs_thread_stack(module)
+            || self
+                .instantiation_hooks
+                .iter()
+                .any(|hook| hook.needs_thread_stack(module))
     }
 
     fn configure_new_instance(

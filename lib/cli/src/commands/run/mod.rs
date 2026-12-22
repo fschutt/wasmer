@@ -57,7 +57,7 @@ use wasmer_wasix::{
         wasi::{RuntimeOrEngine, WasiRunner},
     },
     runtime::{
-        ModuleInput, OverriddenRuntime,
+        InstantiationHook, InstantiationState, ModuleInput, OverriddenRuntime,
         module_cache::{CacheError, HashedModuleData},
         package_loader::PackageLoader,
         resolver::QueryError,
@@ -119,6 +119,7 @@ impl Run {
         napi_version.is_some() || napi_extension_version.is_some()
     }
 
+    /// Gives N-API to `module` and to every program that it starts.
     #[cfg(feature = "napi-v8")]
     fn maybe_wrap_runtime_with_napi(
         &self,
@@ -127,58 +128,22 @@ impl Run {
     ) -> Result<Arc<dyn Runtime + Send + Sync>, Error> {
         use anyhow::ensure;
 
-        if !Self::module_needs_napi(module) {
+        if !self.experimental_napi {
+            ensure!(
+                !Self::module_needs_napi(module),
+                "This module imports N-API. Re-run with '--experimental-napi' to enable the experimental N-API runtime."
+            );
             return Ok(runtime);
         }
-        ensure!(
-            self.experimental_napi,
-            "This module imports N-API. Re-run with '--experimental-napi' to enable the experimental N-API runtime."
-        );
 
-        let hooks = wasmer_napi::NapiCtx::default().runtime_hooks();
+        let hooks = NapiHook(wasmer_napi::NapiCtx::default().runtime_hooks());
         Ok(Arc::new(
             OverriddenRuntime::new(runtime).with_instantiation_hook(hooks),
         ))
     }
 
-    #[cfg(feature = "napi-v8")]
-    fn configure_wasi_runner_for_napi(&self, module: &Module, runner: &mut WasiRunner) {
-        if Self::module_needs_napi(module) {
-            runner
-                .capabilities_mut()
-                .threading
-                .enable_asynchronous_threading = false;
-        }
-    }
-
     #[cfg(not(feature = "napi-v8"))]
     fn maybe_wrap_runtime_with_napi(
-        &self,
-        _module: &Module,
-        runtime: Arc<dyn Runtime + Send + Sync>,
-    ) -> Result<Arc<dyn Runtime + Send + Sync>, Error> {
-        Ok(runtime)
-    }
-
-    #[cfg(not(feature = "napi-v8"))]
-    fn configure_wasi_runner_for_napi(&self, _module: &Module, _runner: &mut WasiRunner) {}
-
-    #[cfg(feature = "wasm-c-api")]
-    fn module_uses_wasm_c_api(module: &Module) -> bool {
-        wasmer_c_api_imports::module_wasm_c_api_version_used(module).is_some()
-    }
-
-    #[cfg(feature = "wasm-c-api")]
-    fn maybe_wrap_runtime_with_wasm_c_api(
-        &self,
-        module: &Module,
-        runtime: Arc<dyn Runtime + Send + Sync>,
-    ) -> Result<Arc<dyn Runtime + Send + Sync>, Error> {
-        maybe_wrap_runtime_with_wasm_c_api(module, runtime)
-    }
-
-    #[cfg(not(feature = "wasm-c-api"))]
-    fn maybe_wrap_runtime_with_wasm_c_api(
         &self,
         _module: &Module,
         runtime: Arc<dyn Runtime + Send + Sync>,
@@ -192,10 +157,12 @@ impl Run {
         runtime: Arc<dyn Runtime + Send + Sync>,
     ) -> Result<Arc<dyn Runtime + Send + Sync>, Error> {
         let runtime = self.maybe_wrap_runtime_with_napi(module, runtime)?;
-        self.maybe_wrap_runtime_with_wasm_c_api(module, runtime)
+        #[cfg(feature = "wasm-c-api")]
+        let runtime = wrap_runtime_with_wasm_c_api(runtime);
+        Ok(runtime)
     }
 
-    #[cfg(any(feature = "napi-v8", feature = "wasm-c-api"))]
+    #[cfg(feature = "napi-v8")]
     fn resolve_wasi_command_module(
         &self,
         command_name: &str,
@@ -535,22 +502,15 @@ impl Run {
         runtime: Arc<dyn Runtime + Send + Sync>,
     ) -> Result<(), Error> {
         #[cfg(feature = "napi-v8")]
-        let (module, runtime) = {
-            let module = self.resolve_wasi_command_module(command_name, pkg, &runtime)?;
-            let runtime = self.maybe_wrap_runtime_for_module(&module, runtime)?;
-            (module, runtime)
-        };
-
-        #[cfg(all(not(feature = "napi-v8"), feature = "wasm-c-api"))]
         let runtime = {
             let module = self.resolve_wasi_command_module(command_name, pkg, &runtime)?;
             self.maybe_wrap_runtime_for_module(&module, runtime)?
         };
+        #[cfg(all(not(feature = "napi-v8"), feature = "wasm-c-api"))]
+        let runtime = wrap_runtime_with_wasm_c_api(runtime);
 
         // Assume webcs are always WASIX
         let mut runner = self.build_wasi_runner(&runtime, true)?;
-        #[cfg(feature = "napi-v8")]
-        self.configure_wasi_runner_for_napi(&module, &mut runner);
         Runner::run_command(&mut runner, command_name, pkg, runtime)
     }
 
@@ -693,7 +653,6 @@ impl Run {
             }
             None => wasm_path.display().to_string(),
         };
-        self.configure_wasi_runner_for_napi(&module, &mut runner);
         runner.run_wasm(
             RuntimeOrEngine::Runtime(runtime),
             &program_name,
@@ -736,15 +695,60 @@ impl Run {
     }
 }
 
-#[cfg(feature = "wasm-c-api")]
-fn maybe_wrap_runtime_with_wasm_c_api(
-    module: &Module,
-    runtime: Arc<dyn Runtime + Send + Sync>,
-) -> Result<Arc<dyn Runtime + Send + Sync>, Error> {
-    if !Run::module_uses_wasm_c_api(module) {
-        return Ok(runtime);
+/// The N-API of `wasmer_napi`, for a module that asks for it.
+#[cfg(feature = "napi-v8")]
+#[derive(Debug)]
+struct NapiHook(wasmer_napi::NapiRuntimeHooks);
+
+#[cfg(feature = "napi-v8")]
+impl InstantiationHook for NapiHook {
+    fn additional_imports(
+        &self,
+        module: &Module,
+        store: &mut wasmer::StoreMut,
+    ) -> Result<(Imports, InstantiationState), Error> {
+        InstantiationHook::additional_imports(&self.0, module, store)
     }
 
+    fn prepare_imports(
+        &self,
+        module: &Module,
+        store: &mut wasmer::StoreMut,
+        imports: &mut Imports,
+    ) -> Result<InstantiationState, Error> {
+        InstantiationHook::prepare_imports(&self.0, module, store, imports)
+    }
+
+    fn configure_new_instance(
+        &self,
+        module: &Module,
+        store: &mut wasmer::StoreMut,
+        instance: &Instance,
+        imported_memory: Option<&wasmer::Memory>,
+        state: InstantiationState,
+    ) -> Result<(), Error> {
+        InstantiationHook::configure_new_instance(
+            &self.0,
+            module,
+            store,
+            instance,
+            imported_memory,
+            state,
+        )
+    }
+
+    /// V8 keeps the bounds of the stack that it was entered on.
+    fn needs_thread_stack(&self, module: &Module) -> bool {
+        Run::module_needs_napi(module)
+    }
+}
+
+/// Gives the Wasm C API to the modules that import it, to the first one and to
+/// every program that it starts.
+#[cfg(feature = "wasm-c-api")]
+fn wrap_runtime_with_wasm_c_api(
+    runtime: Arc<dyn Runtime + Send + Sync>,
+) -> Arc<dyn Runtime + Send + Sync> {
     let runtime_for_resolver = runtime.clone();
     let hooks =
         wasmer_c_api_imports::WasmCapiRuntimeHooks::new().with_resolve_module_sync(move |bytes| {
@@ -752,9 +756,7 @@ fn maybe_wrap_runtime_with_wasm_c_api(
                 .resolve_module_sync(ModuleInput::Bytes(Cow::Owned(bytes)), None, None)
                 .context("failed to resolve Wasm C API module")
         });
-    Ok(Arc::new(
-        OverriddenRuntime::new(runtime).with_instantiation_hook(hooks),
-    ))
+    Arc::new(OverriddenRuntime::new(runtime).with_instantiation_hook(hooks))
 }
 
 fn invoke_function(
@@ -1082,7 +1084,7 @@ mod tests {
         let wasm = wasm_c_api_guest();
         let store = Store::default();
         let module = Module::new(&store, &wasm).expect("guest module compiles");
-        assert!(Run::module_uses_wasm_c_api(&module));
+        assert!(wasmer_c_api_imports::module_wasm_c_api_version_used(&module).is_some());
 
         let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1094,8 +1096,7 @@ mod tests {
         )));
         base_runtime.set_engine(store.engine().clone());
 
-        let runtime = maybe_wrap_runtime_with_wasm_c_api(&module, Arc::new(base_runtime))
-            .expect("runtime wrapper is installed");
+        let runtime = wrap_runtime_with_wasm_c_api(Arc::new(base_runtime));
         let mut import_store = runtime.new_store();
         let mut import_store_mut = import_store.as_store_mut();
         let (imports, _state) = runtime
