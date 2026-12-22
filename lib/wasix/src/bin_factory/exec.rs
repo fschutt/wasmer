@@ -125,11 +125,17 @@ pub async fn import_package_mounts(
 
 pub fn spawn_exec_module(
     module: Module,
-    env: WasiEnv,
+    mut env: WasiEnv,
     runtime: &Arc<dyn Runtime + Send + Sync + 'static>,
 ) -> Result<TaskJoinHandle, SpawnError> {
     // Create a new task manager
     let tasks = runtime.task_manager();
+
+    // This belongs to the program and not to the process: a shell may start a
+    // program that must stay on the stack of its thread, and that one a shell.
+    env.capabilities.threading.enable_asynchronous_threading =
+        env.control_plane.config().enable_asynchronous_threading
+            && !runtime.needs_thread_stack(&module);
 
     // Create the signaler
     let pid = env.pid();
