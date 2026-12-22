@@ -728,6 +728,29 @@ unsafe impl ValueType for Credentials {
     fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
 }
 
+/// What posix_spawn's attributes ask of a new child (`proc_spawn4`).
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+#[repr(C)]
+pub struct ProcSpawnAttrs {
+    /// [`Self::SETPGROUP`], [`Self::SETSID`], [`Self::RESETIDS`].
+    pub flags: u32,
+    /// With `SETPGROUP`: the group to join; 0 is a new group of the child.
+    pub pgroup: u32,
+    /// Must be 0.
+    pub reserved: u32,
+}
+
+impl ProcSpawnAttrs {
+    pub const SETPGROUP: u32 = 1;
+    pub const SETSID: u32 = 2;
+    pub const RESETIDS: u32 = 4;
+}
+
+unsafe impl ValueType for ProcSpawnAttrs {
+    #[inline]
+    fn zero_padding_bytes(&self, _bytes: &mut [MaybeUninit<u8>]) {}
+}
+
 #[cfg(test)]
 mod fsstat_layout_tests {
     use super::Fsstat;
@@ -780,5 +803,14 @@ mod identity_layout_tests {
         assert_eq!(offset_of!(Credentials, egid), 12);
         assert_eq!(offset_of!(Credentials, suid), 16);
         assert_eq!(offset_of!(Credentials, sgid), 20);
+    }
+
+    #[test]
+    fn spawn_attrs_are_three_u32s() {
+        assert_eq!(size_of::<ProcSpawnAttrs>(), 12);
+        assert_eq!(align_of::<ProcSpawnAttrs>(), 4);
+        assert_eq!(offset_of!(ProcSpawnAttrs, flags), 0);
+        assert_eq!(offset_of!(ProcSpawnAttrs, pgroup), 4);
+        assert_eq!(offset_of!(ProcSpawnAttrs, reserved), 8);
     }
 }

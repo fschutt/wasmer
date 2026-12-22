@@ -3,6 +3,7 @@
 pub mod backoff;
 pub mod control_plane;
 pub mod process;
+pub mod process_group;
 pub mod signal;
 mod task_join_handle;
 pub mod thread;
