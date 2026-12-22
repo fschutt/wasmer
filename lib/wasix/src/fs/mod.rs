@@ -3400,7 +3400,12 @@ impl WasiFs {
     /// (The count in `InodeVal::stat` is of those only: `unlink` deletes at 0.)
     pub(crate) fn stat_to_tell(&self, inode: &InodeGuard, kind: &Kind) -> Result<Filestat, Errno> {
         let (mut stat, links) = self.stat_and_links(kind)?;
-        stat.st_nlink = links.unwrap_or_else(|| inode.stat.read().unwrap().st_nlink);
+        let noted = *inode.stat.read().unwrap();
+        stat.st_nlink = links.unwrap_or(noted.st_nlink);
+        // an open file knows its size, and not that it is a device
+        if matches!(kind, Kind::File { .. }) && noted.st_filetype == Filetype::CharacterDevice {
+            stat.st_filetype = noted.st_filetype;
+        }
         Ok(stat)
     }
 
