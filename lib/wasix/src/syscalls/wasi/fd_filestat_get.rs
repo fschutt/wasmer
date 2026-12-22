@@ -50,11 +50,14 @@ pub(crate) fn fd_filestat_get_internal(
 ) -> Result<Filestat, Errno> {
     let state = ctx.data().get_wasi_state();
     let mut stat = stat_of_fd(state, fd)?;
-    // WASI has no type for a pipe, and libuv takes a descriptor without one for no
-    // handle: `echo 'process.exit(3)' | node -` read nothing and ended with 0. A
-    // device is the other thing that is read once and has no size. A newer libc
-    // gets S_IFIFO from `fd_filestat_get2`.
-    if stat.st_filetype == Filetype::Unknown
+    // WASI has no type for a pipe, and libuv takes a standard stream without one for
+    // no handle: `echo 'process.exit(3)' | node -` read nothing and ended with 0. A
+    // device is the other thing that is read once and has no size. Not for the other
+    // descriptors: diff takes two devices without a number for the same one, and
+    // `diff <(a) <(b)` found no difference. A newer libc gets S_IFIFO from
+    // `fd_filestat_get2`.
+    if fd <= __WASI_STDERR_FILENO
+        && stat.st_filetype == Filetype::Unknown
         && matches!(
             state.fs.get_fd(fd)?.inode.read().deref(),
             Kind::PipeRx { .. } | Kind::PipeTx { .. } | Kind::DuplexPipe { .. }
