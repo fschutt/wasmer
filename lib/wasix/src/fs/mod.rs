@@ -983,6 +983,30 @@ impl WasiFs {
         }
     }
 
+    /// The links below a directory that has moved go along with it.
+    pub(crate) fn move_ephemeral_symlinks_below(&self, old_dir: &Path, new_dir: &Path) {
+        let key = |path: &Path| {
+            PosixPath::from_path(path)
+                .normalize_virtual_symlink_key()
+                .into_path_buf()
+        };
+        let (old_dir, new_dir) = (key(old_dir), key(new_dir));
+        let mut guard = self.ephemeral_symlinks.write().unwrap();
+        let below: Vec<PathBuf> = guard
+            .keys()
+            .filter(|link| link.starts_with(&old_dir))
+            .cloned()
+            .collect();
+        for link in below {
+            let Some(mut entry) = guard.remove(&link) else {
+                continue;
+            };
+            let link = crate::syscalls::adjust_path(&link, &old_dir, &new_dir);
+            entry.path_to_symlink = key(&self.rebase_symlink_location(&link));
+            guard.insert(link, entry);
+        }
+    }
+
     pub(crate) fn move_ephemeral_symlink(
         &self,
         old_full_path: &Path,
