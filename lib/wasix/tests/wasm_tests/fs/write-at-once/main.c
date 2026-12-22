@@ -1,3 +1,4 @@
+//#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
 //#MappedDirectory: $temp:/host
 //#ExpectedStdout: ok
 

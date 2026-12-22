@@ -5093,7 +5093,6 @@ mod tests {
         // that runs no program file.
         assert!(matches!(exe_link(&wasi_fs, false), Err(Errno::Noent)));
 
-        wasi_fs.root_fs.create_dir(Path::new("/bin")).unwrap();
         wasi_fs
             .root_fs
             .new_open_options()
