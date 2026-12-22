@@ -1780,8 +1780,10 @@ pub(crate) fn _prepare_wasi(
         *wasi_env.state.args.lock().unwrap() = args;
     }
 
-    // A new program image: the saved ids become the effective ones.
+    // A new program image: the saved ids become the effective ones, and a
+    // parent may no longer move the process to another group.
     wasi_env.state.exec_credentials();
+    wasi_env.process.lock().has_execd = true;
 
     // The list is the whole environment of the program, as execve and posix_spawn
     // define it: a variable that the caller unset stays unset. An empty list keeps
