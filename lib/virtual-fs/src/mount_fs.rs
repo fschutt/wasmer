@@ -822,6 +822,29 @@ impl FileSystem for MountFileSystem {
     fn new_open_options(&self) -> OpenOptions<'_> {
         OpenOptions::new(self)
     }
+
+    /// The statistics of the file system mounted at or above `path`. A directory
+    /// that exists only because mounts lie below it holds nothing: it reports an
+    /// empty, read-only file system. A mounted file system that has no
+    /// statistics says so (`Unsupported`) at its mount point as below it.
+    fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
+        let path = self.prepare_path(path)?;
+
+        if let Some(node) = self.exact_node(&path) {
+            return if let Some(fs) = node.fs {
+                fs.statfs(&node.source_path)
+            } else if node.has_children() {
+                Ok(crate::FsStats::memory(crate::fs_stats::fs_type::TMPFS, 0, 0, 0).read_only())
+            } else {
+                Err(FsError::EntryNotFound)
+            };
+        }
+
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.statfs(&resolved.delegated_path),
+            None => Err(FsError::EntryNotFound),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -891,6 +914,18 @@ mod tests {
 
     #[derive(Debug, Clone, Default)]
     struct RootPermissionDeniedFileSystem;
+
+    #[test]
+    fn statfs_of_a_file_system_without_statistics_agrees_at_and_below_its_mount() {
+        let inner = MountlessFileSystem::default();
+        inner.inner.create_dir(Path::new("/sub")).unwrap();
+        let fs = MountFileSystem::new();
+        fs.mount(Path::new("/m"), Arc::new(inner)).unwrap();
+        assert_eq!(fs.statfs(Path::new("/m")), Err(FsError::Unsupported));
+        assert_eq!(fs.statfs(Path::new("/m/sub")), Err(FsError::Unsupported));
+        // A directory made up of mount points is an empty, read-only file system.
+        assert!(fs.statfs(Path::new("/")).is_ok());
+    }
 
     impl FileSystemTrait for MountlessFileSystem {
         fn readlink(&self, path: &Path) -> crate::Result<PathBuf> {
