@@ -567,6 +567,19 @@ impl WasiFsRoot {
         Some(abs)
     }
 
+    /// Whether `path` is the folder `/` and the engine's `/proc` view is one of
+    /// its entries.
+    fn lists_proc(&self, path: &Path) -> bool {
+        path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::CurDir
+            )
+        }) && self
+            .proc_path(Path::new(proc_mounts::PROC_DIR))
+            .is_some()
+    }
+
     fn proc_node(&self, path: &Path) -> Option<virtual_fs::Result<proc_mounts::ProcNode>> {
         self.proc_path(path)
             .map(|p| proc_mounts::proc_node(&p).ok_or(FsError::EntryNotFound))
@@ -679,13 +692,7 @@ impl FileSystem for WasiFsRoot {
             };
         }
         let entries = self.root.read_dir(path)?;
-        let is_root = path.components().all(|c| {
-            matches!(
-                c,
-                std::path::Component::RootDir | std::path::Component::CurDir
-            )
-        });
-        if is_root && self.proc_path(Path::new(proc_mounts::PROC_DIR)).is_some() {
+        if self.lists_proc(path) {
             let mut all: Vec<_> = entries.filter_map(|e| e.ok()).collect();
             all.push(proc_mounts::proc_root_entry(&self.root));
             return Ok(virtual_fs::ReadDir::new(all));
@@ -694,6 +701,9 @@ impl FileSystem for WasiFsRoot {
     }
 
     fn list_dir(&self, path: &Path) -> virtual_fs::Result<Vec<virtual_fs::ListedEntry>> {
+        if self.lists_proc(path) || self.proc_path(path).is_some() {
+            return virtual_fs::listed(self.read_dir(path)?);
+        }
         self.root.list_dir(path)
     }
 
@@ -5074,6 +5084,11 @@ mod tests {
             names.contains(&PathBuf::from("/proc/self/exe")),
             "{names:?}"
         );
+        // fd_readdir takes the names alone.
+        for (folder, name) in [("/", "proc"), ("/proc", "mounts"), ("/proc/self", "exe")] {
+            let listed = wasi_fs.root_fs.list_dir(Path::new(folder)).unwrap();
+            assert!(listed.iter().any(|e| e.name == name), "{folder}: {listed:?}");
+        }
     }
 
     #[tokio::test]
