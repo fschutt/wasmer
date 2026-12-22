@@ -38,14 +38,13 @@ pub fn fd_write<M: MemorySize>(
         let state = env.state.clone();
         wasi_try_ok!(state.fs.get_fd(fd))
     };
-    let offset = fd_entry.inner.offset.load(Ordering::Acquire) as usize;
 
     let bytes_written = wasi_try_ok!(fd_write_internal::<M>(
         &mut ctx,
         fd,
         fd_entry,
         FdWriteSource::Iovs { iovs, iovs_len },
-        offset as u64,
+        None,
         true,
         enable_journal,
     )?);
@@ -99,7 +98,7 @@ pub fn fd_pwrite<M: MemorySize>(
         fd,
         fd_entry,
         FdWriteSource::Iovs { iovs, iovs_len },
-        offset,
+        Some(offset),
         false,
         enable_snapshot_capture,
     )?);
@@ -137,6 +136,18 @@ const _: () = assert!(MAX_STREAM_COALESCE < 8 * 1024 * 1024);
 const _: () = assert!(MAX_SOCKET_PAYLOAD < MAX_STREAM_COALESCE);
 
 impl<'a, M: MemorySize> FdWriteSource<'a, M> {
+    /// Whether the bytes lie in more than one place of the guest's memory.
+    fn is_scattered(&self, memory: &MemoryView) -> Result<bool, Errno> {
+        match self {
+            FdWriteSource::Iovs { iovs, iovs_len } => {
+                let iovs = iovs.slice(memory, *iovs_len).map_err(mem_error_to_wasi)?;
+                let iovs = iovs.access().map_err(mem_error_to_wasi)?;
+                Ok(iovs.iter().filter(|iov| iov.buf_len != M::ZERO).nth(1).is_some())
+            }
+            FdWriteSource::Buffer(_) => Ok(false),
+        }
+    }
+
     pub(crate) fn coalesce(
         &self,
         memory: &MemoryView,
@@ -239,17 +250,19 @@ impl<'a, M: MemorySize> FdWriteSource<'a, M> {
     }
 }
 
+/// Writes `data` to `fd` at `position`, or where the file of the descriptor stands without one.
 #[allow(clippy::await_holding_lock)]
 pub(crate) fn fd_write_internal<M: MemorySize>(
     mut ctx: &mut FunctionEnvMut<'_, WasiEnv>,
     fd: WasiFd,
     fd_entry: Fd,
     data: FdWriteSource<'_, M>,
-    offset: u64,
+    position: Option<u64>,
     should_update_cursor: bool,
     should_snapshot: bool,
 ) -> Result<Result<usize, Errno>, WasiError> {
-    let mut offset = offset;
+    let cursor = fd_entry.inner.offset.clone();
+    let mut offset = position.unwrap_or_else(|| cursor.load(Ordering::Acquire));
     let mut env = ctx.data();
     let state = env.state.clone();
     let is_stdio = fd_entry.is_stdio;
@@ -280,23 +293,48 @@ pub(crate) fn fd_write_internal<M: MemorySize>(
                             },
                             async {
                                 let mut handle = handle.write().unwrap();
+                                let append =
+                                    !is_stdio && fd_entry.inner.flags.contains(Fdflags::APPEND);
+                                // Whether the file finds its end itself, in one step with the write.
+                                let mut finds_end = false;
                                 if !is_stdio {
-                                    if fd_entry.inner.flags.contains(Fdflags::APPEND) {
-                                        // `fdflags::append` means we need to seek to the end before writing.
-                                        // The file knows its end; the size in the inode is of the last stat.
-                                        offset = handle.size();
-                                        fd_entry.inner.offset.store(offset, Ordering::Release);
+                                    // The programs that share the descriptor take turns here:
+                                    // each starts where the one before it has stopped.
+                                    if position.is_none() {
+                                        offset = cursor.load(Ordering::Acquire);
                                     }
-
-                                    handle
-                                        .seek(std::io::SeekFrom::Start(offset))
-                                        .await
-                                        .map_err(map_io_err)?;
+                                    finds_end = handle.set_append(append);
+                                    if append && !finds_end {
+                                        offset = handle.size();
+                                    }
+                                    if !finds_end {
+                                        handle
+                                            .seek(std::io::SeekFrom::Start(offset))
+                                            .await
+                                            .map_err(map_io_err)?;
+                                    }
                                 }
 
                                 let mut written = 0usize;
 
                                 match &data {
+                                    // One write, so that no other program's bytes get between.
+                                    data if !is_stdio && data.is_scattered(&memory)? => loop {
+                                        let chunk = data.coalesce_from(
+                                            &memory,
+                                            written,
+                                            MAX_STREAM_COALESCE,
+                                        )?;
+                                        if chunk.is_empty() {
+                                            break;
+                                        }
+                                        match handle.write(&chunk).await {
+                                            Ok(0) => break,
+                                            Ok(count) => written += count,
+                                            Err(_) if written > 0 => break,
+                                            Err(err) => return Err(map_io_err(err)),
+                                        }
+                                    },
                                     FdWriteSource::Iovs { iovs, iovs_len } => {
                                         let iovs_arr = iovs
                                             .slice(&memory, *iovs_len)
@@ -329,6 +367,17 @@ pub(crate) fn fd_write_internal<M: MemorySize>(
 
                                 if is_stdio {
                                     handle.flush().await.map_err(map_io_err)?;
+                                    return Ok(written);
+                                }
+                                if finds_end && written > 0 {
+                                    let end = handle
+                                        .seek(std::io::SeekFrom::Current(0))
+                                        .await
+                                        .map_err(map_io_err)?;
+                                    offset = end.saturating_sub(written as u64);
+                                }
+                                if should_update_cursor && written > 0 {
+                                    cursor.store(offset + written as u64, Ordering::Release);
                                 }
                                 Ok(written)
                             },
@@ -654,35 +703,15 @@ pub(crate) fn fd_write_internal<M: MemorySize>(
 
         // reborrow and update the size
         if !is_stdio {
-            let curr_offset = if is_file && should_update_cursor {
-                let bytes_written = bytes_written as u64;
-                fd_entry
-                    .inner
-                    .offset
-                    .fetch_add(bytes_written, Ordering::AcqRel)
-                    // fetch_add returns the previous value, we have to add bytes_written again here
-                    + bytes_written
-            } else {
-                fd_entry.inner.offset.load(Ordering::Acquire)
-            };
-
             // we set the size but we don't return any errors if it fails as
             // pipes and sockets will not do anything with this
             let (mut memory, _, inodes) =
                 unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
             if is_file {
+                // If we wrote before the end, the current size is still correct. Otherwise the
+                // file ends where the write has stopped.
                 let mut stat = fd_entry.inode.stat.write().unwrap();
-                if should_update_cursor {
-                    // If we wrote before the end, the current size is still correct.
-                    // Otherwise, we only got as far as the current cursor. So, the
-                    // max of the two is the correct new size.
-                    stat.st_size = stat.st_size.max(curr_offset);
-                } else {
-                    // pwrite does not update the cursor of the file so to calculate the final
-                    // size of the file we compute where the cursor would have been if it was updated,
-                    // and get the max value between it and the current size.
-                    stat.st_size = stat.st_size.max(offset + bytes_written as u64);
-                }
+                stat.st_size = stat.st_size.max(offset + bytes_written as u64);
             } else {
                 // Cast is valid because we don't support 128 bit systems...
                 fd_entry.inode.stat.write().unwrap().st_size += bytes_written as u64;

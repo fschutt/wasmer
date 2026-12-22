@@ -558,6 +558,14 @@ pub trait VirtualFile:
         Err(FsError::Unsupported)
     }
 
+    /// From now on every write goes to the end of the file (`on`), or to where the file stands.
+    /// Finding the end and writing are one step, as `O_APPEND` has it, so two programs that
+    /// append to one file do not write over each other. Returns whether the writes do that. The
+    /// default says no, and the caller then seeks to the end before it writes.
+    fn set_append(&mut self, _on: bool) -> bool {
+        false
+    }
+
     /// Remove the file from the filesystem namespace.
     ///
     /// Existing open handles may continue to operate after this call.

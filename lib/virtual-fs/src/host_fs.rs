@@ -578,6 +578,8 @@ pub struct File {
     regular: Option<bool>,
     /// The result of the last `start_seek` of a regular file, handed out by `poll_complete`.
     seek_result: Option<io::Result<u64>>,
+    /// Whether the host has the file open with `O_APPEND`.
+    appends: bool,
 }
 
 impl File {
@@ -617,6 +619,7 @@ impl File {
             volume: None,
             regular: None,
             seek_result: None,
+            appends: append,
         }
     }
 
@@ -727,6 +730,30 @@ impl VirtualFile for File {
 
     fn fs_stats(&self) -> crate::Result<crate::FsStats> {
         crate::host_statfs::host_fstatfs(&self.inner_std).map_err(Into::into)
+    }
+
+    #[cfg(unix)]
+    fn set_append(&mut self, on: bool) -> bool {
+        use std::os::unix::io::AsRawFd;
+
+        if self.appends != on && self.is_regular() {
+            let fd = self.inner_std.as_raw_fd();
+            // SAFETY: the descriptor is open for as long as `inner_std` lives, and the calls only
+            // read and set its status flags.
+            let set = unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                let wanted = if on {
+                    flags | libc::O_APPEND
+                } else {
+                    flags & !libc::O_APPEND
+                };
+                flags >= 0 && libc::fcntl(fd, libc::F_SETFL, wanted) == 0
+            };
+            if set {
+                self.appends = on;
+            }
+        }
+        self.appends && self.is_regular()
     }
 
     fn unlink(&mut self) -> Result<()> {
@@ -1382,6 +1409,37 @@ mod tests {
                 .open(Path::new("/foo2.txt"))
                 .is_ok(),
             "created foo2.txt"
+        );
+    }
+
+    /// Two opens of one file that append in turn: each write goes to the end as it is then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn appends_from_two_opens() {
+        let temp = TempDir::new().unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).unwrap();
+        let open = || {
+            fs.new_open_options()
+                .write(true)
+                .create(true)
+                .open(Path::new("log"))
+                .unwrap()
+        };
+        let (mut one, mut two) = (open(), open());
+        assert!(one.set_append(true) && two.set_append(true));
+        for _ in 0..2 {
+            one.write_all(b"one ").await.unwrap();
+            two.write_all(b"two ").await.unwrap();
+        }
+        assert_eq!(two.stream_position().await.unwrap(), 16);
+
+        // Without it a write goes to where the file stands.
+        assert!(!two.set_append(false));
+        two.seek(io::SeekFrom::Start(0)).await.unwrap();
+        two.write_all(b"TWO").await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("log")).unwrap(),
+            "TWO two one two "
         );
     }
 

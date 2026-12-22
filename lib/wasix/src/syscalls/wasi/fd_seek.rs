@@ -82,11 +82,14 @@ pub(crate) fn fd_seek_internal(
             } else if offset < 0 {
                 let offset = offset.unsigned_abs();
 
+                // A seek to before the start fails and leaves the cursor where it is.
                 wasi_try_ok_ok!(
                     fd_offset
-                        .fetch_sub(offset, Ordering::AcqRel)
-                        .checked_sub(offset)
-                        .ok_or(Errno::Inval)
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |at| {
+                            at.checked_sub(offset)
+                        })
+                        .map(|at| at - offset)
+                        .map_err(|_| Errno::Inval)
                 )
             } else {
                 fd_offset.load(Ordering::Acquire)

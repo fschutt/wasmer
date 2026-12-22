@@ -42,7 +42,6 @@ pub fn fd_read<M: MemorySize>(
         let state = env.state.clone();
         wasi_try_ok!(state.fs.get_fd(fd))
     };
-    let offset = fd_entry.inner.offset.load(Ordering::Acquire) as usize;
 
     ctx = wasi_try_ok!(maybe_backoff::<M>(ctx)?);
     if fd == DeviceFile::STDIN {
@@ -58,9 +57,8 @@ pub fn fd_read<M: MemorySize>(
             fd_entry.clone(),
             iovs,
             iovs_len,
-            offset,
+            None,
             nread,
-            true,
         )?;
         if res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)? {
             continue;
@@ -115,9 +113,8 @@ pub fn fd_pread<M: MemorySize>(
             fd_entry.clone(),
             iovs,
             iovs_len,
-            offset as usize,
+            Some(offset),
             nread,
-            false,
         )?;
         if res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)? {
             continue;
@@ -155,6 +152,8 @@ pub(crate) fn fd_read_internal_handler<M: MemorySize>(
     Ok(ret)
 }
 
+/// Reads from `fd` at `position`. Without one the read starts where the file of the descriptor
+/// stands, and moves it.
 #[allow(clippy::await_holding_lock)]
 pub(crate) fn fd_read_internal<M: MemorySize>(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
@@ -162,9 +161,8 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
     fd_entry: Fd,
     iovs: WasmPtr<__wasi_iovec_t<M>, M>,
     iovs_len: M::Offset,
-    offset: usize,
+    position: Option<u64>,
     nread: WasmPtr<M::Offset, M>,
-    should_update_cursor: bool,
 ) -> WasiResult<usize> {
     let env = ctx.data();
     let memory = unsafe { env.memory_view(&ctx) };
@@ -179,8 +177,9 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
 
         let inode = fd_entry.inode;
         let fd_flags = fd_entry.inner.flags;
+        let cursor = fd_entry.inner.offset;
 
-        let (bytes_read, can_update_cursor) = {
+        {
             let mut guard = inode.write();
             match guard.deref_mut() {
                 Kind::File { handle, .. } => {
@@ -200,9 +199,13 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                             Ok(a) => a,
                             Err(_) => return Err(Errno::Fault),
                         };
+                        // The programs that share the descriptor take turns here: each
+                        // starts where the one before it has stopped.
+                        let offset =
+                            position.unwrap_or_else(|| cursor.load(Ordering::Acquire));
                         if !is_stdio {
                             handle
-                                .seek(std::io::SeekFrom::Start(offset as u64))
+                                .seek(std::io::SeekFrom::Start(offset))
                                 .await
                                 .map_err(map_io_err)?;
                         }
@@ -249,13 +252,15 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 break;
                             }
                         }
+                        if !is_stdio && position.is_none() {
+                            cursor.store(offset + total_read as u64, Ordering::Release);
+                        }
                         Ok(total_read)
                     });
-                    let read = wasi_try_ok_ok!(res?.map_err(|err| match err {
+                    wasi_try_ok_ok!(res?.map_err(|err| match err {
                         Errno::Timedout => Errno::Again,
                         a => a,
-                    }));
-                    (read, true)
+                    }))
                 }
                 Kind::Socket { socket } => {
                     let socket = socket.clone();
@@ -310,10 +315,10 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                         a => a,
                     });
                     match res {
-                        Err(Errno::Connaborted) | Err(Errno::Connreset) => (0, false),
+                        Err(Errno::Connaborted) | Err(Errno::Connreset) => 0,
                         res => {
                             let bytes_read = wasi_try_ok_ok!(res);
-                            (bytes_read, false)
+                            bytes_read
                         }
                     }
                 }
@@ -363,7 +368,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                         a => a,
                     }));
 
-                    (bytes_read, false)
+                    bytes_read
                 }
                 Kind::DuplexPipe { pipe } => {
                     let mut pipe = pipe.clone();
@@ -410,7 +415,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                         a => a,
                     }));
 
-                    (bytes_read, false)
+                    bytes_read
                 }
                 Kind::Dir { .. } | Kind::Root { .. } => {
                     // TODO: verify
@@ -455,7 +460,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                     let reader = val.to_ne_bytes();
                     let iovs_arr = wasi_try_mem_ok_ok!(iovs.slice(&memory, iovs_len));
                     let ret = wasi_try_ok_ok!(read_bytes(&reader[..], &memory, iovs_arr));
-                    (ret, false)
+                    ret
                 }
                 Kind::Symlink { .. } | Kind::Epoll { .. } => {
                     return Ok(Err(Errno::Notsup));
@@ -463,20 +468,16 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                 Kind::Buffer { buffer } => {
                     let memory = unsafe { env.memory_view(ctx) };
                     let iovs_arr = wasi_try_mem_ok_ok!(iovs.slice(&memory, iovs_len));
-                    let read = wasi_try_ok_ok!(read_bytes(&buffer[offset..], &memory, iovs_arr));
-                    (read, true)
+                    let offset = position.unwrap_or_else(|| cursor.load(Ordering::Acquire));
+                    let start = buffer.len().min(offset as usize);
+                    let read = wasi_try_ok_ok!(read_bytes(&buffer[start..], &memory, iovs_arr));
+                    if !is_stdio && position.is_none() {
+                        cursor.store(offset + read as u64, Ordering::Release);
+                    }
+                    read
                 }
             }
-        };
-
-        if !is_stdio && should_update_cursor && can_update_cursor {
-            fd_entry
-                .inner
-                .offset
-                .fetch_add(bytes_read as u64, Ordering::AcqRel);
         }
-
-        bytes_read
     };
 
     Ok(Ok(bytes_read))
