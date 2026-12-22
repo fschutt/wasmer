@@ -77,16 +77,6 @@ pub(crate) fn stat_of_fd(state: &WasiState, fd: WasiFd) -> Result<Filestat, Errn
         stat.st_mtim = now.st_mtim;
         stat.st_ctim = now.st_ctim;
     }
-    // WASI has no type for a pipe. Without one a program that looks for a file it
-    // can read finds nothing (cat of uutils, the guess of libuv), so it is the other
-    // thing that is read once and has no size. A newer libc gets S_IFIFO from
-    // `fd_filestat_get2`.
-    if matches!(
-        kind.deref(),
-        Kind::PipeRx { .. } | Kind::PipeTx { .. } | Kind::DuplexPipe { .. }
-    ) {
-        stat.st_filetype = Filetype::CharacterDevice;
-    }
     Ok(stat)
 }
 

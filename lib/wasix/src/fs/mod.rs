@@ -329,6 +329,8 @@ enum ComponentResolution {
 #[derive(Debug)]
 struct WasiInodesProtected {
     lookup: HashMap<Inode, Weak<InodeVal>>,
+    /// How many files without a path were made: pipes, sockets and the like.
+    nameless: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -341,8 +343,16 @@ impl WasiInodes {
         Self {
             protected: Arc::new(RwLock::new(WasiInodesProtected {
                 lookup: Default::default(),
+                nameless: 0,
             })),
         }
+    }
+
+    /// What tells a file without a path from the others of its kind.
+    fn nameless_key(&self, kind: &str) -> String {
+        let mut guard = self.protected.write().unwrap();
+        guard.nameless += 1;
+        format!("{kind}:[{}]", guard.nameless)
     }
 
     /// adds another value to the inodes
@@ -2530,7 +2540,9 @@ impl WasiFs {
                     path_str
                 }
             }
-            _ => Cow::Borrowed(name.as_ref()),
+            // Two pipes are two files: diff and cat compare the numbers and take
+            // equal ones for the same file.
+            _ => Cow::Owned(inodes.nameless_key(&name)),
         };
 
         let st_ino = Inode::from_path(&inode_key);
@@ -4138,6 +4150,24 @@ mod tests {
             ),
         );
         assert_eq!(next.dup2_at(other.unwrap(), 3).unwrap_err(), Errno::Notsup);
+    }
+
+    #[tokio::test]
+    async fn two_pipes_have_two_inode_numbers() {
+        let env = WasiEnvBuilder::new("test")
+            .engine(Engine::default())
+            .build()
+            .unwrap();
+        let pipe = || {
+            let (tx, _) = virtual_fs::Pipe::new().split();
+            env.state.fs.create_inode_with_default_stat(
+                &env.state.inodes,
+                Kind::PipeTx { tx },
+                false,
+                "pipe".into(),
+            )
+        };
+        assert_ne!(pipe().ino().as_u64(), pipe().ino().as_u64());
     }
 
     /// `/dev/fd/N` opens the file of descriptor N anew, also a deleted one, and
