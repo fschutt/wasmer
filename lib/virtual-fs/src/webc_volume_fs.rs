@@ -307,6 +307,15 @@ impl FileSystem for WebcVolumeFileSystem {
     }
 
     /// A package volume is read-only and full: its size is its files' bytes.
+    fn set_times(
+        &self,
+        _path: &Path,
+        _atime: Option<u64>,
+        _mtime: Option<u64>,
+    ) -> crate::Result<()> {
+        Err(FsError::PermissionDenied)
+    }
+
     fn statfs(&self, path: &Path) -> crate::Result<crate::FsStats> {
         self.metadata(path)?;
         let size = self.size();
