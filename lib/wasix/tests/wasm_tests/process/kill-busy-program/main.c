@@ -12,6 +12,11 @@
 #include <time.h>
 #include <unistd.h>
 
+// What a newer libc tells the engine in sigaction itself: this program has no handler. With
+// a libc that says nothing the engine cannot know it, and only SIGKILL stops such a program.
+__attribute__((import_module("wasix_32v1"), import_name("proc_sigaction"))) int
+wx_sigaction(int sig, unsigned flags);
+
 static int bad;
 
 static void turn(void) {
@@ -39,12 +44,18 @@ static void ends_by(const char *what, pid_t child, int sig, int want) {
 }
 
 int main(int argc, char **argv) {
-  if (argc > 1) return 1;
+  if (argc > 1 || wx_sigaction(SIGTERM, 0)) return 1;
   pid_t child;
   if (!(child = fork())) turn();
   ends_by("SIGTERM", child, SIGTERM, SIGTERM);
   if (!(child = fork())) turn();
   ends_by("SIGKILL", child, SIGKILL, SIGKILL);
+  // a stop that hits an instruction which can trap itself is a stop all the same
+  pid_t many[24];
+  for (int i = 0; i < 24; i++)
+    if (!(many[i] = fork())) turn();
+  for (int i = 0; i < 24; i++) kill(many[i], SIGKILL);
+  for (int i = 0; i < 24; i++) ends_by("one of many", many[i], 0, SIGKILL);
   if (!(child = fork())) {
     alarm(1);
     turn();
