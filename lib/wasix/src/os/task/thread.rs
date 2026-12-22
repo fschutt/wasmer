@@ -586,13 +586,13 @@ impl WasiThread {
         has_signals
     }
 
-    /// Returns all the signals that are waiting to be processed
     /// Takes every `signal` off the queue.
     pub fn discard_signal(&self, signal: Signal) {
         let mut guard = self.state.signals.lock().unwrap();
         guard.0.retain(|queued| *queued != signal);
     }
 
+    /// Returns all the signals that are waiting to be processed
     pub fn pop_signals(&self) -> Vec<Signal> {
         let mut guard = self.state.signals.lock().unwrap();
         let mut ret = Vec::new();
