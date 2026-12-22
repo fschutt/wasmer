@@ -1,3 +1,5 @@
+use wasmer_wasix_types::wasi::Socktype;
+
 use super::*;
 
 impl JournalEffector {

@@ -1097,21 +1097,21 @@ mod tests {
 
         // what was told is taken back when it is no longer so
         assert_eq!(tx.write(&[0; PIPE_CAPACITY]).unwrap(), PIPE_CAPACITY);
-        assert_eq!(first.take(), []);
+        assert!(first.take().is_empty());
         assert_eq!(rx.try_read(&mut [0; 1]), Some(1));
-        assert_eq!(first.take(), []);
+        assert!(first.take().is_empty());
         assert_eq!(rx.try_read(&mut [0; PIPE_BUF]), Some(PIPE_BUF));
         assert_eq!(first.take(), [Writable]);
         assert_eq!(second.take(), [Writable]);
         // an edge, not a level
         assert_eq!(rx.try_read(&mut [0; PIPE_BUF]), Some(PIPE_BUF));
-        assert_eq!(first.take(), []);
+        assert!(first.take().is_empty());
 
         assert!(tx.remove_interest_handler(2).is_some());
         assert!(tx.remove_interest_handler(2).is_none());
         drop(rx);
         assert_eq!(first.take(), [Writable, Error]);
-        assert_eq!(second.take(), []);
+        assert!(second.take().is_empty());
     }
 
     #[test]
