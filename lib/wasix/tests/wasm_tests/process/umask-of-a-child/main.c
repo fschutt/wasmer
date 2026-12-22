@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
   if (swap(077) != 022 || swap(~0u) != 077) return printf("it was not set\n"), 1;
   if (fork() == 0) {
     if (swap(027) != 077) _exit(4);
-    execl("/code/main.wasm", argv[0], "27", (char *)NULL);
+    execl(argv[0], argv[0], "27", (char *)NULL);
     _exit(5);
   }
   wait(&status);
