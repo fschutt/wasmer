@@ -304,10 +304,12 @@ where
                             .flags
                             .contains(Subclockflags::SUBSCRIPTION_CLOCK_ABSTIME)
                         {
-                            let now = wasi_try_ok!(platform_clock_time_get(
-                                Snapshot0Clockid::Monotonic,
-                                1
-                            )) as u64;
+                            let clock = if clock_info.clock_id == Clockid::Realtime {
+                                Snapshot0Clockid::Realtime
+                            } else {
+                                Snapshot0Clockid::Monotonic
+                            };
+                            let now = wasi_try_ok!(guest_clock(env, clock, 1)) as u64;
 
                             if clock_info.timeout <= now {
                                 Duration::ZERO
