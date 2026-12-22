@@ -966,7 +966,7 @@ impl WasiEnv {
                                 }
                                 // The libcs up to v2026-10-02.1 trap in the default action
                                 // of a signal that ends the process: it ended by the signal.
-                                if !action.has_handler(signal)
+                                if !action.is_known_to_handle(signal)
                                     && crate::os::task::signal::default_action_terminates(signal)
                                 {
                                     let exit_code = ctx
