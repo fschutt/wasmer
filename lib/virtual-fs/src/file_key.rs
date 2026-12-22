@@ -33,6 +33,26 @@ pub enum FileKey {
 }
 
 impl FileKey {
+    /// The key as an inode number: never 0, which is "unknown" to a libc.
+    pub fn number(&self) -> u64 {
+        // the mixing step of splitmix64: no two inputs give one output
+        fn mix(mut z: u64) -> u64 {
+            z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+        let number = match self {
+            Self::Host { dev, ino } => mix(mix(*dev) ^ ino),
+            Self::Virtual { fs, ino } => mix(mix(*fs as u64) ^ ino),
+            Self::Volume { fs, path } => path
+                .as_bytes()
+                .iter()
+                .fold(mix(*fs as u64), |sum, byte| mix(sum ^ u64::from(*byte))),
+        };
+        number.max(1)
+    }
+
     /// The key of a host file from its device and inode numbers.
     pub fn host(dev: u64, ino: u64) -> Self {
         Self::Host { dev, ino }

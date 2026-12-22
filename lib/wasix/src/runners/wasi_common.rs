@@ -1099,6 +1099,7 @@ mod tests {
                         .and_then(unix_timestamp_nanos)
                         .unwrap_or(0),
                     len: contents.len() as u64,
+                    file_id: directory_contents[0].metadata.as_ref().unwrap().file_id,
                     mode: {
                         #[cfg(unix)]
                         {

@@ -849,6 +849,8 @@ impl ReadDir {
 pub struct ListedEntry {
     pub name: OsString,
     pub file_type: FileType,
+    /// [`Metadata::file_id`] of the entry, when it is known without asking for it.
+    pub file_id: Option<u64>,
 }
 
 /// The names and the types of the entries that [`FileSystem::read_dir`] gave.
@@ -859,6 +861,7 @@ pub fn listed(entries: ReadDir) -> Result<Vec<ListedEntry>> {
             Ok(ListedEntry {
                 name: entry.file_name(),
                 file_type: entry.file_type()?,
+                file_id: entry.metadata.as_ref().ok().and_then(|md| md.file_id),
             })
         })
         .collect()
@@ -914,6 +917,11 @@ pub struct Metadata {
     /// itself without a recorded owner (memory, packages), which a caller
     /// reads as its own user.
     pub owner: Option<Owner>,
+    /// The inode number: one for each file, also after a rename and for every name of a
+    /// hard link, and no two files that exist have the same. Programs take two names
+    /// with one number for one file (`cp`, `mv`, `diff`). `None`: the backend has none, and
+    /// no file of it is ever moved (packages).
+    pub file_id: Option<u64>,
 }
 
 /// Who owns a file, in the id space the backend has it in.

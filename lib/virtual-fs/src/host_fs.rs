@@ -301,6 +301,9 @@ impl crate::FileSystem for FileSystem {
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
         let place = self.target(path)?;
 
+        #[cfg(unix)]
+        let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&place)?);
+
         // The type of an entry comes with the entry on most systems, so this asks nothing but
         // the folder itself.
         fs::read_dir(&place)?
@@ -309,6 +312,12 @@ impl crate::FileSystem for FileSystem {
                 Ok(ListedEntry {
                     name: entry.file_name(),
                     file_type: file_type_of(entry.file_type()?),
+                    #[cfg(unix)]
+                    file_id: Some(
+                        FileKey::host(device, std::os::unix::fs::DirEntryExt::ino(&entry)).number(),
+                    ),
+                    #[cfg(not(unix))]
+                    file_id: None,
                 })
             })
             .collect::<std::result::Result<Vec<_>, io::Error>>()
@@ -467,6 +476,7 @@ impl TryInto<Metadata> for std::fs::Metadata {
             len: self.len(),
             mode: mode_of(&self),
             owner: owner_of(&self).map(|(uid, gid)| Owner::Host { uid, gid }),
+            file_id: host_lock_key(&self).map(|key| key.number()),
         })
     }
 }
@@ -1302,6 +1312,7 @@ mod tests {
                 crate::ListedEntry {
                     name: entry.file_name(),
                     file_type: entry.file_type().unwrap(),
+                    file_id: entry.metadata.unwrap().file_id,
                 }
             })
             .collect();
