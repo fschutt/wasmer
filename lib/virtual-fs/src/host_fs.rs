@@ -414,6 +414,19 @@ impl crate::FileSystem for FileSystem {
 
         crate::host_statfs::host_statfs(&path).map_err(Into::into)
     }
+
+    fn sync_dir(&self, path: &Path) -> Result<()> {
+        let path = self.prepare_path(path)?;
+
+        if !fs::metadata(&path)?.is_dir() {
+            return Err(FsError::BaseNotDirectory);
+        }
+        // A directory opened read-only flushes its entries with fsync on
+        // Unix. Windows has no handle to flush a directory through.
+        #[cfg(unix)]
+        fs::File::open(&path)?.sync_all()?;
+        Ok(())
+    }
 }
 
 fn file_type_of(filetype: std::fs::FileType) -> FileType {

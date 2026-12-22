@@ -24,7 +24,13 @@ pub fn fd_datasync(mut ctx: FunctionEnvMut<'_, WasiEnv>, fd: WasiFd) -> Result<E
             Kind::File {
                 handle: Some(file), ..
             } => file.clone(),
-            Kind::Dir { .. } => return Ok(Errno::Isdir),
+            // Like Linux: a directory's entries are its data.
+            Kind::Root { .. } => return Ok(Errno::Success),
+            Kind::Dir { path, .. } => {
+                let path = path.clone();
+                drop(guard);
+                return Ok(super::fd_sync::sync_dir(&state.fs.root_fs, &path));
+            }
             Kind::Buffer { .. } => return Ok(Errno::Success),
             // Linux fdatasync(2) returns EINVAL for fds bound to pipes, sockets, etc.
             _ => return Ok(Errno::Inval),
