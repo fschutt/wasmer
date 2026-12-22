@@ -494,7 +494,7 @@ mod tests {
     /// the program there can take it; and it knows who its parent is.
     #[test]
     fn a_child_that_ends_tells_its_parent() {
-        use wasmer_wasix_types::types::Signal;
+        use wasmer_wasix_types::{types::Signal, wasi::ExitCode};
 
         for takes_sigchld in [true, false] {
             let plane = WasiControlPlane::new(ControlPlaneConfig {
