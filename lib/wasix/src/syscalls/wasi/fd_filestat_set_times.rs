@@ -1,5 +1,3 @@
-use std::borrow::BorrowMut;
-
 use super::*;
 use crate::syscalls::*;
 
@@ -59,46 +57,73 @@ pub(crate) fn fd_filestat_set_times_internal(
         return Err(Errno::Access);
     }
 
-    if (fst_flags.contains(Fstflags::SET_ATIM) && fst_flags.contains(Fstflags::SET_ATIM_NOW))
-        || (fst_flags.contains(Fstflags::SET_MTIM) && fst_flags.contains(Fstflags::SET_MTIM_NOW))
-    {
-        return Err(Errno::Inval);
+    set_inode_times(state, &fd_entry.inode, st_atim, st_mtim, fst_flags)
+}
+
+/// Sets the times that `fst_flags` names on the file, folder or symbolic link
+/// behind `inode`. They are noted there only once the file has them.
+pub(crate) fn set_inode_times(
+    state: &WasiState,
+    inode: &InodeGuard,
+    st_atim: Timestamp,
+    st_mtim: Timestamp,
+    fst_flags: Fstflags,
+) -> Result<(), Errno> {
+    let atime = wanted_time(
+        fst_flags.contains(Fstflags::SET_ATIM),
+        fst_flags.contains(Fstflags::SET_ATIM_NOW),
+        st_atim,
+    )?;
+    let mtime = wanted_time(
+        fst_flags.contains(Fstflags::SET_MTIM),
+        fst_flags.contains(Fstflags::SET_MTIM_NOW),
+        st_mtim,
+    )?;
+    if atime.is_none() && mtime.is_none() {
+        return Ok(());
     }
 
-    let inode = fd_entry.inode;
-
-    let mut atime = None;
-    let mut mtime = None;
-
-    if fst_flags.contains(Fstflags::SET_ATIM) || fst_flags.contains(Fstflags::SET_ATIM_NOW) {
-        let time_to_set = if fst_flags.contains(Fstflags::SET_ATIM) {
-            st_atim
-        } else {
-            get_current_time_in_nanos()?
-        };
-        inode.stat.write().unwrap().st_atim = time_to_set;
-        atime = Some(time_to_set);
+    let guard = inode.read();
+    match guard.deref() {
+        // An open handle first: it also reaches a file that was unlinked.
+        Kind::File {
+            handle: Some(handle),
+            ..
+        } => handle.write().unwrap().set_times(atime, mtime),
+        Kind::File { path, .. } | Kind::Dir { path, .. } => {
+            state.fs.root_fs.set_times(path, atime, mtime)
+        }
+        Kind::Symlink {
+            path_to_symlink, ..
+        } => {
+            let path = crate::fs::PosixPath::new("/")
+                .join(&crate::fs::PosixPath::from_path(path_to_symlink))
+                .into_path_buf();
+            match state.fs.root_fs.set_times(&path, atime, mtime) {
+                // a link that only this process has
+                Err(FsError::EntryNotFound) if state.fs.ephemeral_symlink_at(&path).is_some() => {
+                    Ok(())
+                }
+                other => other,
+            }
+        }
+        // no file behind it: the times noted below are all it has
+        _ => Ok(()),
     }
+    .map_err(fs_error_into_wasi_err)?;
 
-    if fst_flags.contains(Fstflags::SET_MTIM) || fst_flags.contains(Fstflags::SET_MTIM_NOW) {
-        let time_to_set = if fst_flags.contains(Fstflags::SET_MTIM) {
-            st_mtim
-        } else {
-            get_current_time_in_nanos()?
-        };
-        inode.stat.write().unwrap().st_mtim = time_to_set;
-        mtime = Some(time_to_set);
-    }
-
-    if let Kind::File {
-        handle: Some(handle),
-        ..
-    } = inode.kind.write().unwrap().deref()
-    {
-        let mut handle = handle.write().unwrap();
-
-        handle.set_times(atime, mtime);
-    }
-
+    let mut stat = inode.stat.write().unwrap();
+    stat.st_atim = atime.unwrap_or(stat.st_atim);
+    stat.st_mtim = mtime.unwrap_or(stat.st_mtim);
     Ok(())
+}
+
+/// The time that a pair of flags asks for: the given one, the present one or none.
+fn wanted_time(set: bool, set_now: bool, time: Timestamp) -> Result<Option<Timestamp>, Errno> {
+    match (set, set_now) {
+        (true, true) => Err(Errno::Inval),
+        (true, false) => Ok(Some(time)),
+        (false, true) => get_current_time_in_nanos().map(Some),
+        (false, false) => Ok(None),
+    }
 }

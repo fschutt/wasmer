@@ -47,6 +47,10 @@ impl FileSystem for ReadOnlyFileSystem {
         Err(FsError::PermissionDenied)
     }
 
+    fn set_times(&self, _path: &Path, _atime: Option<u64>, _mtime: Option<u64>) -> Result<()> {
+        Err(FsError::PermissionDenied)
+    }
+
     fn statfs(&self, path: &Path) -> Result<FsStats> {
         self.fs.statfs(path).map(FsStats::read_only)
     }

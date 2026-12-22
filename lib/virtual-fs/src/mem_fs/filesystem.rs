@@ -493,6 +493,23 @@ impl crate::FileSystem for FileSystem {
         }
     }
 
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        let mut guard = self.inner.write().map_err(|_| FsError::Lock)?;
+        match guard.inode_of(path)? {
+            InodeResolution::Found(inode) => {
+                let node = guard.storage.get_mut(inode).ok_or(FsError::UnknownError)?;
+                let metadata = node.metadata_mut();
+                metadata.accessed = atime.unwrap_or(metadata.accessed);
+                metadata.modified = mtime.unwrap_or(metadata.modified);
+                Ok(())
+            }
+            InodeResolution::Redirect(fs, path) => {
+                drop(guard);
+                fs.set_times(path.as_path(), atime, mtime)
+            }
+        }
+    }
+
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<()> {
         self.create_symlink(source, target)
     }
