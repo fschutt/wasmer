@@ -14,13 +14,19 @@ use std::os::unix::fs::FileExt;
 
 use crate::limiter::DynFsMemoryLimiter;
 
-/// Runs of zeros of this length are not written: the object stays sparse.
+/// Runs of zeros of this length are not written: the object stays sparse. Its
+/// size is a multiple of it, as a program maps whole pages of 64 KiB.
 const CHUNK: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(super) struct HostBytes {
     file: File,
+    /// The bytes of the file.
     len: usize,
+    /// The bytes of the object. They only grow: a page that a program has
+    /// mapped is always there, so that a file cut short cannot make an access
+    /// fault. What lies behind the end of the file is zero.
+    size: usize,
     limiter: Option<DynFsMemoryLimiter>,
 }
 
@@ -30,6 +36,7 @@ impl HostBytes {
         let mut host = Self {
             file: nameless_file()?,
             len: 0,
+            size: 0,
             limiter,
         };
         host.set_len(bytes.len())?;
@@ -52,7 +59,7 @@ impl HostBytes {
         {
             limiter.on_grow(len - self.len).map_err(io::Error::from)?;
         }
-        if let Err(err) = self.file.set_len(len as u64) {
+        if let Err(err) = self.fit(len) {
             if len > self.len
                 && let Some(limiter) = &self.limiter
             {
@@ -66,6 +73,47 @@ impl HostBytes {
             limiter.on_shrink(self.len - len);
         }
         self.len = len;
+        Ok(())
+    }
+
+    /// Make room for `len` bytes, or make what lies behind them zero.
+    fn fit(&mut self, len: usize) -> io::Result<()> {
+        if len > self.size {
+            let size = len
+                .checked_next_multiple_of(CHUNK)
+                .ok_or(io::ErrorKind::InvalidInput)?;
+            self.file.set_len(size as u64)?;
+            self.size = size;
+        } else if len < self.len {
+            self.zero(len, self.len)?;
+        }
+        Ok(())
+    }
+
+    fn zero(&self, from: usize, to: usize) -> io::Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the call changes the bytes of the object only.
+            let done = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    from as libc::off_t,
+                    (to - from) as libc::off_t,
+                )
+            };
+            if done == 0 {
+                return Ok(());
+            }
+        }
+        let zeros = vec![0u8; CHUNK.min(to - from)];
+        let mut at = from;
+        while at < to {
+            let part = zeros.len().min(to - at);
+            self.file.write_all_at(&zeros[..part], at as u64)?;
+            at += part;
+        }
         Ok(())
     }
 

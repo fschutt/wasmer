@@ -29,7 +29,7 @@ async fn a_mapped_file_and_its_handles_show_the_same_bytes() {
     let mut file = open(&fs, true);
     file.write_all(b"hello world").await.unwrap();
     let host = file.host_file().unwrap().unwrap();
-    assert!(host.writable);
+    assert!(host.writable && !host.may_shrink);
     let object = File::from(host.fd);
 
     // Written through the object (as a mapping does), read by any handle.
@@ -40,9 +40,16 @@ async fn a_mapped_file_and_its_handles_show_the_same_bytes() {
     // Written, grown and cut by a handle, seen in the object.
     file.seek(io::SeekFrom::End(0)).await.unwrap();
     file.write_all(b"!!").await.unwrap();
-    assert_eq!(object.metadata().unwrap().len(), 13);
+    let bytes = |at: u64, len: usize| {
+        let mut bytes = vec![1u8; len];
+        object.read_exact_at(&mut bytes, at).unwrap();
+        bytes
+    };
+    assert_eq!(bytes(0, 13), b"HELLO world!!");
+    // Cut short: the page stays, and is zero behind the end.
     file.set_len(5).unwrap();
-    assert_eq!(object.metadata().unwrap().len(), 5);
+    assert_eq!(object.metadata().unwrap().len(), 65536);
+    assert_eq!(bytes(5, 65531), vec![0; 65531]);
     assert_eq!(file.size(), 5);
     file.set_len(8).unwrap();
     assert_eq!(text(&mut file).await, "HELLO\0\0\0");
@@ -80,7 +87,24 @@ async fn opening_with_truncate_empties_the_object() {
         .truncate(true)
         .open(Path::new("/f"))
         .unwrap();
-    assert_eq!(object.metadata().unwrap().len(), 0);
+    let mut bytes = [1u8; 3];
+    object.read_exact_at(&mut bytes, 0).unwrap();
+    assert_eq!(bytes, [0; 3]);
+    assert_eq!(fs.metadata(Path::new("/f")).unwrap().len(), 0);
+}
+
+#[test]
+fn the_object_never_gets_shorter() {
+    let mut host = HostBytes::new(&[7; 200_000], None).unwrap();
+    let size = |host: &HostBytes| host.file.metadata().unwrap().len();
+    assert_eq!(size(&host), 4 * 65536);
+    host.set_len(10).unwrap();
+    assert_eq!((host.len(), size(&host)), (10, 4 * 65536));
+    // What comes back after it was cut is zero.
+    host.set_len(150_000).unwrap();
+    let mut back = vec![1u8; 200_000];
+    assert_eq!(host.read_at(&mut back, 0).unwrap(), 150_000);
+    assert!(back[..10].iter().all(|&b| b == 7) && back[10..150_000].iter().all(|&b| b == 0));
 }
 
 #[test]

@@ -120,7 +120,8 @@ Errors:
   object of the host that has no name, and `read`, `write`, `ftruncate` and
   every mapping act on it from then on. So `shm_open` is an `open` of
   `/dev/shm/<name>`: programs of one run share it, another run has a
-  `/dev/shm` of its own.
+  `/dev/shm` of its own. The object never gets shorter: where the file is cut
+  under a mapping, the pages behind its end read as zero and do not fault.
 * **Files of packages and of overlay layers** are copied when they are
   mapped. `MAP_PRIVATE` and `MAP_SHARED` without `PROT_WRITE` work. Later
   writes to the file are not seen through the mapping, and a shared mapping

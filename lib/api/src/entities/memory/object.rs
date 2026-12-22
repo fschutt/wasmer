@@ -142,11 +142,13 @@ impl MemoryObject {
         false
     }
 
-    /// Record that a guest can now shrink the object (it holds a
-    /// descriptor of it, as with `shm_open`).
-    pub fn set_may_shrink(&self) {
+    /// Say whether the object can shrink under its mappings: not one that
+    /// only the engine holds and that it never cuts.
+    pub fn set_may_shrink(&self, may: bool) {
         #[cfg(feature = "sys")]
-        self.inner.set_may_shrink();
+        self.inner.set_may_shrink(may);
+        #[cfg(not(feature = "sys"))]
+        let _ = may;
     }
 
     /// A new host descriptor of the object.

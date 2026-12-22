@@ -604,6 +604,7 @@ impl VirtualFile for FileHandle {
             Some(Node::File(node)) => Ok(Some(crate::HostFile {
                 fd: node.file.descriptor()?,
                 writable: self.writable,
+                may_shrink: false,
             })),
             Some(Node::CustomFile(node)) => node.file.lock().unwrap().host_file(),
             Some(Node::ArcFile(_)) => {
