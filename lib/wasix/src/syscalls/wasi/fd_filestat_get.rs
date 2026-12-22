@@ -55,8 +55,26 @@ pub(crate) fn fd_filestat_get_internal(
         return Err(Errno::Access);
     }
 
-    let guard = fd_entry.inode.stat.read().unwrap();
-    Ok(*guard.deref())
+    let mut stat = *fd_entry.inode.stat.read().unwrap().deref();
+    // The open file knows its size and times: another descriptor, another process or
+    // a program of the host may have changed them since they were noted here.
+    let kind = fd_entry.inode.read();
+    if !fd_entry.is_stdio
+        && matches!(
+            kind.deref(),
+            Kind::File {
+                handle: Some(_),
+                ..
+            }
+        )
+        && let Ok(now) = state.fs.get_stat_for_kind(kind.deref())
+    {
+        stat.st_size = now.st_size;
+        stat.st_atim = now.st_atim;
+        stat.st_mtim = now.st_mtim;
+        stat.st_ctim = now.st_ctim;
+    }
+    Ok(stat)
 }
 
 /// ### `fd_filestat_get_old()`
