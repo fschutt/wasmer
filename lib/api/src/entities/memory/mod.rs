@@ -9,10 +9,12 @@ use crate::{
 pub(crate) mod buffer;
 pub(crate) mod inner;
 pub(crate) mod location;
+pub(crate) mod object;
 pub(crate) mod shared;
 pub(crate) mod view;
 
 pub(crate) use inner::*;
+pub use object::{MemoryObject, ObjectSharing};
 pub use view::*;
 
 #[inline]
@@ -193,6 +195,84 @@ impl Memory {
     /// backend; in particular WASIX `proc_fork` requires shared memory.
     pub fn copy(&self, store: &impl AsStoreRef) -> Result<SharedMemory, MemoryError> {
         self.0.copy(store)
+    }
+
+    /// Like [`Self::copy`], for a fork: where the host can, the memory and
+    /// its copy share their pages copy-on-write until either writes them
+    /// (sys backend, Unix). No other thread may write the memory during the
+    /// call; with several threads running use [`Self::copy`].
+    pub fn copy_on_write(
+        &self,
+        store: &impl AsStoreRef,
+        scan: crate::DirtyScan,
+    ) -> Result<SharedMemory, MemoryError> {
+        self.0.copy_on_write(store, scan)
+    }
+
+    /// Map a new host object of `len` bytes over `start..start + len`
+    /// (whole host pages inside the memory), shared: a copy of this memory
+    /// (a fork) maps the same object, so both see each other's writes
+    /// (`mmap(MAP_SHARED | MAP_ANONYMOUS)`). Sys backend on Unix only.
+    pub fn map_new_shared(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.0.map_new_shared(store, start, len)
+    }
+
+    /// Map `len` bytes of `object`, from `object_offset` on, over
+    /// `start..start + len` (whole host pages inside the memory), replacing
+    /// what was there. [`ObjectSharing::Shared`] mappings stay shared with
+    /// copies of this memory (a fork); private ones are copied. Sys backend
+    /// on Unix only.
+    pub fn map_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+        object: &MemoryObject,
+        object_offset: u64,
+        sharing: ObjectSharing,
+    ) -> Result<(), MemoryError> {
+        self.0
+            .map_object(store, start, len, object, object_offset, sharing)
+    }
+
+    /// Take the objects mapped over `start..start + len` out again: those
+    /// bytes read as zero (`munmap` of a shared mapping).
+    pub fn unmap_object(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.0.unmap_object(store, start, len)
+    }
+
+    /// Zero the bytes of `start..start + len` that no object is mapped
+    /// over and give their pages back to the host (`munmap` of private
+    /// memory, `madvise(MADV_DONTNEED)`).
+    pub fn discard(
+        &self,
+        store: &mut impl AsStoreMut,
+        start: u64,
+        len: u64,
+    ) -> Result<(), MemoryError> {
+        self.0.discard(store, start, len)
+    }
+
+    /// If `addr` lies in an object mapped shared: that object's attachment
+    /// of type `T` (one per object and type) and the offset of `addr` in
+    /// the object. Every memory that maps the object finds the same
+    /// attachment (futex tables of process-shared words).
+    pub fn shared_attachment<T: Default + Send + Sync + 'static>(
+        &self,
+        store: &impl AsStoreRef,
+        addr: u64,
+    ) -> Option<(std::sync::Arc<T>, u64)> {
+        self.0.shared_attachment(store, addr)
     }
 
     /// Attempts to clone this memory (if its cloneable) in a new store

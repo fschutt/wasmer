@@ -23,10 +23,9 @@ pub struct MemoryView<'a> {
 
 impl<'a> MemoryView<'a> {
     pub(crate) fn new(memory: &Memory, store: &'a (impl AsStoreRef + ?Sized)) -> Self {
-        let size = memory
-            .handle
-            .get(store.as_store_ref().objects().as_sys())
-            .size();
+        let vm = memory.handle.get(store.as_store_ref().objects().as_sys());
+        let size = vm.size();
+        let guarded = vm.may_fault();
 
         let definition = memory
             .handle
@@ -38,6 +37,7 @@ impl<'a> MemoryView<'a> {
             buffer: MemoryBuffer {
                 base: def.base,
                 len: def.current_length,
+                guarded,
                 marker: PhantomData,
             },
             size,
@@ -215,6 +215,26 @@ impl<'a> MemoryView<'a> {
             return Err(MemoryAccessError::HeapOutOfBounds);
         }
 
+        if self.buffer.guarded || new_memory.buffer.guarded {
+            // Pages of either memory can fault: copy through a host buffer
+            // (the two may be the same memory, and the guarded copy must
+            // not overlap).
+            // Chunks go back to front when the target lies above the
+            // source, so an overlap within one memory copies like memmove.
+            const CHUNK: usize = 1 << 20;
+            let mut chunk = vec![0u8; amount.min(CHUNK)];
+            let starts: Vec<usize> = (0..amount).step_by(CHUNK).collect();
+            let backwards = target_offset > source_offset;
+            for i in 0..starts.len() {
+                let at = starts[if backwards { starts.len() - 1 - i } else { i }];
+                let n = CHUNK.min(amount - at);
+                self.buffer.read((source_offset + at) as u64, &mut chunk[..n])?;
+                new_memory
+                    .buffer
+                    .write((target_offset + at) as u64, &chunk[..n])?;
+            }
+            return Ok(());
+        }
         unsafe {
             std::ptr::copy(
                 self.buffer.base.add(source_offset),

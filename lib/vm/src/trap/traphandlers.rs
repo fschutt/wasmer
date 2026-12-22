@@ -310,11 +310,11 @@ cfg_select! {
                 register(&mut PREV_SIGFPE, libc::SIGFPE, true);
             }
 
-            // On ARM, handle Unaligned Accesses.
-            // On Darwin, guard page accesses are raised as SIGBUS.
-            if cfg!(target_arch = "arm") || cfg!(target_vendor = "apple") {
-                register(&mut PREV_SIGBUS, libc::SIGBUS, true);
-            }
+            // SIGBUS: unaligned accesses on ARM, guard pages on Darwin, and
+            // on every host an access to a mapped file past its end (another
+            // process truncated it). In wasm code that is a trap; in a
+            // guarded copy of the engine (`guarded_copy`) a failed copy.
+            register(&mut PREV_SIGBUS, libc::SIGBUS, true);
 
             // This is necessary to support debugging under LLDB on Darwin.
             // For more details see https://github.com/mono/mono/commit/8e75f5a28e6537e56ad70bf870b86e22539c2fb7
@@ -359,6 +359,17 @@ cfg_select! {
             siginfo: *mut libc::siginfo_t,
             context: *mut libc::c_void,
         ) { unsafe {
+            // A fault in the engine's guarded copy: resume at its landing,
+            // which reports the fault to the caller. This comes first, as
+            // the copy runs outside wasm code too.
+            if signum == libc::SIGSEGV || signum == libc::SIGBUS {
+                let ucontext = &mut *(context as *mut ucontext_t);
+                let (pc, _) = get_pc_sp(ucontext);
+                if let Some(fixup) = crate::guarded_copy::fixup_for(pc) {
+                    set_pc(ucontext, fixup);
+                    return;
+                }
+            }
             let previous = match signum {
                 libc::SIGSEGV => &PREV_SIGSEGV,
                 libc::SIGBUS => &PREV_SIGBUS,
@@ -512,6 +523,41 @@ cfg_select! {
                 }
             };
             (pc, sp)
+        }
+
+        /// Resume at `pc` (the landing of a guarded copy). Only the hosts
+        /// with a guarded copy get here; elsewhere `fixup_for` finds nothing.
+        #[allow(unused_variables)]
+        unsafe fn set_pc(context: &mut ucontext_t, pc: usize) {
+            cfg_select! {
+                all(
+                    any(target_os = "linux", target_os = "android"),
+                    target_arch = "x86_64",
+                ) => {
+                    context.uc_mcontext.gregs[libc::REG_RIP as usize] = pc as i64;
+                }
+                all(target_os = "freebsd", target_arch = "x86_64") => {
+                    context.uc_mcontext.mc_rip = pc as libc::register_t;
+                }
+                all(target_vendor = "apple", target_arch = "x86_64") => {
+                    let mcontext = unsafe { &mut *context.uc_mcontext };
+                    mcontext.__ss.__rip = pc as u64;
+                }
+                all(
+                    any(target_os = "linux", target_os = "android"),
+                    target_arch = "aarch64",
+                ) => {
+                    context.uc_mcontext.pc = pc as u64;
+                }
+                all(target_vendor = "apple", target_arch = "aarch64") => {
+                    let mcontext = unsafe { &mut *context.uc_mcontext };
+                    mcontext.__ss.__pc = pc as u64;
+                }
+                all(target_os = "freebsd", target_arch = "aarch64") => {
+                    context.uc_mcontext.mc_gpregs.gp_elr = pc as libc::register_t;
+                }
+                _ => {}
+            }
         }
 
         unsafe fn update_context(context: &mut ucontext_t, regs: TrapHandlerRegs) {

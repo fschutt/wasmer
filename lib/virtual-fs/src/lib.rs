@@ -600,6 +600,14 @@ pub trait VirtualFile:
         None
     }
 
+    /// A new host descriptor of the file when it is a host file, so that the
+    /// engine can map it into a memory (`mmap` of a file). `None` for files
+    /// that live only in the engine (memory, packages, overlays).
+    #[cfg(unix)]
+    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        None
+    }
+
     /// Writes to this file using an mmap offset and reference
     /// (this method only works for mmap optimized file systems)
     fn write_from_mmap(&mut self, _offset: u64, _len: u64) -> std::io::Result<()> {

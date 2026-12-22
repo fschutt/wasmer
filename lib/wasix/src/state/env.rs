@@ -159,6 +159,7 @@ impl WasiEnvInit {
                 inodes,
                 fs,
                 futexs: Default::default(),
+                mmaps: Default::default(),
                 clock_offset: std::sync::Mutex::new(
                     self.state.clock_offset.lock().unwrap().clone(),
                 ),
@@ -1438,6 +1439,9 @@ impl WasiEnv {
 
         // If the process wants to exit, also close all files and terminate it
         if let Some(process_exit_code) = process_exit_code {
+            // The mappings go with the process: its System V segments
+            // detach now, not when the last handle to its state drops.
+            *self.state.mmaps.lock().unwrap() = Default::default();
             let process = self.process.clone();
             let disable_fs_cleanup = self.disable_fs_cleanup;
             let pid = self.pid();

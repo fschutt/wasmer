@@ -1832,6 +1832,8 @@ pub(crate) fn _prepare_wasi(
 ) {
     // A new image starts without handlers: its libc reports its own (exec, spawn).
     *wasi_env.state.sigactions.lock().unwrap() = Default::default();
+    // The new program gets a new memory: none of the old mappings exist.
+    *wasi_env.state.mmaps.lock().unwrap() = Default::default();
 
     // Swap out the arguments with the new ones
     if let Some(args) = args {

@@ -783,6 +783,11 @@ impl VirtualFile for File {
         host_lock_key(&self.inner_std.metadata().ok()?)
     }
 
+    #[cfg(unix)]
+    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        self.inner_std.try_clone().ok().map(Into::into)
+    }
+
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let cursor = match self.inner_std.stream_position() {
             Ok(a) => a,

@@ -21,6 +21,8 @@ mod env;
 mod func_env;
 mod handles;
 mod linker;
+pub(crate) mod mmap;
+pub(crate) mod sysv_shm;
 mod types;
 
 use std::{
@@ -151,6 +153,8 @@ pub(crate) struct WasiState {
     pub fs: WasiFs,
     pub inodes: WasiInodes,
     pub futexs: Mutex<WasiFutexState>,
+    /// The guest's memory mappings (`mmap`); a fork copies them.
+    pub(crate) mmaps: Mutex<mmap::MmapTable>,
     pub clock_offset: Mutex<HashMap<Snapshot0Clockid, i64>>,
     /// The program arguments, as raw bytes: like `envs`, they need not be
     /// valid UTF-8.
@@ -328,6 +332,7 @@ impl WasiState {
             secret: self.secret,
             inodes: self.inodes.clone(),
             futexs: Default::default(),
+            mmaps: Mutex::new(self.mmaps.lock().unwrap().clone()),
             clock_offset: Mutex::new(self.clock_offset.lock().unwrap().clone()),
             args: Mutex::new(self.args.lock().unwrap().clone()),
             envs: Mutex::new(self.envs.lock().unwrap().clone()),

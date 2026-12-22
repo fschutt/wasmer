@@ -16,14 +16,12 @@ pub fn futex_wake_all<M: MemorySize>(
 
     let env = ctx.data();
     let memory = unsafe { env.memory_view(&ctx) };
-    let state = env.state.deref();
-
-    let pointer: u64 = futex_ptr.offset().into();
+    let (table, pointer) = super::futex_wait::futex_table(env, &ctx, futex_ptr.offset().into());
     //Span::current().record("futex_idx", pointer);
 
     let mut woken = false;
     let woken = {
-        let mut guard = state.futexs.lock().unwrap();
+        let mut guard = table.lock();
         if let Some(futex) = guard.futexes.remove(&pointer) {
             for waker in futex.wakers {
                 if let Some(waker) = waker.1 {

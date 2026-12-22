@@ -4,7 +4,7 @@ use wasmer_types::{
     FunctionType, GlobalType, LocalGlobalIndex, LocalMemoryIndex, LocalTableIndex, MemoryIndex,
     MemoryType, ModuleInfo, TableIndex, TableType, TagKind, entity::PrimaryMap,
 };
-use wasmer_vm::{InternalStoreHandle, MemoryError, StoreObjects, VMTag};
+use wasmer_vm::{InternalStoreHandle, MemoryBacking, MemoryError, StoreObjects, VMTag};
 use wasmer_vm::{MemoryStyle, TableStyle};
 use wasmer_vm::{VMConfig, VMGlobal, VMGlobalDefinition, VMMemory, VMTable};
 use wasmer_vm::{VMMemoryDefinition, VMTableDefinition};
@@ -202,12 +202,28 @@ pub trait Tunables {
 /// this one. The later approach is demonstrated in the
 /// tunables-limit-memory example.
 #[derive(Clone, Default)]
-pub struct BaseTunables {}
+pub struct BaseTunables {
+    memory_backing: MemoryBacking,
+}
 
 impl BaseTunables {
     /// Get the default `BaseTunables`.
     pub fn new() -> Self {
-        Self {}
+        Self::default()
+    }
+
+    /// Back the bytes of every memory these tunables create with
+    /// `backing`. [`MemoryBacking::Object`] puts them in a host memory
+    /// object, which `mmap`-style mappings and a copy-on-write fork build
+    /// on; hosts without memory objects fall back to anonymous memory.
+    pub fn with_memory_backing(mut self, backing: MemoryBacking) -> Self {
+        self.memory_backing = backing;
+        self
+    }
+
+    /// The backing these tunables ask for.
+    pub fn memory_backing(&self) -> MemoryBacking {
+        self.memory_backing
     }
 }
 
@@ -228,7 +244,7 @@ impl Tunables for BaseTunables {
         ty: &MemoryType,
         style: &MemoryStyle,
     ) -> Result<VMMemory, MemoryError> {
-        VMMemory::new(ty, style)
+        VMMemory::new_with_backing(ty, style, self.memory_backing)
     }
 
     /// Create a memory owned by the VM given a [`MemoryType`] and a [`MemoryStyle`].
@@ -242,7 +258,14 @@ impl Tunables for BaseTunables {
         style: &MemoryStyle,
         vm_definition_location: NonNull<VMMemoryDefinition>,
     ) -> Result<VMMemory, MemoryError> {
-        unsafe { VMMemory::from_definition(ty, style, vm_definition_location) }
+        unsafe {
+            VMMemory::from_definition_with_backing(
+                ty,
+                style,
+                vm_definition_location,
+                self.memory_backing,
+            )
+        }
     }
 
     /// Create a table owned by the host given a [`TableType`] and a [`TableStyle`].

@@ -371,18 +371,156 @@ impl Mmap {
 
     /// Duplicate in a new memory mapping.
     pub fn copy(&self, size_hint: Option<usize>) -> Result<Self, String> {
+        let mut new = self.reserve_like(size_hint)?;
+        let copy_size = new.accessible_size;
+        copy_gaps(
+            self.as_slice_arbitary(copy_size),
+            new.as_mut_slice_arbitrary(copy_size),
+            &[],
+        );
+        Ok(new)
+    }
+
+    /// A new reservation of the same size, with at least as many accessible
+    /// bytes as this one (or `size_hint`, if larger), all zero.
+    pub(crate) fn reserve_like(&self, size_hint: Option<usize>) -> Result<Self, String> {
         // NOTE: accessible_size != used size as the value is not
         //       automatically updated when the pre-provisioned space is used
         let mut copy_size = self.accessible_size;
         if let Some(size_hint) = size_hint {
             copy_size = usize::max(copy_size, size_hint);
         }
+        Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private, true)
+    }
 
-        let mut new =
-            Self::accessible_reserved(copy_size, self.total_size, None, MmapType::Private, true)?;
-        new.as_mut_slice_arbitrary(copy_size)
-            .copy_from_slice(self.as_slice_arbitary(copy_size));
-        Ok(new)
+    /// Map `len` bytes of `object`, from `object_offset` on, over the bytes
+    /// `start..start + len` of this mapping (`MAP_FIXED`, shared or
+    /// private). With `accessible` false the pages are mapped `PROT_NONE`.
+    /// All offsets and lengths must be host page multiples.
+    #[cfg(unix)]
+    pub(crate) fn map_object_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        object: &crate::mem_object::MemObject,
+        object_offset: usize,
+        sharing: crate::mem_object::Sharing,
+        accessible: bool,
+    ) -> Result<(), String> {
+        self.check_fixed_range(start, len)?;
+        // An object that may shrink (a file) may be mapped past its end, as
+        // `mmap` allows; those pages fault until the file reaches them.
+        if object_offset % region::page::size() != 0
+            || object_offset
+                .checked_add(len)
+                .is_none_or(|end| end > object.len() && !object.may_shrink())
+        {
+            return Err(format!(
+                "the object range {object_offset:#x}+{len:#x} is unaligned or beyond the object"
+            ));
+        }
+        let offset = libc::off_t::try_from(object_offset).map_err(|e| e.to_string())?;
+        let flags = match sharing {
+            crate::mem_object::Sharing::Shared => libc::MAP_SHARED,
+            crate::mem_object::Sharing::Private => libc::MAP_PRIVATE,
+        };
+        // A shared mapping of a file opened read-only can only be read:
+        // writes to it fault (a trap in wasm code, an error in the engine).
+        let read_only = object.read_only() && sharing == crate::mem_object::Sharing::Shared;
+        self.map_fixed(
+            start,
+            len,
+            flags | libc::MAP_FIXED,
+            object.raw_fd(),
+            offset,
+            accessible,
+            read_only,
+        )
+    }
+
+    /// Replace the bytes `start..start + len` with fresh private zero pages.
+    #[cfg(unix)]
+    pub(crate) fn map_anon_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        accessible: bool,
+    ) -> Result<(), String> {
+        self.check_fixed_range(start, len)?;
+        self.map_fixed(
+            start,
+            len,
+            libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED,
+            -1,
+            0,
+            accessible,
+            false,
+        )
+    }
+
+    #[cfg(unix)]
+    fn check_fixed_range(&self, start: usize, len: usize) -> Result<(), String> {
+        let page_size = region::page::size();
+        if start % page_size != 0 || len % page_size != 0 || len == 0 {
+            return Err(format!(
+                "the range {start:#x}+{len:#x} is not aligned to the host page size {page_size:#x}"
+            ));
+        }
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > self.total_size)
+        {
+            return Err("the range is beyond the mapping".to_string());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn map_fixed(
+        &mut self,
+        start: usize,
+        len: usize,
+        flags: libc::c_int,
+        fd: libc::c_int,
+        offset: libc::off_t,
+        accessible: bool,
+        read_only: bool,
+    ) -> Result<(), String> {
+        let want = (self.ptr + start) as *mut libc::c_void;
+        let prot = match (accessible, read_only) {
+            (true, false) => libc::PROT_READ | libc::PROT_WRITE,
+            (true, true) => libc::PROT_READ,
+            (false, _) => libc::PROT_NONE,
+        };
+        let got = unsafe { libc::mmap(want, len, prot, flags, fd, offset) };
+        if got == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        assert_eq!(got, want, "MAP_FIXED returned another address");
+        if fd >= 0 {
+            // Object pages get huge pages where the host allows them for
+            // shmem (shmem_enabled=advise); a hint only.
+            advise_huge_pages(got, len);
+        }
+        Ok(())
+    }
+}
+
+/// Copy `src` into `dst` (same length) except the `(start, len)` ranges in
+/// `skip`, which are sorted and disjoint. Ranges past the end are cut.
+pub(crate) fn copy_gaps(src: &[u8], dst: &mut [u8], skip: &[(usize, usize)]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let end = src.len();
+    let mut at = 0;
+    for &(start, len) in skip {
+        let start = start.min(end);
+        if start > at {
+            dst[at..start].copy_from_slice(&src[at..start]);
+        }
+        at = at.max(start.saturating_add(len).min(end));
+    }
+    if at < end {
+        dst[at..end].copy_from_slice(&src[at..end]);
     }
 }
 

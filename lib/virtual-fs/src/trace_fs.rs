@@ -193,6 +193,11 @@ impl VirtualFile for TraceFile {
         self.file.set_append(on)
     }
 
+    #[cfg(unix)]
+    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        self.file.host_fd()
+    }
+
     #[tracing::instrument(level = "trace", skip(self), fields(path=%self.path.display()), err)]
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         self.file.set_len(new_size)

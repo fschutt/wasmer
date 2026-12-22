@@ -80,6 +80,10 @@ struct State {
     /// this instance.
     file_locks: Arc<FileLockTable>,
 
+    /// System V shared memory: the processes of this control plane share
+    /// its keys, as the processes of one machine do.
+    sysv_shm: Arc<crate::state::sysv_shm::SysvShm>,
+
     /// Mutable state.
     mutable: RwLock<MutableState>,
 }
@@ -101,6 +105,7 @@ impl WasiControlPlane {
                 task_count: Arc::new(AtomicUsize::new(0)),
                 unix_sockets: virtual_net::unix::UnixSocketRegistry::new(),
                 file_locks: Arc::new(FileLockTable::new()),
+                sysv_shm: crate::state::sysv_shm::SysvShm::new(Default::default()),
                 mutable: RwLock::new(MutableState {
                     process_seed: 0,
                     processes: Default::default(),
@@ -131,6 +136,11 @@ impl WasiControlPlane {
     /// The AF_UNIX listeners shared by the processes of this engine.
     pub(crate) fn unix_sockets(&self) -> &Arc<virtual_net::unix::UnixSocketRegistry> {
         &self.state.unix_sockets
+    }
+
+    /// The System V shared memory of this control plane.
+    pub(crate) fn sysv_shm(&self) -> &Arc<crate::state::sysv_shm::SysvShm> {
+        &self.state.sysv_shm
     }
 
     /// Register a new task.
