@@ -329,6 +329,7 @@ impl WasiEnv {
             // credentials are its state's.
             let (pgid, sid) = self.process.group_and_session();
             let mut inner = process.lock();
+            inner.parent = Some(self.process.pid());
             inner.pgid = pgid;
             inner.sid = sid;
             inner.credentials = Some(state.credentials.clone());
