@@ -115,9 +115,8 @@ static int run(int sig, const char *how, const char *mode) {
   for (int tries = 0; tries < 100; tries++) {
     kill(pid, sig);
     nap_ms(50);
-    if (tries == 6 && write(in[1], "x", 1) != 1) {
-      printf("%s %s: write to the child failed\n", how, mode);
-    }
+    // a child that is ready before has no reader any more: its status tells
+    if (tries == 6) (void)!write(in[1], "x", 1);
     if (waitpid(pid, &st, WNOHANG) == pid) {
       close(in[1]);
       if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
@@ -142,6 +141,7 @@ int main(int argc, char **argv) {
   }
   if (argc >= 5 && !strcmp(argv[1], "child")) return child(atoi(argv[2]), argv[3], argv[4]);
 
+  signal(SIGPIPE, SIG_IGN);
   // Out of range flags and a handler for SIGKILL are refused.
   int fails = 0;
   if (wx_sigaction(SIGUSR1, 4) != 28 /* EINVAL */) {
