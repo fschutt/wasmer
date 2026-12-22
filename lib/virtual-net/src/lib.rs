@@ -17,6 +17,8 @@ pub mod tcp_pair;
 #[cfg(test)]
 mod tests;
 pub mod unix;
+#[cfg(feature = "host-net")]
+pub mod via;
 
 #[cfg(feature = "remote")]
 pub use client::{RemoteNetworkingClient, RemoteNetworkingClientDriver};
