@@ -55,6 +55,12 @@ impl SigactionTable {
         !self.reported || self.handler & Self::bit(sig) != 0
     }
 
+    /// Whether the libc said that a function handles `sig`. One that says nothing
+    /// may take the default action itself.
+    pub fn is_known_to_handle(&self, sig: Signal) -> bool {
+        self.reported && self.has_handler(sig)
+    }
+
     /// Whether the handler of `sig` has SA_RESTART.
     pub fn restarts(&self, sig: Signal) -> bool {
         !self.reported || self.restart & Self::bit(sig) != 0
