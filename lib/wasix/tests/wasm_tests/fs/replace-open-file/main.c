@@ -70,6 +70,19 @@ int main(void) {
     if (unlink("g/f")) bad++, printf("unlink g/f: %s\n", strerror(errno));
     close(fd);
     if (rmdir("g")) bad++, printf("rmdir g: %s\n", strerror(errno));
+    // links go along with their folder
+    struct stat st;
+    mkdir("h", 0755);
+    mkdir("h/k", 0755);
+    put("h/t", "t");
+    if (symlink("t", "h/l") || symlink("../t", "h/k/m")) bad++, printf("symlink: %s\n", strerror(errno));
+    name_holds("h/k/m", "t");
+    rename("h", "i");
+    name_holds("i/l", "t");
+    name_holds("i/k/m", "t");
+    if (lstat("i/l", &st) || !S_ISLNK(st.st_mode)) bad++, printf("i/l is no link\n");
+    if (unlink("i/l") || unlink("i/k/m") || rmdir("i/k") || unlink("i/t") || rmdir("i"))
+      bad++, printf("clearing i: %s\n", strerror(errno));
     // two threads and one name
     int stop = 0;
     pthread_t thread;

@@ -230,6 +230,9 @@ pub fn path_rename_internal(
                     let source_dir_path = path.clone();
                     drop(guard);
                     rename_inode_tree(&source_entry, &source_dir_path, &target_guest_path);
+                    state
+                        .fs
+                        .move_ephemeral_symlinks_below(&source_dir_path, &target_guest_path);
                 }
             }
             Kind::Symlink {
@@ -318,6 +321,20 @@ fn rename_inode_tree(inode: &InodeGuard, source_dir_path: &Path, target_dir_path
             *path = adjust_path(path, source_dir_path, target_dir_path);
             children = entries.values().cloned().collect::<Vec<_>>();
         }
+        Kind::Symlink {
+            path_to_symlink, ..
+        } => {
+            // A link keeps the place where it lies, without the root in front.
+            let place = adjust_path(
+                &Path::new("/").join(&*path_to_symlink),
+                source_dir_path,
+                target_dir_path,
+            );
+            *path_to_symlink = crate::fs::PosixPath::from_path(&place)
+                .strip_root_prefix()
+                .into_path_buf();
+            return;
+        }
         _ => return,
     }
     drop(guard);
@@ -327,7 +344,7 @@ fn rename_inode_tree(inode: &InodeGuard, source_dir_path: &Path, target_dir_path
     }
 }
 
-fn adjust_path(path: &Path, source_dir_path: &Path, target_dir_path: &Path) -> PathBuf {
+pub(crate) fn adjust_path(path: &Path, source_dir_path: &Path, target_dir_path: &Path) -> PathBuf {
     let path = crate::fs::PosixPath::from_path(path);
     let source_dir_path = crate::fs::PosixPath::from_path(source_dir_path);
     let Some(relative_path) = path.strip_prefix(&source_dir_path) else {
