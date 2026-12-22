@@ -53,6 +53,17 @@ pub(crate) fn path_create_directory_internal(
     fd: WasiFd,
     path: &str,
 ) -> Result<(), Errno> {
+    path_create_directory_internal_mode(ctx, fd, path, None)
+}
+
+/// [`path_create_directory_internal`], giving the new directory the
+/// permission bits `mode` when given (`path_create_directory2`).
+pub(crate) fn path_create_directory_internal_mode(
+    ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+    fd: WasiFd,
+    path: &str,
+    mode: Option<u32>,
+) -> Result<(), Errno> {
     let env = ctx.data();
     let (memory, state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
     let working_dir = state.fs.get_fd(fd)?;
@@ -96,7 +107,7 @@ pub(crate) fn path_create_directory_internal(
                 return Err(Errno::Exist);
             }
 
-            state.fs_create_dir(&new_dir_path)?;
+            state.fs_create_dir_mode(&new_dir_path, mode)?;
 
             let kind = Kind::Dir {
                 parent: parent_inode.downgrade(),

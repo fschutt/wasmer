@@ -72,6 +72,8 @@ pub struct WasiEnvBuilder {
     pub(super) exe_path: Option<String>,
     pub(super) engine: Option<Engine>,
     pub(super) runtime: Option<Arc<dyn crate::Runtime + Send + Sync + 'static>>,
+    /// The user and group id the instance runs as (`uid`, `gid`).
+    pub(super) identity: Option<(u32, u32)>,
     pub(super) tty: Option<Arc<dyn TtyBridge + Send + Sync + 'static>>,
     pub(super) current_dir: Option<PathBuf>,
 
@@ -723,6 +725,20 @@ impl WasiEnvBuilder {
         self.current_dir.clone()
     }
 
+    /// Runs the instance as `uid`:`gid`: what `getuid` and friends answer, and
+    /// the owner its files show. The default is
+    /// [`DEFAULT_UID`](crate::state::DEFAULT_UID):[`DEFAULT_GID`](crate::state::DEFAULT_GID);
+    /// 0 (root) only when asked for.
+    pub fn set_identity(&mut self, uid: u32, gid: u32) {
+        self.identity = Some((uid, gid));
+    }
+
+    /// See [`Self::set_identity`].
+    pub fn identity(mut self, uid: u32, gid: u32) -> Self {
+        self.set_identity(uid, gid);
+        self
+    }
+
     pub fn set_current_dir(&mut self, dir: impl Into<PathBuf>) {
         self.current_dir = Some(dir.into());
     }
@@ -1034,6 +1050,9 @@ impl WasiEnvBuilder {
             wasi_fs.has_unioned.lock().unwrap().insert(id.clone());
         }
 
+        let instance_ids = self
+            .identity
+            .unwrap_or((crate::state::DEFAULT_UID, crate::state::DEFAULT_GID));
         let state = WasiState {
             fs: wasi_fs,
             secret: rand::rng().random::<[u8; 32]>(),
@@ -1046,6 +1065,11 @@ impl WasiEnvBuilder {
             signals: std::sync::Mutex::new(self.signals.iter().map(|s| (s.sig, s.disp)).collect()),
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
             sigactions: Default::default(),
+            credentials: std::sync::Mutex::new(crate::state::credentials_for(
+                instance_ids.0,
+                instance_ids.1,
+            )),
+            instance_ids,
         };
 
         let runtime = self.runtime.unwrap_or_else(|| {

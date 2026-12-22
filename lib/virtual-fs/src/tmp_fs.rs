@@ -45,6 +45,18 @@ impl FileSystem for TmpFileSystem {
         self.fs.readlink(path)
     }
 
+    fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        self.fs.set_mode(path, mode)
+    }
+
+    fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
+        self.fs.set_owner(path, uid, gid)
+    }
+
+    fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
+        self.fs.create_dir_mode(path, mode)
+    }
+
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
         self.fs.read_dir(path)
     }
