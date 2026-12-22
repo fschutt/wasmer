@@ -48,6 +48,12 @@ int main(void) {
   check("rmdir", !rmdir("/b/dir"));
   check("mkdir again", !mkdir("/a/dir", 0755));
   check("rmdir again", !rmdir("/a/dir"));
+  // a folder that /b has not named yet, and one that /a has seen full
+  check("mkdir for the other", !mkdir("/a/new", 0755) && !rmdir("/b/new"));
+  mkdir("/a/dir", 0755);
+  put("/a/dir/x", 0);
+  check("rmdir of a full one", rmdir("/b/dir") == -1 && errno == ENOTEMPTY);
+  check("empty it", !unlink("/b/dir/x") && !rmdir("/a/dir"));
   // what another program makes longer or changes
   put("/a/data", 0);
   fd = open("/a/data", O_RDWR);
