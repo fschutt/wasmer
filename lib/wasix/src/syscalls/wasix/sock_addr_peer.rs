@@ -22,8 +22,18 @@ pub fn sock_addr_peer<M: MemorySize>(
         &mut ctx,
         sock,
         Rights::empty(),
-        |socket, _| socket.addr_peer()
+        |socket, _| if socket.is_unix() {
+            Ok(None)
+        } else {
+            socket.addr_peer().map(Some)
+        }
     ));
+    let Some(addr) = addr else {
+        // AF_UNIX: the family only; the name comes from the *_path call.
+        let memory = unsafe { ctx.data().memory_view(&ctx) };
+        wasi_try!(crate::net::write_unix_family(&memory, ro_addr));
+        return Errno::Success;
+    };
     Span::current().record("addr", format!("{addr:?}"));
 
     let env = ctx.data();

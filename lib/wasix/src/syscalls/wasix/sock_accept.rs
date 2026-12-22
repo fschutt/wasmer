@@ -85,12 +85,21 @@ pub fn sock_accept_v2<M: MemorySize>(
     let env = ctx.data();
     let (memory, state, _) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
     wasi_try_mem_ok!(ro_fd.write(&memory, fd));
-    wasi_try_ok!(crate::net::write_ip_port(
-        &memory,
-        ro_addr,
-        peer_addr.ip(),
-        peer_addr.port()
-    ));
+    let is_unix = wasi_try_ok!(__sock_actor(&mut ctx, fd, Rights::empty(), |s, _| Ok(
+        s.is_unix()
+    )));
+    let env = ctx.data();
+    let memory = unsafe { env.memory_view(&ctx) };
+    if is_unix {
+        wasi_try_ok!(crate::net::write_unix_family(&memory, ro_addr));
+    } else {
+        wasi_try_ok!(crate::net::write_ip_port(
+            &memory,
+            ro_addr,
+            peer_addr.ip(),
+            peer_addr.port()
+        ));
+    }
 
     Ok(Errno::Success)
 }
@@ -122,7 +131,7 @@ pub(crate) fn sock_accept_internal(
     let inodes = &state.inodes;
 
     let tasks = env.tasks().clone();
-    let (child, local_addr, peer_addr, fd_flags) = wasi_try_ok_ok!(__sock_asyncify_until_signal(
+    let (child, local_addr, peer_addr, fd_flags, unix) = wasi_try_ok_ok!(__sock_asyncify_until_signal(
         env,
         sock,
         Rights::SOCK_ACCEPT,
@@ -136,20 +145,35 @@ pub(crate) fn sock_accept_internal(
                 .ok()
                 .flatten()
                 .unwrap_or(Duration::from_secs(30));
-            let local_addr = socket.addr_local()?;
+            let unix = socket.unix_names();
+            let local_addr = if unix.is_some() {
+                virtual_net::unix::UNIX_PLACEHOLDER_ADDR
+            } else {
+                socket.addr_local()?
+            };
             socket
                 .accept(tasks.deref(), nonblocking, Some(timeout))
                 .await
-                .map(|a| (a.0, local_addr, a.1, fd_flags))
+                .map(|a| (a.0, local_addr, a.1, fd_flags, unix))
         },
     ));
 
     let kind = Kind::Socket {
-        socket: InodeSocket::new(InodeSocketKind::TcpStream {
-            socket: child,
-            write_timeout: None,
-            read_timeout: None,
-        }),
+        socket: match unix {
+            // An accepted AF_UNIX socket has the listener's name and an unnamed peer.
+            Some(names) => InodeSocket::unix_stream(
+                child,
+                crate::net::socket::UnixNames {
+                    local: names.local,
+                    peer: None,
+                },
+            ),
+            None => InodeSocket::new(InodeSocketKind::TcpStream {
+                socket: child,
+                write_timeout: None,
+                read_timeout: None,
+            }),
+        },
     };
     let inode = state
         .fs
