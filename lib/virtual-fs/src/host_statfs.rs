@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use crate::fs_stats::{DEFAULT_NAMEMAX, FsStats, flags, fs_type};
+use crate::fs_stats::{DEFAULT_NAMEMAX, FsStats, flags};
 
 /// Statistics of the host file system that holds `path`.
 pub fn host_statfs(path: &Path) -> io::Result<FsStats> {
@@ -110,6 +110,7 @@ mod imp {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 mod imp {
     use super::*;
+    use crate::fs_stats::fs_type;
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::MetadataExt;
@@ -194,6 +195,7 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use crate::fs_stats::fs_type;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use windows_sys::Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumeInformationW, GetVolumePathNameW,
@@ -307,7 +309,7 @@ mod tests {
     fn the_type_matches_the_host_statfs_magic() {
         // /proc is procfs on every Linux host.
         let s = host_statfs(Path::new("/proc")).unwrap();
-        assert_eq!(s.fs_type, fs_type::PROC);
+        assert_eq!(s.fs_type, crate::fs_stats::fs_type::PROC);
     }
 
     #[test]
