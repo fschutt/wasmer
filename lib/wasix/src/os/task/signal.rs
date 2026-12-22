@@ -140,6 +140,8 @@ pub fn default_action_terminates(sig: Signal) -> bool {
     )
 }
 
+/// An interval timer of a process (`proc_raise_interval`, which `setitimer`
+/// calls). A host task sleeps for `interval` and raises `signal`.
 #[derive(Debug)]
 pub struct WasiSignalInterval {
     /// Signal that will be raised
@@ -148,8 +150,29 @@ pub struct WasiSignalInterval {
     pub interval: Duration,
     /// Flag that indicates if the signal should repeat
     pub repeat: bool,
-    /// Last time that a signal was triggered
-    pub last_signal: u128,
+    /// Which setting of the timer this is. A task that wakes for a timer
+    /// that was set again meanwhile does not raise the signal.
+    pub generation: u64,
+    /// The host task waits on the other end. Dropping this (the timer is set
+    /// again, stopped, or its process ends) ends the task at once.
+    pub stop: tokio::sync::oneshot::Sender<()>,
+}
+
+/// The shortest interval a timer runs at: a shorter one is raised to it, so
+/// that a guest cannot make the host raise signals in a busy loop.
+pub const MIN_SIGNAL_INTERVAL: Duration = Duration::from_micros(100);
+
+/// Tick `n` of a timer that started at `start` is due at `start + n *
+/// interval`, so the wake latency does not add up. Returns the tick after
+/// `fired`, or, if the timer fell behind by more than one period at `now`,
+/// the first tick still ahead: missed ticks are skipped, not fired in a
+/// burst. Times are in nanoseconds; `interval` is not 0.
+pub(crate) fn next_signal_tick(start: u128, interval: u128, fired: u128, now: u128) -> u128 {
+    let next = fired + 1;
+    if start + next * interval > now {
+        return next;
+    }
+    (now - start) / interval + 1
 }
 
 pub fn default_signal_handler() -> Arc<DynSignalHandlerAbi> {

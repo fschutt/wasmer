@@ -341,7 +341,11 @@ where
         return Err(WasiError::Exit(exit_code));
     }
 
-    // This poller will process any signals when the main working function is idle
+    // This poller processes signals while the work is idle. A signal does not
+    // end the call (SA_RESTART-like, as AsyncifyPoller): a handler runs and
+    // the call keeps waiting, a signal without a handler gets its default
+    // action, which either ignores it or ends the process. The work is only
+    // dropped when the process ends.
     struct SignalPoller<'a, 'b, Fut, T>
     where
         Fut: Future<Output = Result<T, Errno>>,
@@ -355,15 +359,35 @@ where
     {
         type Output = Result<Fut::Output, WasiError>;
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            // A few rounds catch the signals that arrive while a handler
+            // runs. Signals that stay queued (a pending rewind) wait for the
+            // next syscall; a new signal or the work wakes this poller.
+            const SIGNAL_ROUNDS: usize = 4;
+
             if let Poll::Ready(res) = Pin::new(&mut self.pinned_work).poll(cx) {
                 return Poll::Ready(Ok(res));
             }
-            if let Some(signals) = self.ctx.data().thread.pop_signals_or_subscribe(cx.waker()) {
-                if let Err(err) = WasiEnv::process_signals_internal(self.ctx, signals) {
+            for _ in 0..SIGNAL_ROUNDS {
+                // Subscribes only when the queue is empty, so no signal is missed
+                if !self.ctx.data().thread.has_signals_or_subscribe(cx.waker()) {
+                    return Poll::Pending;
+                }
+                match WasiEnv::process_signals_and_exit(self.ctx) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        return Poll::Ready(Err(WasiError::Exit(ExitCode::from(err))));
+                    }
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
+                if let Some(exit_code) = self.ctx.data().should_exit() {
+                    return Poll::Ready(Err(WasiError::Exit(exit_code)));
+                }
+                // Sigwakeup asks for pending dynamic-linking operations
+                if let Err(err) = WasiEnv::do_pending_link_operations(self.ctx, false) {
                     return Poll::Ready(Err(err));
                 }
-                return Poll::Ready(Ok(Err(Errno::Intr)));
             }
+            self.ctx.data().thread.signals_subscribe(cx.waker());
             Poll::Pending
         }
     }

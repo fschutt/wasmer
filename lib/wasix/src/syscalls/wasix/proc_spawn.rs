@@ -1,4 +1,5 @@
 use virtual_fs::Pipe;
+use virtual_mio::block_on;
 use wasmer_wasix_types::wasi::ProcessHandles;
 
 use super::*;
@@ -251,15 +252,12 @@ pub fn proc_spawn_internal(
             if !err.is_not_found() {
                 error!("builtin failed - {}", err);
             }
-            // Now we actually spawn the process
+            // Now we actually spawn the process. The spawn runs to its end,
+            // as in proc_spawn3: dropped halfway, it would leave a child that
+            // never starts. Signals wait for the next syscall.
             let child_work = bin_factory.spawn(name, None, builder.take().unwrap());
-
-            match __asyncify(&mut ctx, None, async move { Ok(child_work.await) })?
-                .map_err(|err| Errno::Unknown)
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => return Ok(Err(conv_spawn_err_to_errno(&err))),
-                Err(err) => return Ok(Err(err)),
+            if let Err(err) = block_on(child_work) {
+                return Ok(Err(conv_spawn_err_to_errno(&err)));
             }
         }
     }
