@@ -111,8 +111,12 @@ impl NotificationInner {
         state.counter = 0;
     }
 
-    pub fn set_interest_handler(&self, handler: Box<dyn InterestHandler>) {
+    /// The handler hears at once of a count that is there already.
+    pub fn set_interest_handler(&self, mut handler: Box<dyn InterestHandler>) {
         let mut state = self.state.lock().unwrap();
+        if state.counter > 0 {
+            handler.push_interest(InterestType::Readable);
+        }
         state.interest_handler.replace(handler);
     }
 
