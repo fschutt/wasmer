@@ -6,7 +6,7 @@
 //! The halves are the same [`TcpSocketHalf`] the loopback network uses, so
 //! reads, writes, polling and accept behave as for any other stream socket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
@@ -25,7 +25,17 @@ pub const UNIX_PATH_MAX: usize = 107;
 #[derive(Debug, Default)]
 struct RegistryState {
     next_id: u64,
-    listeners: HashMap<Vec<u8>, (u64, LoopbackTcpListener)>,
+    listeners: HashMap<Vec<u8>, Listener>,
+    /// The abstract names that a socket is bound to.
+    bound: HashSet<Vec<u8>>,
+}
+
+#[derive(Debug)]
+struct Listener {
+    id: u64,
+    /// The name as the program gave it to `bind`.
+    shown: Vec<u8>,
+    inner: LoopbackTcpListener,
 }
 
 /// The listening AF_UNIX sockets of one engine, by name.
@@ -39,8 +49,26 @@ impl UnixSocketRegistry {
         Arc::new(Self::default())
     }
 
-    /// Listens on `name`. Fails with `AddressInUse` while another listener holds it.
-    pub fn listen(self: &Arc<Self>, name: Vec<u8>) -> Result<UnixListener, NetworkError> {
+    /// Takes an abstract `name` for a socket that is bound to it, until the
+    /// claim goes. (A path is taken by its node in the file system.)
+    pub fn claim(self: &Arc<Self>, name: &[u8]) -> Result<NameClaim, NetworkError> {
+        let mut state = self.state.lock().unwrap();
+        if !state.bound.insert(name.to_vec()) {
+            return Err(NetworkError::AddressInUse);
+        }
+        Ok(NameClaim {
+            registry: Arc::downgrade(self),
+            name: name.to_vec(),
+        })
+    }
+
+    /// Listens on `name`, which the program wrote as `shown`. Fails with
+    /// `AddressInUse` while another listener holds it.
+    pub fn listen(
+        self: &Arc<Self>,
+        name: Vec<u8>,
+        shown: Vec<u8>,
+    ) -> Result<UnixListener, NetworkError> {
         let mut state = self.state.lock().unwrap();
         if state.listeners.contains_key(&name) {
             return Err(NetworkError::AddressInUse);
@@ -48,7 +76,14 @@ impl UnixSocketRegistry {
         state.next_id += 1;
         let id = state.next_id;
         let inner = LoopbackTcpListener::new(UNIX_PLACEHOLDER_ADDR, 64);
-        state.listeners.insert(name.clone(), (id, inner.clone()));
+        state.listeners.insert(
+            name.clone(),
+            Listener {
+                id,
+                shown,
+                inner: inner.clone(),
+            },
+        );
         Ok(UnixListener {
             registry: Arc::downgrade(self),
             name,
@@ -57,15 +92,16 @@ impl UnixSocketRegistry {
         })
     }
 
-    /// Connects to the listener on `name`. Fails with `ConnectionRefused` when
-    /// nothing listens there.
-    pub fn connect(&self, name: &[u8]) -> Result<TcpSocketHalf, NetworkError> {
+    /// Connects to the listener on `name`, and gives the name as the listener
+    /// was given it. Fails with `ConnectionRefused` when nothing listens there.
+    pub fn connect(&self, name: &[u8]) -> Result<(TcpSocketHalf, Vec<u8>), NetworkError> {
         let state = self.state.lock().unwrap();
-        let (_, listener) = state
+        let listener = state
             .listeners
             .get(name)
             .ok_or(NetworkError::ConnectionRefused)?;
-        Ok(listener.connect_to(UNIX_PLACEHOLDER_ADDR))
+        let socket = listener.inner.connect_to(UNIX_PLACEHOLDER_ADDR);
+        Ok((socket, listener.shown.clone()))
     }
 
     /// Whether a listener holds `name`.
@@ -75,8 +111,23 @@ impl UnixSocketRegistry {
 
     fn release(&self, name: &[u8], id: u64) {
         let mut state = self.state.lock().unwrap();
-        if state.listeners.get(name).map(|(i, _)| *i) == Some(id) {
+        if state.listeners.get(name).map(|listener| listener.id) == Some(id) {
             state.listeners.remove(name);
+        }
+    }
+}
+
+/// An abstract name that a socket is bound to. Dropping it frees the name.
+#[derive(Debug)]
+pub struct NameClaim {
+    registry: Weak<UnixSocketRegistry>,
+    name: Vec<u8>,
+}
+
+impl Drop for NameClaim {
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.state.lock().unwrap().bound.remove(&self.name);
         }
     }
 }
@@ -151,15 +202,28 @@ mod tests {
     #[test]
     fn a_name_has_one_listener_until_it_closes() {
         let reg = UnixSocketRegistry::new();
-        let l = reg.listen(b"/run/a.sock".to_vec()).unwrap();
+        let l = reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec()).unwrap();
         assert!(matches!(
-            reg.listen(b"/run/a.sock".to_vec()),
+            reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec()),
             Err(NetworkError::AddressInUse)
         ));
         assert!(reg.is_listening(b"/run/a.sock"));
         drop(l);
         assert!(!reg.is_listening(b"/run/a.sock"));
-        reg.listen(b"/run/a.sock".to_vec()).unwrap();
+        reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec()).unwrap();
+    }
+
+    #[test]
+    fn an_abstract_name_belongs_to_one_socket_until_it_closes() {
+        let reg = UnixSocketRegistry::new();
+        let bound = reg.claim(b"\0a").unwrap();
+        assert!(matches!(
+            reg.claim(b"\0a"),
+            Err(NetworkError::AddressInUse)
+        ));
+        reg.claim(b"\0b").unwrap();
+        drop(bound);
+        reg.claim(b"\0a").unwrap();
     }
 
     #[test]
@@ -174,8 +238,9 @@ mod tests {
     #[test]
     fn a_connection_is_accepted_and_carries_bytes_both_ways() {
         let reg = UnixSocketRegistry::new();
-        let mut l = reg.listen(b"\0abstract".to_vec()).unwrap();
-        let mut client = reg.connect(b"\0abstract").unwrap();
+        let mut l = reg.listen(b"\0abstract".to_vec(), b"\0abstract".to_vec()).unwrap();
+        let (mut client, name) = reg.connect(b"\0abstract").unwrap();
+        assert_eq!(name, b"\0abstract");
         let (mut server, _) = l.try_accept().unwrap();
         assert_eq!(client.try_send(b"ping").unwrap(), 4);
         let mut buf = [std::mem::MaybeUninit::new(0u8); 8];
