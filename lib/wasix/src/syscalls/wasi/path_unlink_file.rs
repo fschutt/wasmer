@@ -107,8 +107,8 @@ pub(crate) fn path_unlink_file_internal(
             }
             return Ok(state.fs.remove_symlink_file(host_adjusted_path.as_path()));
         };
-        // TODO: make this a debug assert in the future
-        assert!(inode.ino() == removed_inode.ino());
+        // Another program may have put a new file here since the look at the path:
+        // then that one goes, as with unlink(2).
         debug_assert!(inode.stat.read().unwrap().st_nlink > 0);
         removed_inode
     };
@@ -122,21 +122,12 @@ pub(crate) fn path_unlink_file_internal(
         {
             let mut guard = removed_inode.read();
             match guard.deref() {
-                Kind::File { handle, path, .. } => {
-                    // An open file is deleted through its handle, a closed one by its path
-                    let removed = match handle {
-                        Some(handle) => {
-                            let removed = handle.write().unwrap().unlink();
-                            drop(guard);
-                            removed.map_err(fs_error_into_wasi_err)
-                        }
-                        None => {
-                            let path = path.clone();
-                            drop(guard);
-                            state.fs_remove_file(path)
-                        }
-                    };
-                    if let Err(err) = removed {
+                Kind::File { path, .. } => {
+                    // By the path it has now, also when it is open: the handle knows
+                    // the one it was opened by, and another file may have that name.
+                    let path = path.clone();
+                    drop(guard);
+                    if let Err(err) = state.fs_remove_file(path) {
                         // nothing was deleted: the name and the link count come back
                         removed_inode.stat.write().unwrap().st_nlink += 1;
                         if let Kind::Dir { entries, .. } = parent_inode.write().deref_mut() {

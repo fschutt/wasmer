@@ -72,10 +72,6 @@ pub fn path_rename_internal(
         source_path,
         true
     ));
-    // Create the destination inode if the file exists.
-    let _ = state
-        .fs
-        .get_inode_at_path(inodes, target_fd, target_path, true);
     let (source_parent_inode, source_owner, source_entry_name) = wasi_try_ok!(
         state
             .fs
@@ -120,18 +116,12 @@ pub fn path_rename_internal(
             }
         }
     };
-    let mut need_create = true;
     let target_guest_path = {
         let guard = target_parent_inode.read();
         match guard.deref() {
-            Kind::Dir { entries, path, .. } => {
-                if entries.contains_key(&target_entry_name) {
-                    need_create = false;
-                }
-                crate::fs::PosixPath::from_path(path)
-                    .join(&crate::fs::PosixPath::new(&target_entry_name))
-                    .into_path_buf()
-            }
+            Kind::Dir { path, .. } => crate::fs::PosixPath::from_path(path)
+                .join(&crate::fs::PosixPath::new(&target_entry_name))
+                .into_path_buf(),
             Kind::Root { .. } => return Ok(Errno::Notcapable),
             Kind::Socket { .. }
             | Kind::PipeTx { .. }
@@ -293,26 +283,16 @@ pub fn path_rename_internal(
         }
     }
 
-    let source_size = source_entry.stat.read().unwrap().st_size;
-
-    if need_create {
-        let mut guard = target_parent_inode.write();
-        if let Kind::Dir { entries, .. } = guard.deref_mut() {
-            let result = entries.insert(target_entry_name.clone(), source_entry);
-            assert!(
-                result.is_none(),
-                "fatal error: race condition on filesystem detected or internal logic error"
-            );
-        }
+    // Somebody may have looked the old name up while the file system moved the file.
+    if let Kind::Dir { entries, .. } = source_parent_inode.write().deref_mut() {
+        entries.remove(&source_entry_name);
     }
-
-    // The target entry is created, one way or the other
-    let target_inode = state
-        .fs
-        .get_inode_at_path(inodes, target_fd, target_path, true)
-        .expect("Expected target inode to exist, and it's too late to safely fail");
-    *target_inode.name.write().unwrap() = target_entry_name.into();
-    target_inode.stat.write().unwrap().st_size = source_size;
+    // The moved file takes the name from whatever had it. A program that has the
+    // replaced file open keeps that one, and everybody else opens the new one.
+    *source_entry.name.write().unwrap() = target_entry_name.clone().into();
+    if let Kind::Dir { entries, .. } = target_parent_inode.write().deref_mut() {
+        entries.insert(target_entry_name, source_entry);
+    }
 
     // If the rename replaced an existing destination entry, clear any stale
     // ephemeral symlink mapping for that path.
