@@ -67,6 +67,9 @@ pub(crate) fn path_filestat_get_internal(
     flags: LookupFlags,
     path_string: &str,
 ) -> Result<Filestat, Errno> {
+    if let Some(named) = state.fs.fd_named_by(fd, path_string) {
+        return stat_of_fd(state, named).map_err(no_such_fd);
+    }
     let root_dir = state.fs.get_dir_fd(fd)?;
     let (file_inode, owner) = state.fs.get_owned_inode_at_path_from_inode(
         inodes,
@@ -88,6 +91,14 @@ pub(crate) fn path_filestat_get_internal(
     };
     stat.st_ino = st_ino;
     Ok(stat)
+}
+
+/// `/dev/fd/9` of a descriptor that is not open is a path that does not exist.
+pub(crate) fn no_such_fd(err: Errno) -> Errno {
+    match err {
+        Errno::Badf => Errno::Noent,
+        err => err,
+    }
 }
 
 /// ### `path_filestat_get_old()`

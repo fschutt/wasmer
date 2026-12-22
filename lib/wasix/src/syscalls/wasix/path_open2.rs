@@ -285,6 +285,36 @@ fn path_open_internal_with_symlink_depth(
 
     let state = env.state.deref();
     let inodes = &state.inodes;
+
+    // `/dev/fd/3` and its like name an open file of this program. As on Linux it
+    // is opened anew, with an offset and a mode of its own.
+    if let Some(source) = state.fs.fd_named_by(dirfd, path) {
+        if o_flags.contains(Oflags::CREATE) && o_flags.contains(Oflags::EXCL) {
+            return Ok(Err(Errno::Exist));
+        }
+        let Ok(entry) = state.fs.get_fd(source) else {
+            return Ok(Err(Errno::Noent));
+        };
+        return match state.fs.path_of_open_file(inodes, &entry) {
+            Some(file) if symlink_depth < MAX_SYMLINKS => path_open_internal_with_symlink_depth(
+                env,
+                VIRTUAL_ROOT_FD,
+                dirflags,
+                &file,
+                o_flags,
+                fs_rights_base,
+                fs_rights_inheriting,
+                fs_flags,
+                fd_flags,
+                with_fd,
+                create_mode,
+                symlink_depth + 1,
+            ),
+            _ if o_flags.contains(Oflags::DIRECTORY) => Ok(Err(Errno::Notdir)),
+            _ => Ok(state.fs.open_fd_again(source, fs_flags, fd_flags, with_fd)),
+        };
+    }
+
     let follow_symlinks = dirflags & __WASI_LOOKUP_SYMLINK_FOLLOW != 0;
     let effective_dirfd = if path.starts_with('/') {
         VIRTUAL_ROOT_FD
