@@ -176,7 +176,12 @@ pub(super) fn proc_join_internal<M: MemorySize + 'static>(
     // Only a child can be waited for. It stays one until its end is told:
     // another thread may wait for it too, and a signal may end this wait.
     let parent = ctx.data().process.clone();
-    let child = parent.lock().children.iter().find(|c| c.pid == pid).cloned();
+    let child = parent
+        .lock()
+        .children
+        .iter()
+        .find(|c| c.pid == pid)
+        .cloned();
     let Some(child) = child else {
         trace!(ret_id = pid.raw(), "not a child");
         return ret_result(ctx, JoinStatusResult::Err(Errno::Child));
