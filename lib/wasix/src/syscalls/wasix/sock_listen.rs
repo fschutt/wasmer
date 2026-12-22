@@ -47,11 +47,17 @@ pub(crate) fn sock_listen_internal(
     let env = ctx.data();
     let net = env.net().clone();
     let tasks = ctx.data().tasks().clone();
+    let unix = env.control_plane.unix_sockets().clone();
     wasi_try_ok_ok!(__sock_upgrade(
         ctx,
         sock,
         Rights::SOCK_LISTEN,
-        |socket, _| async move { socket.listen(tasks.deref(), net.deref(), backlog).await }
+        |socket, _| async move {
+            if socket.is_unix() {
+                return socket.unix_listen(&unix);
+            }
+            socket.listen(tasks.deref(), net.deref(), backlog).await
+        }
     ));
 
     Ok(Ok(()))
