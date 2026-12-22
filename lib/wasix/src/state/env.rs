@@ -249,6 +249,11 @@ pub struct WasiEnv {
     ///
     /// It belongs to the call in flight on this store, so it is never cloned.
     pub(crate) on_called: Option<OnCalledHandler>,
+
+    /// Set once exec has started another program in the place of this one:
+    /// what is left here waits for the end of the process. The signals of the
+    /// thread belong to the new program. It is false in every clone.
+    pub(crate) replaced_by_exec: bool,
 }
 
 impl std::fmt::Debug for WasiEnv {
@@ -281,6 +286,7 @@ impl Clone for WasiEnv {
             disable_fs_cleanup: self.disable_fs_cleanup,
             context_switching_environment: None,
             on_called: None,
+            replaced_by_exec: false,
         }
     }
 }
@@ -331,6 +337,7 @@ impl WasiEnv {
             disable_fs_cleanup: self.disable_fs_cleanup,
             context_switching_environment: None,
             on_called: None,
+            replaced_by_exec: false,
         };
         Ok((new_env, handle))
     }
@@ -491,6 +498,7 @@ impl WasiEnv {
             disable_fs_cleanup: false,
             context_switching_environment: None,
             on_called: None,
+            replaced_by_exec: false,
         };
         env.owned_handles.push(thread);
 
@@ -746,9 +754,16 @@ impl WasiEnv {
 
     /// Processes any signals that are batched up or any forced exit codes
     pub fn process_signals_and_exit(ctx: &mut FunctionEnvMut<'_, Self>) -> WasiResult<bool> {
+        let env = ctx.data();
+        if env.replaced_by_exec {
+            return match env.should_exit() {
+                Some(forced_exit) => Err(WasiError::Exit(forced_exit)),
+                None => Ok(Ok(false)),
+            };
+        }
+
         // If a signal handler has never been set then we need to handle signals
         // differently
-        let env = ctx.data();
         let env_inner = env
             .try_inner()
             .ok_or_else(|| WasiError::Exit(Errno::Fault.into()))?;
