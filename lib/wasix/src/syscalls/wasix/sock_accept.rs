@@ -165,7 +165,7 @@ pub(crate) fn sock_accept_internal(
                 child,
                 crate::net::socket::UnixNames {
                     local: names.local,
-                    peer: None,
+                    ..Default::default()
                 },
             ),
             None => InodeSocket::new(InodeSocketKind::TcpStream {
