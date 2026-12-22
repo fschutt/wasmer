@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicUsize;
 
-use virtual_fs::Pipe;
+use virtual_fs::{PIPE_CAPACITY, Pipe};
 
 use super::*;
 use crate::syscalls::*;
@@ -56,7 +56,7 @@ pub fn fd_pipe_internal(
 ) -> Result<(WasiFd, WasiFd), Errno> {
     let env = ctx.data();
     let (memory, state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-    let (tx, rx) = Pipe::new().split();
+    let (tx, rx) = Pipe::with_capacity(PIPE_CAPACITY).split();
 
     // FIXME: since a hash of the inode name is used to calculate the inode number, this may
     // or may not break journals that include pipes and are compacted.

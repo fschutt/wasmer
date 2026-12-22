@@ -63,10 +63,14 @@ impl CmdWasmer {
                     ..
                 } => handle.clone(),
                 crate::fs::Kind::PipeTx { tx } => {
-                    return std::io::Write::write_all(tx, buf).map_err(crate::utils::map_io_err);
+                    let mut tx = tx.clone();
+                    drop(guard);
+                    return tx.write_all(buf).await.map_err(crate::utils::map_io_err);
                 }
                 crate::fs::Kind::DuplexPipe { pipe } => {
-                    return std::io::Write::write_all(pipe, buf).map_err(crate::utils::map_io_err);
+                    let mut tx = pipe.tx().clone();
+                    drop(guard);
+                    return tx.write_all(buf).await.map_err(crate::utils::map_io_err);
                 }
                 crate::fs::Kind::Buffer { buffer } => {
                     buffer.extend_from_slice(buf);

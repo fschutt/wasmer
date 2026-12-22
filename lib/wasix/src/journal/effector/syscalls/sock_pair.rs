@@ -1,3 +1,5 @@
+use wasmer_wasix_types::wasi::Socktype;
+
 use super::*;
 
 impl JournalEffector {
@@ -19,9 +21,12 @@ impl JournalEffector {
         fd1: Fd,
         fd2: Fd,
     ) -> anyhow::Result<()> {
-        crate::syscalls::sock_pair_internal(ctx, Some(fd1), Some(fd2)).map_err(|err| {
-            anyhow::format_err!("journal restore error: failed to create socket pair - {err}")
-        })?;
+        // The journal does not tell the type: a pair without a limit does for each.
+        crate::syscalls::sock_pair_internal(ctx, Socktype::Dgram, Some(fd1), Some(fd2)).map_err(
+            |err| {
+                anyhow::format_err!("journal restore error: failed to create socket pair - {err}")
+            },
+        )?;
         Ok(())
     }
 }
