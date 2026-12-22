@@ -449,6 +449,23 @@ where
         Err(FsError::EntryNotFound)
     }
 
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> crate::Result<()> {
+        if ops::is_white_out(path).is_some() || ops::has_white_out(&self.primary, path) {
+            return Err(FsError::EntryNotFound);
+        }
+        match self.primary.set_times(path, atime, mtime) {
+            Err(e) if should_continue(e) => {}
+            other => return other,
+        }
+        // Only a read-only layer has it: changing it would need a copy up.
+        for fs in self.secondaries.filesystems() {
+            if fs.symlink_metadata(path).is_ok() {
+                return Err(FsError::PermissionDenied);
+            }
+        }
+        Err(FsError::EntryNotFound)
+    }
+
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<(), FsError> {
         if ops::is_white_out(target).is_some() {
             return Err(FsError::InvalidInput);

@@ -53,6 +53,10 @@ impl FileSystem for TmpFileSystem {
         self.fs.set_owner(path, uid, gid)
     }
 
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        self.fs.set_times(path, atime, mtime)
+    }
+
     fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
         self.fs.create_dir_mode(path, mode)
     }

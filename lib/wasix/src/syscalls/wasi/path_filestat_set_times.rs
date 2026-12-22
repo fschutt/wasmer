@@ -80,11 +80,6 @@ pub(crate) fn path_filestat_set_times_internal(
     let env = ctx.data();
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
     let fd_entry = state.fs.get_dir_fd(fd)?;
-    if (fst_flags.contains(Fstflags::SET_ATIM) && fst_flags.contains(Fstflags::SET_ATIM_NOW))
-        || (fst_flags.contains(Fstflags::SET_MTIM) && fst_flags.contains(Fstflags::SET_MTIM_NOW))
-    {
-        return Err(Errno::Inval);
-    }
 
     let (file_inode, owner) = state.fs.get_owned_inode_at_path(
         inodes,
@@ -95,48 +90,6 @@ pub(crate) fn path_filestat_set_times_internal(
     state
         .fs
         .check_path_right(&fd_entry, &owner, Rights::PATH_FILESTAT_SET_TIMES)?;
-    let stat = {
-        let guard = file_inode.read();
-        state.fs.get_stat_for_kind(guard.deref())?
-    };
-
     // the times belong to the file at the path, not to the directory fd it is looked up from
-    let mut atime = None;
-    let mut mtime = None;
-    if fst_flags.contains(Fstflags::SET_ATIM) || fst_flags.contains(Fstflags::SET_ATIM_NOW) {
-        let time_to_set = if fst_flags.contains(Fstflags::SET_ATIM) {
-            st_atim
-        } else {
-            get_current_time_in_nanos()?
-        };
-        file_inode.stat.write().unwrap().st_atim = time_to_set;
-        atime = Some(time_to_set);
-    }
-    if fst_flags.contains(Fstflags::SET_MTIM) || fst_flags.contains(Fstflags::SET_MTIM_NOW) {
-        let time_to_set = if fst_flags.contains(Fstflags::SET_MTIM) {
-            st_mtim
-        } else {
-            get_current_time_in_nanos()?
-        };
-        file_inode.stat.write().unwrap().st_mtim = time_to_set;
-        mtime = Some(time_to_set);
-    }
-
-    // and they reach the file itself, as in fd_filestat_set_times: through its open handle, or a
-    // handle opened for this call when no fd holds the file open
-    let guard = file_inode.read();
-    if let Kind::File { handle, path, .. } = guard.deref() {
-        match handle {
-            Some(handle) => {
-                let _ = handle.write().unwrap().set_times(atime, mtime);
-            }
-            None => {
-                if let Ok(mut file) = state.fs_new_open_options().read(true).open(path) {
-                    let _ = file.set_times(atime, mtime);
-                }
-            }
-        }
-    }
-
-    Ok(())
+    set_inode_times(state, &file_inode, st_atim, st_mtim, fst_flags)
 }

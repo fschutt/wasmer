@@ -3,6 +3,7 @@ use crate::{
     Owner, ReadDir, Result, VirtualFile,
 };
 use bytes::{Buf, Bytes};
+use filetime::FileTime;
 use futures::future::BoxFuture;
 use std::collections::HashMap;
 use std::convert::TryInto;
@@ -193,6 +194,14 @@ fn host_lock_key(_metadata: &fs::Metadata) -> Option<FileKey> {
     None
 }
 
+/// A WASI timestamp, nanoseconds since the epoch, as the time of a host file.
+fn file_time(nanos: u64) -> FileTime {
+    FileTime::from_unix_time(
+        (nanos / 1_000_000_000) as i64,
+        (nanos % 1_000_000_000) as u32,
+    )
+}
+
 impl crate::FileSystem for FileSystem {
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
         let path = self.prepare_path(path)?;
@@ -214,6 +223,17 @@ impl crate::FileSystem for FileSystem {
         let path = self.prepare_path(path)?;
         let key = file_key(&fs::symlink_metadata(path)?).ok_or(FsError::Unsupported)?;
         self.owners.write().unwrap().insert(key, (uid, gid));
+        Ok(())
+    }
+
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        let path = self.prepare_path(path)?;
+        let old = fs::symlink_metadata(&path)?;
+        filetime::set_symlink_file_times(
+            &path,
+            atime.map_or_else(|| FileTime::from_last_access_time(&old), file_time),
+            mtime.map_or_else(|| FileTime::from_last_modification_time(&old), file_time),
+        )?;
         Ok(())
     }
 
@@ -649,15 +669,8 @@ impl VirtualFile for File {
     }
 
     fn set_times(&mut self, atime: Option<u64>, mtime: Option<u64>) -> crate::Result<()> {
-        // the times are WASI timestamps: nanoseconds since the epoch
-        let to_file_time = |t: u64| {
-            filetime::FileTime::from_unix_time((t / 1_000_000_000) as i64, (t % 1_000_000_000) as u32)
-        };
-        let atime = atime.map(to_file_time);
-        let mtime = mtime.map(to_file_time);
-
-        filetime::set_file_handle_times(&self.inner_std, atime, mtime)
-            .map_err(|_| crate::FsError::IOError)
+        filetime::set_file_handle_times(&self.inner_std, atime.map(file_time), mtime.map(file_time))
+            .map_err(Into::into)
     }
 
     fn size(&self) -> u64 {
@@ -1234,6 +1247,29 @@ mod tests {
     use crate::FsError;
     use crate::Owner;
     use std::path::Path;
+
+    /// Times are set on a folder and on a link itself, and a time that is not given stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn set_times_reaches_a_folder_and_a_link() {
+        const DAY: u64 = 86_400 * 1_000_000_000;
+        let temp = TempDir::new().unwrap();
+        std::fs::create_dir(temp.path().join("folder")).unwrap();
+        std::os::unix::fs::symlink("nowhere", temp.path().join("link")).unwrap();
+        let fs = FileSystem::new(Handle::current(), temp.path()).unwrap();
+        for path in ["/folder", "/link"] {
+            let path = Path::new(path);
+            fs.set_times(path, Some(DAY), Some(2 * DAY)).unwrap();
+            fs.set_times(path, None, Some(3 * DAY + 1)).unwrap();
+            let metadata = fs.symlink_metadata(path).unwrap();
+            assert_eq!(metadata.accessed, DAY, "{path:?}");
+            assert_eq!(metadata.modified, 3 * DAY + 1, "{path:?}");
+        }
+        assert_eq!(
+            fs.set_times(Path::new("/missing"), None, Some(DAY)),
+            Err(FsError::EntryNotFound)
+        );
+    }
 
     /// `list_dir` gives the names and types that `read_dir` gives, and a link is a link.
     #[tokio::test]
