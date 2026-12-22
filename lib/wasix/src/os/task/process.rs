@@ -616,9 +616,16 @@ impl WasiProcess {
         }
     }
 
-    /// Signals all the threads in this process
+    /// Signals the process from outside, as a terminal does with Ctrl-C: a
+    /// process that waits for its children passes the signal on to them
     pub fn signal_process(&self, signal: Signal) {
         signal_process_internal(&self.inner, signal);
+    }
+
+    /// Signals the threads of this process and no other one: what `kill(pid)`
+    /// and a broken pipe do, also while the process waits for its children
+    pub fn signal_own_threads(&self, signal: Signal) {
+        signal_threads_internal(&self.inner, signal);
     }
 
     /// Registers the shared memory used by this process.
@@ -945,6 +952,14 @@ fn signal_process_internal(process: &LockableWasiProcessInner, signal: Signal) {
     }
 
     // Otherwise just send the signal to all the threads
+    drop(guard);
+    signal_threads_internal(process, signal);
+}
+
+/// Signals all the threads in this process, whatever it waits for
+fn signal_threads_internal(process: &LockableWasiProcessInner, signal: Signal) {
+    let guard = process.0.lock().unwrap();
+    tracing::trace!(pid = %guard.pid, "signal-own-threads({:?})", signal);
     wake_atomic_waiters(&guard, signal);
     for thread in guard.threads.values() {
         thread.signal(signal);
