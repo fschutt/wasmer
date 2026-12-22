@@ -800,13 +800,20 @@ impl VirtualSocket for LocalTcpStream {
 
     fn last_error(&self) -> Result<Option<NetworkError>> {
         let mut connect_state = self.connect_state.lock().unwrap();
-        Ok(match *connect_state {
-            ConnectState::Failed(err) => {
-                *connect_state = ConnectState::Reset;
-                Some(err)
-            }
-            _ => None,
-        })
+        if let ConnectState::Failed(err) = *connect_state {
+            *connect_state = ConnectState::Reset;
+            return Ok(Some(err));
+        }
+        // Nobody asked for the status since: the system still has the error of
+        // a connection that came to nothing, and forgets it when it is told.
+        let err = self
+            .with_sock_ref(|sockref| sockref.take_error())
+            .map_err(io_err_into_net_error)?
+            .map(io_err_into_net_error);
+        if err.is_some() {
+            *connect_state = ConnectState::Reset;
+        }
+        Ok(err)
     }
 
     fn set_handler(&mut self, mut handler: Box<dyn InterestHandler + Send + Sync>) -> Result<()> {
