@@ -122,6 +122,10 @@ impl<R: wasmer_wasix::Runtime + Send + Sync> wasmer_wasix::Runtime for Monitorin
             .configure_new_instance(module, store, instance, imported_memory, state)
     }
 
+    fn needs_thread_stack(&self, module: &Module) -> bool {
+        self.runtime.needs_thread_stack(module)
+    }
+
     #[cfg(feature = "journal")]
     fn read_only_journals<'a>(
         &'a self,
