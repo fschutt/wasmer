@@ -490,6 +490,40 @@ mod tests {
         assert!(process.inner.0.lock().unwrap().signal_intervals.is_empty());
     }
 
+    /// A child that ends tells its parent once, by SIGCHLD to the main thread, if
+    /// the program there can take it; and it knows who its parent is.
+    #[test]
+    fn a_child_that_ends_tells_its_parent() {
+        use wasmer_wasix_types::types::Signal;
+
+        for takes_sigchld in [true, false] {
+            let plane = WasiControlPlane::new(ControlPlaneConfig {
+                max_task_count: None,
+                enable_asynchronous_threading: false,
+                enable_exponential_cpu_backoff: None,
+            });
+            let start = || {
+                let process = plane.new_process(ModuleHash::random()).unwrap();
+                let main = process
+                    .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+                    .unwrap();
+                (process, main)
+            };
+            let (parent, parent_main) = start();
+            let (child, _child_main) = start();
+            assert_eq!(child.ppid().raw(), 0);
+            child.lock().parent = Some(parent.pid());
+            parent.lock().takes_sigchld = takes_sigchld;
+            assert_eq!(child.ppid(), parent.pid());
+
+            child.terminate(ExitCode::from(3u16));
+            child.terminate(ExitCode::from(3u16));
+            let told = parent_main.as_thread().pop_signals();
+            let sigchld = told.iter().filter(|s| **s == Signal::Sigchld).count();
+            assert_eq!(sigchld, usize::from(takes_sigchld));
+        }
+    }
+
     /// Simple test to ensure task limits are respected.
     #[test]
     fn test_control_plane_task_limits() {

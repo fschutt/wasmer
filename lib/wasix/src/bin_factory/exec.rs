@@ -137,6 +137,14 @@ pub fn spawn_exec_module(
         env.control_plane.config().enable_asynchronous_threading
             && !runtime.needs_thread_stack(&module);
 
+    // The program registers its own signal callback and says then what it can
+    // take. What was registered before belongs to the program that called exec:
+    // until the new one does it, the default actions apply.
+    env.state
+        .signal_handler_registered
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    env.process.lock().takes_sigchld = false;
+
     // Create the signaler
     let pid = env.pid();
 
