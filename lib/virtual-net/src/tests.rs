@@ -954,3 +954,46 @@ async fn test_loopback_connected_socket_holds_local_port_reservation() {
         .await
         .unwrap();
 }
+
+#[cfg(all(feature = "host-net", target_family = "unix"))]
+#[test]
+fn netmask_prefix_counts_leading_ones() {
+    use crate::host::netmask_prefix;
+    use std::net::{IpAddr, Ipv6Addr};
+    assert_eq!(netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 0, 0, 0))), 8);
+    assert_eq!(
+        netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 0))),
+        24
+    );
+    assert_eq!(
+        netmask_prefix(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))),
+        32
+    );
+    assert_eq!(netmask_prefix(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), 0);
+    assert_eq!(
+        netmask_prefix(IpAddr::V6(Ipv6Addr::new(
+            0xffff, 0xffff, 0xffff, 0xffff, 0, 0, 0, 0
+        ))),
+        64
+    );
+}
+
+/// port_addr_list under host networking reads LocalNetworking::ip_list; it used to fall
+/// through to the trait default (NetworkError::Unsupported, ENOTSUP in the guest).
+#[cfg(all(feature = "host-net", target_family = "unix"))]
+#[tokio::test]
+async fn host_ip_list_has_the_loopback_address() {
+    let net = LocalNetworking::new();
+    let ips = net.ip_list().await.expect("ip_list on host networking");
+    assert!(
+        ips.contains(&IpCidr {
+            ip: Ipv4Addr::LOCALHOST.into(),
+            prefix: 8
+        }),
+        "no 127.0.0.1/8 in {ips:?}"
+    );
+    assert!(ips.iter().all(|c| match c.ip {
+        std::net::IpAddr::V4(_) => c.prefix <= 32,
+        std::net::IpAddr::V6(_) => c.prefix <= 128,
+    }));
+}

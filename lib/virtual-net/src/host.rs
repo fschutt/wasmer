@@ -110,9 +110,85 @@ fn tcp_connect_in_progress(err: &io::Error) -> bool {
     }
 }
 
+/// Number of leading one bits in a netmask, i.e. its CIDR prefix length.
+#[cfg(all(target_family = "unix", feature = "libc"))]
+pub(crate) fn netmask_prefix(mask: IpAddr) -> u8 {
+    match mask {
+        IpAddr::V4(m) => u32::from(m).leading_ones() as u8,
+        IpAddr::V6(m) => u128::from(m).leading_ones() as u8,
+    }
+}
+
+/// Reads an IPv4 or IPv6 address out of a `sockaddr`; other families give `None`.
+///
+/// # Safety
+/// `sa` must be null or point at a valid `sockaddr` of the family it names.
+#[cfg(all(target_family = "unix", feature = "libc"))]
+unsafe fn sockaddr_ip(sa: *const libc::sockaddr) -> Option<IpAddr> {
+    if sa.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `sa` points at a sockaddr of the family in sa_family.
+    unsafe {
+        match (*sa).sa_family as libc::c_int {
+            libc::AF_INET => {
+                let sin = &*(sa as *const libc::sockaddr_in);
+                Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(
+                    sin.sin_addr.s_addr,
+                ))))
+            }
+            libc::AF_INET6 => {
+                let sin6 = &*(sa as *const libc::sockaddr_in6);
+                Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The IPv4 and IPv6 addresses of the host's interfaces, with their prefix lengths.
+#[cfg(all(target_family = "unix", feature = "libc"))]
+pub(crate) fn host_ip_list() -> Result<Vec<IpCidr>> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes a list head we free with freeifaddrs below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return Err(io_err_into_net_error(io::Error::last_os_error()));
+    }
+    let mut out = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a node of the list getifaddrs returned, which stays valid until freeifaddrs.
+        let ifa = unsafe { &*cur };
+        // SAFETY: getifaddrs fills ifa_addr and ifa_netmask with sockaddrs of the family they name, or null.
+        if let Some(ip) = unsafe { sockaddr_ip(ifa.ifa_addr) } {
+            let prefix = unsafe { sockaddr_ip(ifa.ifa_netmask) }
+                .map(netmask_prefix)
+                .unwrap_or(if ip.is_ipv4() { 32 } else { 128 });
+            let cidr = IpCidr { ip, prefix };
+            if !out.contains(&cidr) {
+                out.push(cidr);
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `head` came from a successful getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(out)
+}
+
+#[cfg(not(all(target_family = "unix", feature = "libc")))]
+pub(crate) fn host_ip_list() -> Result<Vec<IpCidr>> {
+    Err(NetworkError::Unsupported)
+}
+
 #[async_trait::async_trait]
 #[allow(unused_variables)]
 impl VirtualNetworking for LocalNetworking {
+    /// The addresses of the host's interfaces: with host networking the guest shares them.
+    async fn ip_list(&self) -> Result<Vec<IpCidr>> {
+        host_ip_list()
+    }
+
     async fn listen_tcp(
         &self,
         addr: SocketAddr,
