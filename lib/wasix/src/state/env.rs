@@ -167,6 +167,11 @@ impl WasiEnvInit {
                 signals: std::sync::Mutex::new(self.state.signals.lock().unwrap().deref().clone()),
                 signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
                 sigactions: std::sync::Mutex::new(*self.state.sigactions.lock().unwrap()),
+                umask: self
+                    .state
+                    .umask
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .into(),
                 credentials: Arc::new(std::sync::Mutex::new(self.state.credentials())),
                 instance_ids: self.state.instance_ids,
                 preopen: self.state.preopen.clone(),
@@ -969,10 +974,8 @@ impl WasiEnv {
                                 if !action.is_known_to_handle(signal)
                                     && crate::os::task::signal::default_action_terminates(signal)
                                 {
-                                    let exit_code = ctx
-                                        .data()
-                                        .thread
-                                        .set_or_get_exit_code_for_signal(signal);
+                                    let exit_code =
+                                        ctx.data().thread.set_or_get_exit_code_for_signal(signal);
                                     return Err(WasiError::Exit(exit_code));
                                 }
                                 return Err(WasiError::Exit(Errno::Intr.into()));
