@@ -1470,7 +1470,12 @@ impl WasiEnv {
         }
     }
 
-    pub fn prepare_spawn(&self, cmd: &BinaryPackageCommand) {
+    /// Adds what the package says about `cmd` to the environment and to the
+    /// arguments of the program. A program that starts itself again
+    /// (`/proc/self/exe`: `clang -cc1`, `process.execPath` of node) is
+    /// `started_by_itself`: that path is the program and not the command, and its
+    /// arguments are complete.
+    pub fn prepare_spawn(&self, cmd: &BinaryPackageCommand, started_by_itself: bool) {
         if let Ok(Some(Wasi {
             main_args,
             env: env_vars,
@@ -1480,6 +1485,9 @@ impl WasiEnv {
         {
             if let Some(env_vars) = env_vars {
                 add_command_env_defaults(&mut self.state.envs.lock().unwrap(), env_vars);
+            }
+            if started_by_itself {
+                return;
             }
 
             if let Some(main_args) = main_args {
@@ -1578,16 +1586,19 @@ mod tests {
                 );
             }
             // `prepare_spawn` mutates the env's args, so apply it only once.
-            env.prepare_spawn(installed[0].get_entrypoint_command().unwrap());
-            let args = env
-                .state
-                .args
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                .collect::<Vec<_>>();
-            assert_eq!(args, ["pi", "/opt/pi/cli.js", "--provider", "openai"]);
+            let args_after = |started_by_itself| {
+                let command = installed[0].get_entrypoint_command().unwrap();
+                env.prepare_spawn(command, started_by_itself);
+                let args = env.state.args.lock().unwrap();
+                args.iter()
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(args_after(true), ["pi", "--provider", "openai"]);
+            assert_eq!(
+                args_after(false),
+                ["pi", "/opt/pi/cli.js", "--provider", "openai"]
+            );
         }
     }
 

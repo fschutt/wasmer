@@ -168,7 +168,7 @@ impl CmdWasmer {
                                         binary.id
                                     ),
                                 })?;
-                        env.prepare_spawn(cmd);
+                        env.prepare_spawn(cmd, false);
                     }
 
                     env.use_package_async(&binary).await.unwrap();
