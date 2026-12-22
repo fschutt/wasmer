@@ -142,7 +142,11 @@ impl<'a, M: MemorySize> FdWriteSource<'a, M> {
             FdWriteSource::Iovs { iovs, iovs_len } => {
                 let iovs = iovs.slice(memory, *iovs_len).map_err(mem_error_to_wasi)?;
                 let iovs = iovs.access().map_err(mem_error_to_wasi)?;
-                Ok(iovs.iter().filter(|iov| iov.buf_len != M::ZERO).nth(1).is_some())
+                Ok(iovs
+                    .iter()
+                    .filter(|iov| iov.buf_len != M::ZERO)
+                    .nth(1)
+                    .is_some())
             }
             FdWriteSource::Buffer(_) => Ok(false),
         }

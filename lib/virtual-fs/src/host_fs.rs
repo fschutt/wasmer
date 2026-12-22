@@ -1416,6 +1416,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn appends_from_two_opens() {
+        use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
         let temp = TempDir::new().unwrap();
         let fs = FileSystem::new(Handle::current(), temp.path()).unwrap();
         let open = || {
@@ -1435,7 +1437,7 @@ mod tests {
 
         // Without it a write goes to where the file stands.
         assert!(!two.set_append(false));
-        two.seek(io::SeekFrom::Start(0)).await.unwrap();
+        two.seek(std::io::SeekFrom::Start(0)).await.unwrap();
         two.write_all(b"TWO").await.unwrap();
         assert_eq!(
             std::fs::read_to_string(temp.path().join("log")).unwrap(),

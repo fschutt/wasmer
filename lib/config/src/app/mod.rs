@@ -385,7 +385,6 @@ scheduled_tasks:
                 app_id: None,
                 package: "ns/name@0.1.0".parse().unwrap(),
                 owner: None,
-                file_id: None,
                 domains: None,
                 env: [
                     ("e1".to_string(), "v1".to_string()),

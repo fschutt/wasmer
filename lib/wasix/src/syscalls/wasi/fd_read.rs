@@ -51,15 +51,8 @@ pub fn fd_read<M: MemorySize>(
     // A signal that ends the wait on a pipe, socket or terminal runs here; the read goes
     // on with SA_RESTART and ends with EINTR without it.
     let res = loop {
-        let res = fd_read_internal::<M>(
-            &mut ctx,
-            fd,
-            fd_entry.clone(),
-            iovs,
-            iovs_len,
-            None,
-            nread,
-        )?;
+        let res =
+            fd_read_internal::<M>(&mut ctx, fd, fd_entry.clone(), iovs, iovs_len, None, nread)?;
         if res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)? {
             continue;
         }
@@ -201,8 +194,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                         };
                         // The programs that share the descriptor take turns here: each
                         // starts where the one before it has stopped.
-                        let offset =
-                            position.unwrap_or_else(|| cursor.load(Ordering::Acquire));
+                        let offset = position.unwrap_or_else(|| cursor.load(Ordering::Acquire));
                         if !is_stdio {
                             handle
                                 .seek(std::io::SeekFrom::Start(offset))
