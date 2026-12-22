@@ -91,7 +91,7 @@ Errors:
 | Errno     | When                                                                  |
 |-----------|-----------------------------------------------------------------------|
 | `EINVAL`  | `len` is 0, unknown `prot` bits, no mapping type, unaligned fixed `addr` |
-| `ENODEV`  | `fd` is not a file, or a shared writable mapping of an engine file    |
+| `ENODEV`  | `fd` is not a file, or a shared writable mapping of a file of a package |
 | `EBADF`   | no such `fd`                                                          |
 | `EACCES`  | `fd` not readable, or not writable for a shared writable mapping      |
 | `ENOTSUP` | unknown flag with `MAP_SHARED_VALIDATE`, or the host cannot map objects |
@@ -114,11 +114,19 @@ Errors:
   only. A syscall that reads or writes one (a `write` from such a buffer,
   a `read` into it) fails with `EFAULT`. The engine itself never crashes
   on it.
-* **Files that live only in the engine** (`/tmp`, packages, overlays) are
-  copied when they are mapped. `MAP_PRIVATE` and `MAP_SHARED` without
-  `PROT_WRITE` work. Later writes to the file are not seen through the
-  mapping, and a shared mapping cannot be made writable with `mprotect`
-  (`EACCES`). `MAP_SHARED` with `PROT_WRITE` returns `ENODEV`.
+* **Files in the engine's memory** (`/tmp` and `/dev/shm` without a volume)
+  behave the same. The first mapping moves the bytes of the file into an
+  object of the host that has no name, and `read`, `write`, `ftruncate` and
+  every mapping act on it from then on. So `shm_open` is an `open` of
+  `/dev/shm/<name>`: programs of one run share it, another run has a
+  `/dev/shm` of its own.
+* **Files of packages and of overlay layers** are copied when they are
+  mapped. `MAP_PRIVATE` and `MAP_SHARED` without `PROT_WRITE` work. Later
+  writes to the file are not seen through the mapping, and a shared mapping
+  cannot be made writable with `mprotect` (`EACCES`). `MAP_SHARED` with
+  `PROT_WRITE` returns `ENODEV`.
+* A futex word in a file (`sem_open`, a mutex with `pshared = 1`) belongs to
+  the file: programs that opened it apart wake each other.
 * `msync` writes shared host file mappings back; `MS_SYNC` waits.
 * Hosts without the engine's guarded copy (other than Linux, FreeBSD and
   macOS on x86_64 and aarch64) copy host files like engine files.
@@ -215,9 +223,10 @@ copies it into its own `struct shmid_ds`.
   recorded but not enforced, like `prot`. `SHM_LOCK` and `SHM_UNLOCK`
   do nothing.
 
-Limits: 4096 segments at once (`ENOSPC` past it), 1 TiB per segment
-(`EINVAL`) and 4 TiB for all segments together (`ENOMEM`). A host that
-cannot create another memory object also gives `ENOMEM`.
+Limits: 4096 segments at once (`ENOSPC` past it) and half of the memory of
+the host for one segment (`EINVAL`) and for all of them together
+(`ENOMEM`). A host that cannot create another memory object also gives
+`ENOMEM`.
 
 Errors:
 

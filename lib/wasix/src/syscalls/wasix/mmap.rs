@@ -1,10 +1,10 @@
 //! `mmap`, `munmap`, `mprotect`, `msync` and `madvise` done by the engine
 //! (DESIGN-v2 section 3; the ABI is in docs/wasix-mmap.md).
 //!
-//! Anonymous mappings only, for now: `MAP_SHARED` maps a new host object
-//! over the range, so a fork child maps the same object and both see each
-//! other's writes; `MAP_PRIVATE` is the process' own zero pages. File
-//! mappings answer `Nodev`; they come with the inode registry.
+//! `MAP_SHARED` maps an object of the host over the range: a new one, or the
+//! bytes of a file. A fork child maps the same object, and so does every
+//! program of the run that maps the same file; each sees the others' writes.
+//! `MAP_PRIVATE` is the process' own.
 
 use super::*;
 use crate::state::mmap::{MAP_PAGE, MapKind, MapSource, MmapTable, Region};
@@ -145,8 +145,8 @@ pub(crate) fn check_protect(regions: &[Region], prot: u32) -> Result<(), Errno> 
     Ok(())
 }
 
-/// The object a file mapping maps, and where its bytes come from: the host
-/// file itself, or a snapshot of `len` bytes from `offset` on.
+/// The object a file mapping maps, and where its bytes come from: the bytes
+/// of the file itself, or a snapshot of up to `len` bytes from `offset` on.
 fn file_object(
     env: &WasiEnv,
     fd: WasiFd,
@@ -165,69 +165,89 @@ fn file_object(
         _ => return Ok(Err(Errno::Nodev)),
     };
     let rights = entry.inner.rights;
-    #[cfg(unix)]
-    let host_fd = handle.read().ok().and_then(|file| file.host_fd());
-    #[cfg(not(unix))]
-    let host_fd: Option<std::convert::Infallible> = None;
-    // A memory with a file mapping cannot be snapshotted safely (its pages
-    // can fault), so journaling engines map copies only.
-    #[cfg(feature = "journal")]
-    let host_fd = host_fd.filter(|_| !env.should_journal());
-    // Without the guarded copy a fault could reach the host: copy instead.
-    let host_fd = host_fd.filter(|_| wasmer::MemoryObject::files_mappable());
-    let plan = match plan_file_map(
+    let readable = rights.contains(Rights::FD_READ);
+    let writable = rights.contains(Rights::FD_WRITE);
+    let host = host_object(env, &handle, writable);
+    match plan_file_map(
         req.kind,
         req.prot,
         offset,
-        rights.contains(Rights::FD_READ),
-        rights.contains(Rights::FD_WRITE),
-        host_fd.is_some(),
+        readable,
+        writable && host.as_ref().is_none_or(|(_, writable)| *writable),
+        host.is_some(),
     ) {
-        Ok(plan) => plan,
-        Err(errno) => return Ok(Err(errno)),
-    };
-    if plan == FilePlan::Host {
-        #[cfg(unix)]
-        if let Some(fd) = host_fd {
-            match wasmer::MemoryObject::from_fd(fd) {
-                Ok(object) => return Ok(Ok((object, MapSource::File))),
-                Err(err) => return Ok(Err(mem_errno(err))),
+        Ok(FilePlan::Host) => {
+            if let Some((object, _)) = host {
+                return Ok(Ok((object, MapSource::File)));
             }
         }
+        Ok(FilePlan::Snapshot) => {}
+        Err(errno) => return Ok(Err(errno)),
     }
-    // A snapshot: read the bytes the mapping covers (past the end of the
-    // file they read as zero).
+    // A snapshot: the bytes that the mapping covers and the file has; the
+    // rest of the object is sparse and reads as zero.
     let object = match wasmer::MemoryObject::new(req.len) {
         Ok(object) => object,
         Err(err) => return Ok(Err(mem_errno(err))),
     };
-    let len = req.len;
-    let bytes = __asyncify_light(env, None, async move {
+    let (target, len) = (object.clone(), req.len);
+    let copied = __asyncify_light(env, None, async move {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        const CHUNK: u64 = 1 << 20;
         let mut file = handle.write().map_err(|_| Errno::Io)?;
         file.seek(std::io::SeekFrom::Start(offset))
             .await
             .map_err(map_io_err)?;
-        let mut buf = vec![0u8; usize::try_from(len).map_err(|_| Errno::Nomem)?];
-        let mut got = 0;
-        while got < buf.len() {
-            let n = file.read(&mut buf[got..]).await.map_err(map_io_err)?;
-            if n == 0 {
+        let mut chunk = vec![0u8; CHUNK.min(len) as usize];
+        let mut at = 0;
+        while at < len {
+            let want = CHUNK.min(len - at) as usize;
+            let got = file.read(&mut chunk[..want]).await.map_err(map_io_err)?;
+            if got == 0 {
                 break;
             }
-            got += n;
+            target.write_at(at, &chunk[..got]).map_err(mem_errno)?;
+            at += got as u64;
         }
-        buf.truncate(got);
-        Ok(buf)
+        Ok(())
     })?;
-    let bytes = match bytes {
-        Ok(bytes) => bytes,
-        Err(errno) => return Ok(Err(errno)),
-    };
-    if let Err(err) = object.write_at(0, &bytes) {
-        return Ok(Err(mem_errno(err)));
+    Ok(copied.map(|()| (object, MapSource::Snapshot)))
+}
+
+/// The bytes of an open file as an object of the host, and whether this
+/// descriptor may change them; `None` when the host cannot hold them.
+#[cfg(unix)]
+fn host_object(
+    env: &WasiEnv,
+    handle: &std::sync::RwLock<Box<dyn VirtualFile + Send + Sync + 'static>>,
+    writable: bool,
+) -> Option<(wasmer::MemoryObject, bool)> {
+    // A memory with a file mapping cannot be snapshotted safely (its pages
+    // can fault), so journaling engines map copies only.
+    #[cfg(feature = "journal")]
+    if env.should_journal() {
+        return None;
     }
-    Ok(Ok((object, MapSource::Snapshot)))
+    // Without the guarded copy a fault could reach the host: copy instead.
+    if !wasmer::MemoryObject::files_mappable() {
+        return None;
+    }
+    let file = handle.write().ok()?.host_file()?;
+    let writable = writable && file.writable;
+    let object = wasmer::MemoryObject::from_fd(file.fd, writable).ok()?;
+    // Programs that opened the file apart have an object each: they wake
+    // each other through one table for the file.
+    object.attach(env.control_plane.file_futexes().table(object.identity().ok()?));
+    Some((object, writable))
+}
+
+#[cfg(not(unix))]
+fn host_object(
+    _env: &WasiEnv,
+    _handle: &std::sync::RwLock<Box<dyn VirtualFile + Send + Sync + 'static>>,
+    _writable: bool,
+) -> Option<(wasmer::MemoryObject, bool)> {
+    None
 }
 
 /// Check an address range of `munmap`, `mprotect`, `msync` or `madvise`:

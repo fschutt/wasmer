@@ -83,6 +83,8 @@ struct State {
     /// System V shared memory: the processes of this control plane share
     /// its keys, as the processes of one machine do.
     sysv_shm: Arc<crate::state::sysv_shm::SysvShm>,
+    /// The futex waiters of files that are mapped shared.
+    file_futexes: crate::state::file_futexes::FileFutexes,
 
     /// Mutable state.
     mutable: RwLock<MutableState>,
@@ -106,6 +108,7 @@ impl WasiControlPlane {
                 unix_sockets: virtual_net::unix::UnixSocketRegistry::new(),
                 file_locks: Arc::new(FileLockTable::new()),
                 sysv_shm: crate::state::sysv_shm::SysvShm::new(Default::default()),
+                file_futexes: Default::default(),
                 mutable: RwLock::new(MutableState {
                     process_seed: 0,
                     processes: Default::default(),
@@ -136,6 +139,12 @@ impl WasiControlPlane {
     /// The AF_UNIX listeners shared by the processes of this engine.
     pub(crate) fn unix_sockets(&self) -> &Arc<virtual_net::unix::UnixSocketRegistry> {
         &self.state.unix_sockets
+    }
+
+    /// The futex waiters of the files that programs of this control plane
+    /// map shared.
+    pub(crate) fn file_futexes(&self) -> &crate::state::file_futexes::FileFutexes {
+        &self.state.file_futexes
     }
 
     /// The System V shared memory of this control plane.

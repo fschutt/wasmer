@@ -443,7 +443,7 @@ impl crate::FileOpener for FileSystem {
 
                         // Truncate if needed.
                         if truncate {
-                            file.truncate();
+                            file.truncate()?;
                             metadata.len = 0;
                         }
 

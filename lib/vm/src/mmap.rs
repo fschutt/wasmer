@@ -507,7 +507,9 @@ impl Mmap {
 }
 
 /// Copy `src` into `dst` (same length) except the `(start, len)` ranges in
-/// `skip`, which are sorted and disjoint. Ranges past the end are cut.
+/// `skip`, which are sorted and disjoint. Ranges past the end are cut. `dst`
+/// is fresh, all zero: pages of zeros are not written, so memory that the
+/// program never used costs the copy nothing.
 pub(crate) fn copy_gaps(src: &[u8], dst: &mut [u8], skip: &[(usize, usize)]) {
     debug_assert_eq!(src.len(), dst.len());
     let end = src.len();
@@ -515,12 +517,28 @@ pub(crate) fn copy_gaps(src: &[u8], dst: &mut [u8], skip: &[(usize, usize)]) {
     for &(start, len) in skip {
         let start = start.min(end);
         if start > at {
-            dst[at..start].copy_from_slice(&src[at..start]);
+            copy_used(&src[at..start], &mut dst[at..start]);
         }
         at = at.max(start.saturating_add(len).min(end));
     }
     if at < end {
-        dst[at..end].copy_from_slice(&src[at..end]);
+        copy_used(&src[at..end], &mut dst[at..end]);
+    }
+}
+
+pub(crate) fn is_zero(bytes: &[u8]) -> bool {
+    // SAFETY: any bit pattern is a valid u128.
+    let (head, mid, tail) = unsafe { bytes.align_to::<u128>() };
+    head.iter().all(|&b| b == 0) && mid.iter().all(|&w| w == 0) && tail.iter().all(|&b| b == 0)
+}
+
+/// Copy the pages of `src` that hold a byte other than zero.
+fn copy_used(src: &[u8], dst: &mut [u8]) {
+    const PAGE: usize = 4096;
+    for (from, to) in src.chunks(PAGE).zip(dst.chunks_mut(PAGE)) {
+        if !is_zero(from) {
+            to.copy_from_slice(from);
+        }
     }
 }
 

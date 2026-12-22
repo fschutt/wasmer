@@ -21,6 +21,7 @@ mod env;
 mod func_env;
 mod handles;
 mod linker;
+pub(crate) mod file_futexes;
 pub(crate) mod mmap;
 pub(crate) mod sysv_shm;
 mod types;

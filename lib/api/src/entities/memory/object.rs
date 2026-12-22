@@ -63,12 +63,14 @@ impl MemoryObject {
     /// An object for an open host file, to map it into memories
     /// (`mmap` of a file). The file can shrink later; the pages past its
     /// new end then fault: in wasm code that is a trap, and the engine's
-    /// own accesses to such a memory fail with an error instead.
+    /// own accesses to such a memory fail with an error instead. Without
+    /// `writable` (or when `fd` is open for reading only) shared mappings of
+    /// it can only be read: a write of wasm code there is a trap.
     #[cfg(unix)]
-    pub fn from_fd(fd: std::os::fd::OwnedFd) -> Result<Self, MemoryError> {
+    pub fn from_fd(fd: std::os::fd::OwnedFd, writable: bool) -> Result<Self, MemoryError> {
         #[cfg(feature = "sys")]
         {
-            let inner = wasmer_vm::MemObject::from_fd(fd).map_err(MemoryError::Region)?;
+            let inner = wasmer_vm::MemObject::from_fd(fd, writable).map_err(MemoryError::Region)?;
             Ok(Self {
                 inner: Arc::new(inner),
                 _private: (),
@@ -76,11 +78,31 @@ impl MemoryObject {
         }
         #[cfg(not(feature = "sys"))]
         {
-            let _ = fd;
+            let _ = (fd, writable);
             Err(MemoryError::UnsupportedOperation {
                 message: "memory objects need the sys backend".to_string(),
             })
         }
+    }
+
+    /// The device and inode of the object on this host: the same for every
+    /// descriptor of one file.
+    #[cfg(unix)]
+    pub fn identity(&self) -> std::io::Result<(u64, u64)> {
+        #[cfg(feature = "sys")]
+        return self.inner.identity();
+        #[cfg(not(feature = "sys"))]
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+
+    /// Attach `value` to the object: [`crate::Memory::shared_attachment`]
+    /// finds it at every address that maps the object shared. Without effect
+    /// when something is attached already.
+    pub fn attach<T: Send + Sync + 'static>(&self, value: std::sync::Arc<T>) {
+        #[cfg(feature = "sys")]
+        self.inner.attach(value);
+        #[cfg(not(feature = "sys"))]
+        let _ = value;
     }
 
     /// Write `bytes` into the object at `offset`; its mappings see them.

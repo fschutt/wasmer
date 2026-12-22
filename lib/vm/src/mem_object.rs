@@ -93,9 +93,11 @@ impl MemObject {
 
     /// An object for an open host file (or any descriptor that `mmap`
     /// takes). Its size is the file's size now; the file may shrink later,
-    /// so the object counts as [`MemObject::may_shrink`].
+    /// so the object counts as [`MemObject::may_shrink`]. Without
+    /// `writable`, or when the descriptor is open for reading only, shared
+    /// mappings of it can only be read.
     #[cfg(unix)]
-    pub fn from_fd(fd: std::os::fd::OwnedFd) -> Result<Self, String> {
+    pub fn from_fd(fd: std::os::fd::OwnedFd, writable: bool) -> Result<Self, String> {
         use std::os::fd::AsRawFd;
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
@@ -116,14 +118,14 @@ impl MemObject {
             fd,
             len: AtomicUsize::new(len),
             may_shrink: AtomicBool::new(true),
-            read_only: mode & libc::O_ACCMODE == libc::O_RDONLY,
+            read_only: !writable || mode & libc::O_ACCMODE == libc::O_RDONLY,
             attachment: Mutex::new(None),
         })
     }
 
     /// Objects for host files need a Unix host.
     #[cfg(not(unix))]
-    pub fn from_fd(_fd: std::convert::Infallible) -> Result<Self, String> {
+    pub fn from_fd(_fd: std::convert::Infallible, _writable: bool) -> Result<Self, String> {
         Err("memory objects need a Unix host".to_string())
     }
 
@@ -133,7 +135,18 @@ impl MemObject {
         self.may_shrink.load(Ordering::Acquire)
     }
 
-    /// Whether the object's descriptor is open for reading only.
+    /// The device and inode of the object: the same for every descriptor of
+    /// one file.
+    #[cfg(unix)]
+    pub fn identity(&self) -> std::io::Result<(u64, u64)> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(self.raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    /// Whether shared mappings of the object can only be read.
     pub fn read_only(&self) -> bool {
         self.read_only
     }
@@ -212,8 +225,15 @@ impl MemObject {
                 return Ok(());
             }
         }
-        // No hole punching (or it failed): write the zeros through a
-        // temporary mapping.
+        // No hole punching (or it failed): write the zeros.
+        self.window(offset, len, |at| unsafe { std::ptr::write_bytes(at, 0, len) })
+    }
+
+    /// Map the bytes `offset..offset + len` for the time of `f`, which gets
+    /// the address of the first one. Shared memory objects of macOS take no
+    /// `pwrite`, a mapping works everywhere.
+    #[cfg(unix)]
+    fn window(&self, offset: usize, len: usize, f: impl FnOnce(*mut u8)) -> Result<(), String> {
         let page = region::page::size();
         let start = offset - offset % page;
         let span = (offset + len - start).next_multiple_of(page);
@@ -230,10 +250,9 @@ impl MemObject {
         if at == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        unsafe {
-            std::ptr::write_bytes((at as *mut u8).add(offset - start), 0, len);
-            libc::munmap(at, span);
-        }
+        // SAFETY: `f` stays inside `offset..offset + len`, which is mapped.
+        f(unsafe { (at as *mut u8).add(offset - start) });
+        unsafe { libc::munmap(at, span) };
         Ok(())
     }
 
@@ -243,8 +262,8 @@ impl MemObject {
         Err("memory objects need a Unix host".to_string())
     }
 
-    /// Write `bytes` into the object at `offset` (`pwrite`; the object's
-    /// mappings see them).
+    /// Write `bytes` into the object at `offset`; its mappings see them. Not
+    /// for objects that may shrink.
     #[cfg(unix)]
     pub fn write_at(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         if offset
@@ -253,29 +272,15 @@ impl MemObject {
         {
             return Err("the write is beyond the memory object".to_string());
         }
-        let mut done = 0;
-        while done < bytes.len() {
-            let n = unsafe {
-                libc::pwrite(
-                    self.raw_fd(),
-                    bytes[done..].as_ptr() as *const libc::c_void,
-                    bytes.len() - done,
-                    (offset + done) as libc::off_t,
-                )
-            };
-            if n < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!("cannot write to a memory object: {err}"));
-            }
-            if n == 0 {
-                return Err("a memory object took no bytes".to_string());
-            }
-            done += n as usize;
+        if self.may_shrink() {
+            return Err("the object may shrink during the write".to_string());
         }
-        Ok(())
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.window(offset, bytes.len(), |at| unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len())
+        })
     }
 
     /// Memory objects need a Unix host.
@@ -300,6 +305,13 @@ impl MemObject {
             .get_or_insert_with(|| Arc::new(T::default()) as Arc<dyn Any + Send + Sync>)
             .clone();
         any.downcast::<T>().ok()
+    }
+
+    /// Attach `value`, which other objects may share: two descriptors of
+    /// one file have an object each and one attachment. Without effect when
+    /// something is attached already.
+    pub fn attach<T: Any + Send + Sync>(&self, value: Arc<T>) {
+        self.attachment.lock().unwrap().get_or_insert(value);
     }
 }
 

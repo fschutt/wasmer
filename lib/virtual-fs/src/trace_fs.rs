@@ -194,8 +194,8 @@ impl VirtualFile for TraceFile {
     }
 
     #[cfg(unix)]
-    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
-        self.file.host_fd()
+    fn host_file(&mut self) -> Option<crate::HostFile> {
+        self.file.host_file()
     }
 
     #[tracing::instrument(level = "trace", skip(self), fields(path=%self.path.display()), err)]
