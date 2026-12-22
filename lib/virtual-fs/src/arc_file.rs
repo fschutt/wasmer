@@ -164,7 +164,7 @@ where
     }
 
     #[cfg(unix)]
-    fn host_file(&mut self) -> Option<crate::HostFile> {
+    fn host_file(&mut self) -> crate::Result<Option<crate::HostFile>> {
         self.inner.lock().unwrap().host_file()
     }
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {

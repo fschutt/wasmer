@@ -220,6 +220,9 @@ impl WasmerCmd {
         #[cfg(windows)]
         colored::control::set_virtual_terminal(true).unwrap();
 
+        #[cfg(unix)]
+        crate::utils::raise_open_file_limit();
+
         PrettyError::report(Self::run_inner())
     }
 

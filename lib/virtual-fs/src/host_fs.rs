@@ -570,7 +570,9 @@ fn open_flags(conf: &OpenOptionsConfig, append: bool) -> Result<i32> {
 #[derive(Debug)]
 pub struct File {
     handle: Handle,
-    inner: tfs::File,
+    /// For a file that is no regular one, a second descriptor of it, made at
+    /// its first use: a server holds thousands of files open.
+    inner: Option<tfs::File>,
     inner_std: fs::File,
     pub host_path: PathBuf,
     /// The volume it was opened in, and its path there.
@@ -614,11 +616,10 @@ impl File {
             _flags |= Self::APPEND;
         }
 
-        let async_file = tfs::File::from_std(file.try_clone().unwrap());
         Self {
             handle,
             inner_std: file,
-            inner: async_file,
+            inner: None,
             host_path,
             volume: None,
             regular: None,
@@ -633,6 +634,14 @@ impl File {
         *self
             .regular
             .get_or_insert_with(|| file.metadata().map(|m| m.is_file()).unwrap_or(false))
+    }
+
+    /// The file for the calls that may wait.
+    fn waiting(&mut self) -> io::Result<Pin<&mut tfs::File>> {
+        if self.inner.is_none() {
+            self.inner = Some(tfs::File::from_std(self.inner_std.try_clone()?));
+        }
+        Ok(Pin::new(self.inner.as_mut().expect("made just now")))
     }
 
     fn metadata(&self) -> std::fs::Metadata {
@@ -795,12 +804,12 @@ impl VirtualFile for File {
     }
 
     #[cfg(unix)]
-    fn host_file(&mut self) -> Option<crate::HostFile> {
+    fn host_file(&mut self) -> Result<Option<crate::HostFile>> {
         // What the descriptor was opened for, the kernel holds it to.
-        Some(crate::HostFile {
-            fd: self.inner_std.try_clone().ok()?.into(),
+        Ok(Some(crate::HostFile {
+            fd: self.inner_std.try_clone()?.into(),
             writable: true,
-        })
+        }))
     }
 
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
@@ -844,9 +853,9 @@ impl AsyncRead for File {
             let read = retry_interrupted(|| (&self.inner_std).read(&mut *dst));
             return Poll::Ready(read.map(|n| buf.advance(n)));
         }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.poll_read(cx, buf)
+        let handle = self.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        self.waiting()?.poll_read(cx, buf)
     }
 }
 
@@ -859,28 +868,29 @@ impl AsyncWrite for File {
         if self.is_regular() {
             return Poll::Ready(retry_interrupted(|| (&self.inner_std).write(buf)));
         }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.poll_write(cx, buf)
+        let handle = self.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        self.waiting()?.poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.regular == Some(true) {
+        let handle = self.handle.clone();
+        let Some(inner) = self.inner.as_mut() else {
             // Nothing is buffered in this process: every write has reached the file.
             return Poll::Ready(Ok(()));
-        }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.poll_flush(cx)
+        };
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        Pin::new(inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.regular == Some(true) {
+        let handle = self.handle.clone();
+        let Some(inner) = self.inner.as_mut() else {
+            // Nothing is buffered in this process: every write has reached the file.
             return Poll::Ready(Ok(()));
-        }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.poll_shutdown(cx)
+        };
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        Pin::new(inner).poll_shutdown(cx)
     }
 
     fn poll_write_vectored(
@@ -891,13 +901,13 @@ impl AsyncWrite for File {
         if self.is_regular() {
             return Poll::Ready(retry_interrupted(|| (&self.inner_std).write_vectored(bufs)));
         }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.poll_write_vectored(cx, bufs)
+        let handle = self.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        self.waiting()?.poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        true
     }
 }
 
@@ -908,9 +918,9 @@ impl AsyncSeek for File {
             self.seek_result = Some(result);
             return Ok(());
         }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.start_seek(position)
+        let handle = self.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        self.waiting()?.start_seek(position)
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
@@ -920,9 +930,9 @@ impl AsyncSeek for File {
         if self.regular == Some(true) {
             return Poll::Ready((&self.inner_std).stream_position());
         }
-        let _guard = Handle::try_current().map_err(|_| self.handle.enter());
-        let inner = Pin::new(&mut self.inner);
-        inner.poll_complete(cx)
+        let handle = self.handle.clone();
+        let _guard = Handle::try_current().map_err(|_| handle.enter());
+        self.waiting()?.poll_complete(cx)
     }
 }
 
