@@ -18,7 +18,7 @@ use virtual_fs::{
     ArcFileSystem, DeviceFile, FileSystem, MountFileSystem, OverlayFileSystem,
     RootFileSystemBuilder,
 };
-use virtual_net::ruleset::Ruleset;
+use virtual_net::{ruleset::Ruleset, via};
 use wasmer::{Engine, Function, Instance, Memory32, Memory64, Module, RuntimeError, Store, Value};
 use wasmer_config::package::PackageSource as PackageSpecifier;
 use wasmer_types::ModuleHash;
@@ -34,7 +34,7 @@ use wasmer_wasix::{
     journal::{CompactingLogFileJournal, DynJournal, DynReadableJournal},
     os::{TtyBridge, tty_sys::SysTty},
     rewind_ext,
-    runners::MAPPED_CURRENT_DIR_DEFAULT_PATH,
+    runners::{MAPPED_CURRENT_DIR_DEFAULT_PATH, NET_VIA_AUTH_VAR},
     runners::{MappedCommand, MappedDirectory, MountedDirectory},
     runtime::{
         module_cache::{FileSystemCache, ModuleCache},
@@ -64,6 +64,24 @@ use super::{
     CliPackageSource, ExecutableTarget,
     capabilities::{self, PkgCapabilityCache},
 };
+
+/// The network of `--net-via`.
+fn network_via(door: std::net::SocketAddr) -> Result<via::ViaNetworking> {
+    let auth = match std::env::var(NET_VIA_AUTH_VAR) {
+        Err(std::env::VarError::NotPresent) => None,
+        // the text itself is in no message
+        value => Some(
+            value
+                .ok()
+                .and_then(|value| via::Auth::new(&value))
+                .with_context(|| {
+                    format!("{NET_VIA_AUTH_VAR} is not one line of printable ASCII characters")
+                })?,
+        ),
+    };
+    via::ViaNetworking::new(door, auth)
+        .with_context(|| format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)"))
+}
 
 #[derive(Debug, Parser, Clone, Default)]
 /// WASI Options
@@ -169,6 +187,20 @@ pub struct Wasi {
     // Note that when --net is passed to the cli, the first Option will be initialized: Some(None)
     // and when --net=<ruleset> is specified, the inner Option will be initialized: Some(Some(ruleset))
     pub networking: Option<Option<String>>,
+
+    /// Lead every TCP connection of the guest to one address of this machine, the door, and close everything else
+    /// (UDP, ICMP, listening).
+    ///
+    /// The connection introduces itself with `CONNECT NAME:PORT HTTP/1.1`, and works when the door answers 200. No name is
+    /// looked up here: the door gets the name that the guest asked for. When the variable WASMER_NET_VIA_AUTH is set, its
+    /// text is sent as `Proxy-Authorization`; the guest never gets this variable.
+    #[clap(
+        long = "net-via",
+        name = "IP:PORT",
+        require_equals = true,
+        conflicts_with = "networking"
+    )]
+    pub net_via: Option<std::net::SocketAddr>,
 
     /// Disables the TTY bridge
     #[clap(long = "no-tty")]
@@ -676,7 +708,9 @@ impl Wasi {
             virtual_net::host::LocalNetworking::default()
         };
 
-        if has_networking {
+        if let Some(door) = self.net_via {
+            rt.set_networking_implementation(network_via(door)?);
+        } else if has_networking {
             rt.set_networking_implementation(network);
         } else {
             let net = super::capabilities::net::AskingNetworking::new(
