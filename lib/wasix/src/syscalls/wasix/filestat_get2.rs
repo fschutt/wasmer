@@ -27,23 +27,25 @@ pub fn fd_filestat_get2<M: MemorySize>(
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
 
-    let stat = wasi_try_ok!(fd_filestat_get_internal(&mut ctx, fd));
-
     let env = ctx.data();
     let (memory, state) = unsafe { env.get_memory_and_wasi_state(&ctx, 0) };
-    let fd_entry = wasi_try_ok!(state.fs.get_fd(fd));
-    let extra = {
-        let guard = fd_entry.inode.read();
-        state
-            .fs
-            .filestat_ext_for_kind(guard.deref(), state.instance_ids)
-    };
+    let (stat, extra) = wasi_try_ok!(stat2_of_fd(state, fd));
     Span::current().record("ext", field::debug(&extra));
 
     wasi_try_mem_ok!(buf.deref(&memory).write(stat));
     wasi_try_mem_ok!(ext.deref(&memory).write(extra));
 
     Ok(Errno::Success)
+}
+
+fn stat2_of_fd(state: &WasiState, fd: WasiFd) -> Result<(Filestat, Filestat2Ext), Errno> {
+    let stat = stat_of_fd(state, fd)?;
+    let entry = state.fs.get_fd(fd)?;
+    let guard = entry.inode.read();
+    let extra = state
+        .fs
+        .filestat_ext_for_kind(guard.deref(), state.instance_ids);
+    Ok((stat, extra))
 }
 
 /// ### `path_filestat_get2()`
@@ -101,6 +103,9 @@ fn path_filestat_get2_internal(
     flags: LookupFlags,
     path_string: &str,
 ) -> Result<(Filestat, Filestat2Ext), Errno> {
+    if let Some(named) = state.fs.fd_named_by(fd, path_string) {
+        return stat2_of_fd(state, named).map_err(no_such_fd);
+    }
     let root_dir = state.fs.get_dir_fd(fd)?;
     let (file_inode, owner) = state.fs.get_owned_inode_at_path_from_inode(
         inodes,
