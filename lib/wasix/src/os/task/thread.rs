@@ -689,6 +689,10 @@ impl Drop for WasiThreadHandleProtected {
                 // held, a condition it would signal): end the whole process.
                 end_process_after_host_panic(&inner, id);
             }
+            if inner.threads.is_empty() {
+                // the process has ended: stop its interval timers
+                inner.signal_intervals.clear();
+            }
         }
     }
 }

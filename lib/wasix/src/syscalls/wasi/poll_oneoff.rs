@@ -367,7 +367,8 @@ where
     };
 
     // If the time is infinite then we omit the time_to_sleep parameter
-    let timeout = match time_to_sleep {
+    #[allow(unused_mut)]
+    let mut timeout = match time_to_sleep {
         Duration::ZERO => {
             Span::current().record("timeout_ns", "nonblocking");
             Some(Duration::ZERO)
@@ -415,13 +416,22 @@ where
     if env.capabilities.threading.enable_blocking_sleep && subs_len == 1 {
         // Here, `poll_oneoff` is merely in a sleeping state
         // due to a single relative timer event. This particular scenario was
-        // added following experimental findings indicating that std::thread::sleep
-        // yields more consistent sleep durations, allowing wasmer to meet
-        // real-time demands with greater precision.
-        if let Some(timeout) = timeout {
-            std::thread::sleep(timeout);
-            process_events(&ctx, process_timeout(&ctx));
-            return Ok(Errno::Success);
+        // added following experimental findings indicating that a sleep of the
+        // OS thread yields more consistent sleep durations, allowing wasmer to
+        // meet real-time demands with greater precision.
+        //
+        // The thread parks with a deadline, and a signal queued for it (also
+        // SIGKILL) unparks it. The time that is left then goes through the
+        // async wait below, which runs the handlers and ends with EINTR or
+        // the exit, as any other wait does.
+        if let Some(sleep) = timeout {
+            match park_until_signal(&env.thread, sleep) {
+                None => {
+                    process_events(&ctx, process_timeout(&ctx));
+                    return Ok(Errno::Success);
+                }
+                Some(left) => timeout = Some(left),
+            }
         }
     }
 
@@ -496,5 +506,114 @@ where
         // A signal handler ran before any event: poll and sleep give EINTR (nevents is 0).
         AsyncifyAction::Interrupted(_) => Ok(Errno::Intr),
         AsyncifyAction::Unwind => Ok(Errno::Success),
+    }
+}
+
+/// Parks this OS thread for `timeout`, or until a signal is queued for `thread`
+/// (signal delivery wakes the thread's signal wakers). Gives `None` when the
+/// time ran out, else the time that was left when the signal came.
+#[cfg(feature = "sys")]
+pub(crate) fn park_until_signal(
+    thread: &crate::os::task::thread::WasiThread,
+    timeout: Duration,
+) -> Option<Duration> {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    thread_local! {
+        // One waker per OS thread: the thread's signal subscribers keep a waker
+        // until the next signal, and they drop one that `will_wake` the same as a
+        // waker they hold, so repeated sleeps do not grow that list.
+        static UNPARK: std::task::Waker =
+            std::task::Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
+    }
+    let waker = UNPARK.with(|w| w.clone());
+    let start = std::time::Instant::now();
+    // A timeout too far ahead for an Instant waits without a deadline.
+    let deadline = start.checked_add(timeout);
+    loop {
+        if thread.has_signals_or_subscribe(&waker) {
+            let now = std::time::Instant::now();
+            return Some(match deadline {
+                Some(deadline) => deadline.saturating_duration_since(now),
+                None => timeout.saturating_sub(now - start),
+            });
+        }
+        match deadline {
+            Some(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                // Wakes early on an unpark, also a spurious one: the loop checks again.
+                std::thread::park_timeout(deadline - now);
+            }
+            None => std::thread::park(),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "sys"))]
+mod park_until_signal_tests {
+    use super::*;
+    use crate::os::task::{
+        control_plane::{ControlPlaneConfig, WasiControlPlane},
+        thread::WasiMemoryLayout,
+    };
+    use std::time::Instant;
+    use wasmer_types::ModuleHash;
+    use wasmer_wasix_types::{wasi::Signal, wasix::ThreadStartType};
+
+    fn main_thread() -> (WasiControlPlane, crate::os::task::thread::WasiThreadHandle) {
+        let plane = WasiControlPlane::new(ControlPlaneConfig {
+            max_task_count: None,
+            enable_asynchronous_threading: false,
+            enable_exponential_cpu_backoff: None,
+        });
+        let process = plane.new_process(ModuleHash::random()).unwrap();
+        let handle = process
+            .new_thread(WasiMemoryLayout::default(), ThreadStartType::MainThread)
+            .unwrap();
+        (plane, handle)
+    }
+
+    /// The blocking sleep of enable_blocking_sleep: a signal queued from another
+    /// thread ends a 1000 s park at once, with the time that was left.
+    #[test]
+    fn a_signal_ends_a_long_blocking_sleep_at_once() {
+        let (_plane, handle) = main_thread();
+        let thread = handle.as_thread();
+        let sender = thread.clone();
+        let start = Instant::now();
+        let kill = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sender.signal(Signal::Sigkill);
+        });
+        let left = park_until_signal(&thread, Duration::from_secs(1000));
+        let took = start.elapsed();
+        kill.join().unwrap();
+        let left = left.expect("the park ran out instead of ending on the signal");
+        assert!(took < Duration::from_secs(1), "the park took {took:?}");
+        assert!(left > Duration::from_secs(990), "left {left:?}");
+    }
+
+    /// Without a signal the park runs to its deadline; one already queued ends it
+    /// before it starts.
+    #[test]
+    fn the_blocking_sleep_runs_out_without_a_signal() {
+        let (_plane, handle) = main_thread();
+        let thread = handle.as_thread();
+        let start = Instant::now();
+        assert_eq!(park_until_signal(&thread, Duration::from_millis(30)), None);
+        assert!(start.elapsed() >= Duration::from_millis(30));
+
+        thread.signal(Signal::Sigusr1);
+        assert!(park_until_signal(&thread, Duration::from_secs(1000)).is_some());
     }
 }
