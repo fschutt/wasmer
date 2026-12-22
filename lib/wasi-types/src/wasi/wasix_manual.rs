@@ -690,6 +690,7 @@ unsafe impl ValueType for Fsstat {
 #[repr(C)]
 pub struct Filestat2Ext {
     /// Permission bits, `st_mode & 0o7777`. With [`Filestat2Ext::MODE`] set, 0 is a real 0o000.
+    /// A pipe has its type here as well (`S_IFIFO`): WASI's file types have none for it.
     pub mode: u32,
     /// The owner's user id as the guest sees it.
     pub uid: u32,
