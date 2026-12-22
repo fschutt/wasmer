@@ -2377,6 +2377,9 @@ impl WasiFs {
             }
             _ => (),
         }
+        // The libc asks the number of a folder for what it may open below it, also
+        // when the program has put something else there.
+        let below = self.get_dir_fd(fd)?.inner.rights_inheriting;
         let fd = self.get_fd(fd)?;
 
         let guard = fd.inode.read();
@@ -2402,7 +2405,7 @@ impl WasiFs {
             },
             fs_flags: fd.inner.flags,
             fs_rights_base: fd.inner.rights,
-            fs_rights_inheriting: fd.inner.rights_inheriting, // TODO(lachlan): Is this right?
+            fs_rights_inheriting: below,
         })
     }
 
@@ -3504,6 +3507,13 @@ impl WasiFs {
             }
         }
 
+        // What stood on the number of a folder is gone: the folder is there again.
+        // The libc starts its paths from it, and nothing else may take the number.
+        let folders = self.folders.read().unwrap();
+        if let Some((_, folder)) = folders.iter().find(|(number, _)| *number == fd) {
+            fd_map.insert(true, fd, folder.clone());
+        }
+
         CloseFdOutcome {
             skipped_preopen: false,
             removed: true,
@@ -4090,8 +4100,11 @@ mod tests {
         assert_eq!(before.first(), Some(&3));
         let root = fs.get_fd_inode(3).unwrap();
 
+        let of_folder = fs.fdstat(3).unwrap();
         fs.dup2_at(__WASI_STDOUT_FILENO, 3).unwrap();
-        assert_ne!(fs.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
+        let replaced = fs.fdstat(3).unwrap();
+        assert_ne!(replaced.fs_filetype, Filetype::Directory);
+        assert_eq!(replaced.fs_rights_inheriting, of_folder.fs_rights_inheriting);
         assert!(Arc::ptr_eq(&fs.get_dir_inode(3).unwrap().inner, &root.inner));
 
         let next = fs.fork();
@@ -4100,7 +4113,9 @@ mod tests {
         assert!(!folders_of(&next).contains(&3));
         assert_ne!(next.fdstat(3).unwrap().fs_filetype, Filetype::Directory);
 
-        // closed again: the folder is back at 3, and nothing is left behind
+        // closed again: the folder is back at 3 at once, and nothing is left behind
+        fs.close_fd(3).unwrap();
+        assert_eq!(folders_of(fs), before);
         next.close_fd(3).unwrap();
         next.seat_folders();
         assert_eq!(folders_of(&next), before);
