@@ -1475,9 +1475,11 @@ impl WasiEnv {
                 } else {
                     // Another thread closes the files and then says how the process ended.
                     // Until then it has not ended, and this thread must not say it has.
+                    // Not with join(): a process that somebody waits for in its own name
+                    // hands its signals on to its children.
                     tokio::select! {
                         _ = timeout => {},
-                        _ = process.join() => {}
+                        _ = process.finished.await_termination() => {}
                     }
                 }
             })
