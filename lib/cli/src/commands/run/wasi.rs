@@ -66,7 +66,7 @@ use super::{
 };
 
 /// The network of `--net-via`.
-fn network_via(door: std::net::SocketAddr) -> Result<via::ViaNetworking> {
+fn network_via(door: std::net::SocketAddr, job: Option<&Path>) -> Result<via::ViaNetworking> {
     let auth = match std::env::var(NET_VIA_AUTH_VAR) {
         Err(std::env::VarError::NotPresent) => None,
         // the text itself is in no message
@@ -79,8 +79,17 @@ fn network_via(door: std::net::SocketAddr) -> Result<via::ViaNetworking> {
                 })?,
         ),
     };
-    via::ViaNetworking::new(door, auth)
-        .with_context(|| format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)"))
+    let network = via::ViaNetworking::new(door, auth)
+        .with_context(|| format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)"))?;
+    let Some(folder) = job else {
+        return Ok(network);
+    };
+    #[cfg(unix)]
+    return Ok(network.with_job(
+        virtual_net::job::JobLoopback::new(folder).context("--net-loopback")?,
+    ));
+    #[cfg(not(unix))]
+    bail!("--net-loopback={}: this system has no Unix sockets", folder.display());
 }
 
 #[derive(Debug, Parser, Clone, Default)]
@@ -201,6 +210,19 @@ pub struct Wasi {
         conflicts_with = "networking"
     )]
     pub net_via: Option<std::net::SocketAddr>,
+
+    /// The loopback of the guest, shared with every guest that gets the same folder: a port that one listens on is a Unix
+    /// socket in it, and 127.0.0.1 and [::1] of the others lead there.
+    ///
+    /// The folder is there already, belongs to this user and is closed for every other one (mode 0700). Nothing of it is a
+    /// port of the machine.
+    #[clap(
+        long = "net-loopback",
+        name = "FOLDER",
+        require_equals = true,
+        requires = "IP:PORT"
+    )]
+    pub net_loopback: Option<PathBuf>,
 
     /// Disables the TTY bridge
     #[clap(long = "no-tty")]
@@ -709,7 +731,7 @@ impl Wasi {
         };
 
         if let Some(door) = self.net_via {
-            rt.set_networking_implementation(network_via(door)?);
+            rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?);
         } else if has_networking {
             rt.set_networking_implementation(network);
         } else {
