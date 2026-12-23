@@ -1470,6 +1470,13 @@ impl WasiEnv {
                     process.terminate(process_exit_code);
                     process.signal_process(Signal::Sigquit);
                     process.disable_atomics();
+                } else {
+                    // Another thread closes the files and then says how the process ended.
+                    // Until then it has not ended, and this thread must not say it has.
+                    tokio::select! {
+                        _ = timeout => {},
+                        _ = process.join() => {}
+                    }
                 }
             })
         } else {
