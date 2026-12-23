@@ -49,6 +49,7 @@ pub mod mem_fs;
 pub mod mount_fs;
 pub mod null_file;
 pub mod passthru_fs;
+mod plain_path;
 pub mod random_file;
 pub mod read_only_fs;
 pub mod special_file;
