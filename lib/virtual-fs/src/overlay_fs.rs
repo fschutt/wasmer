@@ -77,6 +77,10 @@ where
         self.inner.size()
     }
 
+    fn lock_key(&self) -> Option<crate::FileKey> {
+        self.inner.lock_key()
+    }
+
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         self.inner.set_len(new_size)
     }
@@ -681,6 +685,29 @@ where
         stats.fs_type = crate::fs_stats::fs_type::OVERLAYFS;
         Ok(stats)
     }
+
+    /// The key from the layer that `metadata` reads the entry from.
+    fn lock_key_at(&self, path: &Path) -> Option<crate::FileKey> {
+        if ops::is_white_out(path).is_some() {
+            return None;
+        }
+        match self.primary.metadata(path) {
+            Ok(_) => return self.primary.lock_key_at(path),
+            Err(e) if should_continue(e) => {}
+            Err(_) => return None,
+        }
+        if ops::has_white_out(&self.primary, path) {
+            return None;
+        }
+        for fs in self.secondaries.filesystems() {
+            match fs.metadata(path) {
+                Ok(_) => return fs.lock_key_at(path),
+                Err(e) if should_continue(e) => continue,
+                Err(_) => return None,
+            }
+        }
+        None
+    }
 }
 
 impl<P, S> FileOpener for OverlayFileSystem<P, S>
@@ -823,6 +850,8 @@ where
     struct CopyOnWriteFile<P> {
         path: PathBuf,
         primary: Arc<P>,
+        // Lock key of the lower (secondary) file, taken at open.
+        lower_key: Option<crate::FileKey>,
         state: CowState,
         readable: bool,
         append: bool,
@@ -1138,6 +1167,17 @@ where
             self.state.as_ref().size()
         }
 
+        /// The key of the file it reads or writes now: the lower file until
+        /// the first write copies it up, then the copy in the upper layer.
+        fn lock_key(&self) -> Option<crate::FileKey> {
+            // The lower file's key until the copy is done. After that the
+            // copy's key, and the lower key again if the copy has none.
+            match &self.state {
+                CowState::Copied(copy) => copy.lock_key().or_else(|| self.lower_key.clone()),
+                _ => self.lower_key.clone(),
+            }
+        }
+
         fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
             self.new_size = Some(new_size);
             replace_with_or_abort(&mut self.state, |state| match state {
@@ -1366,6 +1406,7 @@ where
     Ok(Box::new(CopyOnWriteFile::<P> {
         path: path.to_path_buf(),
         primary: primary.clone(),
+        lower_key: file.lock_key(),
         state: CowState::ReadOnly(file),
         readable: conf.read,
         append: conf.append,

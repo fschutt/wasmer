@@ -88,6 +88,10 @@ impl FileSystem for PassthruFileSystem {
     fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
         self.fs.statfs(path)
     }
+
+    fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
+        self.fs.lock_key_at(path)
+    }
 }
 
 #[cfg(test)]

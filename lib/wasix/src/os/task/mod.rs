@@ -2,6 +2,7 @@
 
 pub mod backoff;
 pub mod control_plane;
+pub mod file_locks;
 pub mod process;
 pub mod process_group;
 pub mod signal;
