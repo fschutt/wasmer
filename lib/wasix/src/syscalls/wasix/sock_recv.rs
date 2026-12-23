@@ -131,7 +131,7 @@ pub(super) fn sock_recv_internal<M: MemorySize>(
                 let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                     .slice(&memory, iovs.buf_len)
                     .map_err(mem_error_to_wasi)?
-                    .access()
+                    .output()
                     .map_err(mem_error_to_wasi)?;
 
                 let nonblocking = nonblocking_flag || fd.inner.flags.contains(Fdflags::NONBLOCK);

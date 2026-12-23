@@ -22,7 +22,7 @@ use std::cell::UnsafeCell;
 use std::convert::TryInto;
 use std::ptr::NonNull;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use wasmer_types::{Bytes, DirtyScan, MemoryError, MemoryStyle, MemoryType, Pages, WASM_PAGE_SIZE};
@@ -48,9 +48,10 @@ struct WasmMmap {
     /// first fork that wants it, then kept (and inherited by copies).
     scan: Option<bool>,
     /// An object that may shrink was mapped into this memory once (a host
-    /// file): its pages can fault, so the engine copies this memory's
-    /// bytes with `guarded_copy`. Kept for good, and by copies.
-    may_fault: bool,
+    /// file), or that is expected (`expect_faults`): its pages can fault, so
+    /// the engine copies this memory's bytes with `guarded_copy`. Kept for
+    /// good, and by copies.
+    may_fault: AtomicBool,
 }
 
 /// What holds the private bytes of a memory (the bytes no segment covers).
@@ -311,12 +312,17 @@ impl WasmMmap {
             private,
             segments,
             scan: self.scan,
-            may_fault: self.may_fault,
+            may_fault: AtomicBool::new(self.may_fault()),
         })
     }
 
     fn may_fault(&self) -> bool {
+        self.may_fault.load(Ordering::Relaxed)
+    }
+
+    fn expect_faults(&self) {
         self.may_fault
+            .fetch_or(crate::guarded_copy::SUPPORTED, Ordering::Relaxed);
     }
 
     fn backing(&self) -> MemoryBacking {
@@ -482,7 +488,7 @@ impl WasmMmap {
         Self::map_segment(&mut self.alloc, &segment).map_err(|e| MemoryError::InvalidMemory {
             reason: e.to_string(),
         })?;
-        self.may_fault |= may_shrink;
+        *self.may_fault.get_mut() |= may_shrink;
         self.cut_segments(start, start + len);
         let at = self.segments.partition_point(|s| s.end() <= start);
         self.segments.insert(at, segment);
@@ -673,7 +679,7 @@ impl WasmMmap {
             private: Private::Layered(runs),
             segments: self.segments.clone(),
             scan: self.scan,
-            may_fault: self.may_fault,
+            may_fault: AtomicBool::new(self.may_fault()),
         })
     }
 
@@ -1204,7 +1210,7 @@ impl VMOwnedMemory {
                 private,
                 segments: Vec::new(),
                 scan: None,
-                may_fault: false,
+                may_fault: AtomicBool::new(false),
             };
 
             Ok(Self {
@@ -1313,6 +1319,10 @@ impl LinearMemory for VMOwnedMemory {
 
     fn may_fault(&self) -> bool {
         self.mmap.may_fault()
+    }
+
+    fn expect_faults(&self) {
+        self.mmap.expect_faults();
     }
 
     fn map_object(
@@ -1585,6 +1595,10 @@ impl LinearMemory for VMSharedMemory {
         self.mmap.read().unwrap().may_fault()
     }
 
+    fn expect_faults(&self) {
+        self.mmap.read().unwrap().expect_faults();
+    }
+
     fn copy_on_write(
         &self,
         scan: DirtyScan,
@@ -1727,6 +1741,10 @@ impl LinearMemory for VMMemory {
 
     fn may_fault(&self) -> bool {
         self.0.may_fault()
+    }
+
+    fn expect_faults(&self) {
+        self.0.expect_faults();
     }
 
     fn copy_on_write(
@@ -1995,6 +2013,12 @@ where
     fn may_fault(&self) -> bool {
         false
     }
+
+    /// Guards this memory from now on, before anything that can fault is
+    /// mapped: an access that already runs when a mapping comes is not
+    /// guarded otherwise. Does nothing where the guarded copy is missing (no
+    /// file is mapped there either).
+    fn expect_faults(&self) {}
 
     /// Copies this memory for a fork. Where the host can, parent and copy
     /// then share their pages copy-on-write (see `WasmMmap::cow_copy`);

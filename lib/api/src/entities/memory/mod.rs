@@ -263,6 +263,15 @@ impl Memory {
         self.0.discard(store, start, len)
     }
 
+    /// Copy guarded from now on, before an object whose pages can fault is
+    /// mapped (a file that shrinks, a mapping without the right to write).
+    /// The first such [`Self::map_object`] does the same, but too late for an
+    /// access of another thread that already runs. Call it before a program
+    /// that can map files starts.
+    pub fn expect_faults(&self, store: &impl AsStoreRef) {
+        self.0.expect_faults(store);
+    }
+
     /// If `addr` lies in an object mapped shared: that object's attachment
     /// of type `T` (one per object and type) and the offset of `addr` in
     /// the object. Every memory that maps the object finds the same

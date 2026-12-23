@@ -196,7 +196,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                     .slice(&memory, iovs.buf_len)
                                     .map_err(mem_error_to_wasi)?
-                                    .access()
+                                    .output()
                                     .map_err(mem_error_to_wasi)?;
                                 let r = handle.read(buf.as_mut()).await.map_err(|err| {
                                     let err = From::<std::io::Error>::from(err);
@@ -262,7 +262,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                     .slice(&memory, iovs.buf_len)
                                     .map_err(mem_error_to_wasi)?
-                                    .access()
+                                    .output()
                                     .map_err(mem_error_to_wasi)?;
 
                                 let local_read = socket
@@ -320,7 +320,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                     .slice(&memory, iovs.buf_len)
                                     .map_err(mem_error_to_wasi)?
-                                    .access()
+                                    .output()
                                     .map_err(mem_error_to_wasi)?;
 
                                 let local_read = match nonblocking {
@@ -376,7 +376,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                     .slice(&memory, iovs.buf_len)
                                     .map_err(mem_error_to_wasi)?
-                                    .access()
+                                    .output()
                                     .map_err(mem_error_to_wasi)?;
 
                                 let local_read = match nonblocking {
