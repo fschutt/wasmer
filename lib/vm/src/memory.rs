@@ -721,9 +721,8 @@ impl VMOwnedMemory {
                 MemoryBacking::Anonymous => None,
                 MemoryBacking::Object => {
                     // Size the object for the largest the memory can get, so
-                    // a moving grow need not resize it (macOS resizes a
-                    // shm object only once). It is sparse: only written
-                    // pages cost memory.
+                    // a moving grow need not resize it. It is sparse: only
+                    // written pages cost memory.
                     let most = memory
                         .maximum
                         .unwrap_or_else(Pages::max_value)
