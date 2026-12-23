@@ -66,7 +66,11 @@ async fn every_open_of_a_file_gets_the_same_object() {
     let (mut a, mut b) = (open(&fs, true), open(&fs, true));
     assert_eq!(ino(&mut a), ino(&mut b));
     let other = FileSystem::default();
-    assert_ne!(ino(&mut a), ino(&mut open(&other, true)), "another file system");
+    assert_ne!(
+        ino(&mut a),
+        ino(&mut open(&other, true)),
+        "another file system"
+    );
 }
 
 #[tokio::test]
@@ -118,4 +122,35 @@ fn zeros_stay_sparse() {
     assert!(back == bytes);
     assert!(host.file.metadata().unwrap().blocks() * 512 <= 128 << 10);
     assert_eq!(host.read_at(&mut back, bytes.len() + 1).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_long_hole_takes_no_memory() {
+    use std::os::unix::fs::MetadataExt;
+    const LONG: u64 = 1 << 40;
+    let fs = FileSystem::default();
+    let mut file = open(&fs, true);
+    file.write_all(b"abc").await.unwrap();
+    // One hole by a write far behind the end, one by the length of the file.
+    file.seek(io::SeekFrom::Start(LONG)).await.unwrap();
+    file.write_all(b"end").await.unwrap();
+    file.set_len(2 * LONG).unwrap();
+    assert_eq!(file.size(), 2 * LONG);
+    let object = File::from(file.host_file().unwrap().unwrap().fd);
+    assert!(object.metadata().unwrap().blocks() * 512 <= 1 << 20);
+
+    let mut bytes = [1u8; 4];
+    file.rewind().await.unwrap();
+    file.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"abc\0");
+    file.seek(io::SeekFrom::Start(LONG - 1)).await.unwrap();
+    file.read_exact(&mut bytes).await.unwrap();
+    assert_eq!(&bytes, b"\0end");
+
+    // Cut short and made longer again: what was behind the cut is gone.
+    file.set_len(1).unwrap();
+    file.set_len(2 * LONG).unwrap();
+    file.seek(io::SeekFrom::Start(LONG)).await.unwrap();
+    file.read_exact(&mut bytes[..3]).await.unwrap();
+    assert_eq!(&bytes[..3], [0; 3]);
 }
