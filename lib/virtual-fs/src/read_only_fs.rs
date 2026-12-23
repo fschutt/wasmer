@@ -187,6 +187,14 @@ impl VirtualFile for ReadOnlyFile {
         self.0.is_open()
     }
 
+    fn links(&self) -> Option<u64> {
+        self.0.links()
+    }
+
+    fn stat(&self) -> Result<OpenFileStat> {
+        self.0.stat()
+    }
+
     fn lock_key(&self) -> Option<FileKey> {
         self.0.lock_key()
     }
