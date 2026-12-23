@@ -1,5 +1,5 @@
 use super::*;
-use crate::syscalls::*;
+use crate::{fs::NoEntryName, syscalls::*};
 
 /// ### `path_symlink()`
 /// Create a symlink
@@ -63,11 +63,15 @@ pub fn path_symlink_internal(
     let (memory, mut state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
 
     let base_fd = state.fs.get_dir_fd(fd)?;
-    let new_path_path = std::path::Path::new(new_path);
-    let (target_parent_inode, owner, entry_name) =
-        state
-            .fs
-            .get_owned_parent_inode_at_path(inodes, fd, new_path_path, true)?;
+    let (target_parent_inode, owner, entry_name) = state.fs.get_owned_parent_of_entry(
+        inodes,
+        fd,
+        new_path,
+        true,
+        |no_name| match no_name {
+            NoEntryName::Root | NoEntryName::Dot | NoEntryName::DotDot => Errno::Exist,
+        },
+    )?;
     state
         .fs
         .check_path_right(&base_fd, &owner, Rights::PATH_SYMLINK)?;
@@ -92,7 +96,7 @@ pub fn path_symlink_internal(
             | Kind::Epoll { .. } => return Err(Errno::Inval),
             Kind::File { .. } | Kind::Symlink { .. } | Kind::Buffer { .. } => {
                 unreachable!(
-                    "get_owned_parent_inode_at_path returned something other than a Dir or Root"
+                    "get_owned_parent_of_entry returned something other than a Dir or Root"
                 )
             }
         }

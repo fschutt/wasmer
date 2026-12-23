@@ -61,7 +61,7 @@ pub(crate) use self::inode_guard::{
     InodeValFileReadGuard, InodeValFileWriteGuard, WasiStateFileGuard,
 };
 pub use self::notification::NotificationInner;
-pub(crate) use self::path_posix::{PosixPath, PosixPathBuf, PosixPathComponent};
+pub(crate) use self::path_posix::{NoEntryName, PosixPath, PosixPathBuf, PosixPathComponent};
 use crate::{
     ALL_RIGHTS,
     bin_factory::BinaryPackage,
@@ -2317,6 +2317,36 @@ impl WasiFs {
             self.get_owned_inode_at_path(inodes, base, parent_dir.as_str(), follow_symlinks)?
         };
         Ok((parent, owner, new_entity_name))
+    }
+
+    /// [`Self::get_owned_parent_inode_at_path`] for a call that makes, moves or removes
+    /// the entry a path ends with. An empty path is `ENOENT`, and `refused` gives the
+    /// error of the call for a path that ends with no name. `folder/.` must not get any
+    /// further: it is its own parent, and a call that locks both would wait for itself.
+    pub(crate) fn get_owned_parent_of_entry(
+        &self,
+        inodes: &WasiInodes,
+        base: WasiFd,
+        path: &str,
+        follow_symlinks: bool,
+        refused: impl Fn(NoEntryName) -> Errno,
+    ) -> Result<(InodeGuard, InodeGuard, String), Errno> {
+        if path.is_empty() {
+            return Err(Errno::Noent);
+        }
+        let no_name = PosixPath::new(path).no_entry_name();
+        if no_name == Some(NoEntryName::Root) {
+            return Err(refused(NoEntryName::Root));
+        }
+        let found =
+            self.get_owned_parent_inode_at_path(inodes, base, Path::new(path), follow_symlinks)?;
+        if !matches!(found.0.read().deref(), Kind::Dir { .. } | Kind::Root { .. }) {
+            return Err(Errno::Notdir);
+        }
+        match no_name {
+            Some(no_name) => Err(refused(no_name)),
+            None => Ok(found),
+        }
     }
 
     pub fn get_fd(&self, fd: WasiFd) -> Result<Fd, Errno> {
