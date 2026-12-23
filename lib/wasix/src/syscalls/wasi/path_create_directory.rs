@@ -84,7 +84,10 @@ pub(crate) fn path_create_directory_internal_mode(
     match guard.deref_mut() {
         Kind::Dir { entries, path, .. } => {
             if let Some(child) = entries.get(&dir_name) {
-                return Err(Errno::Exist);
+                if !state.fs.is_deleted_outside(child) {
+                    return Err(Errno::Exist);
+                }
+                entries.remove(&dir_name);
             }
 
             let mut new_dir_path = path.clone();
