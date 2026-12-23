@@ -979,12 +979,16 @@ impl WasiEnvBuilder {
                     // All good
                 }
                 Err(FsError::EntryNotFound) => {
-                    fs_backing.create_dir(dir).map_err(|err| {
-                        WasiStateCreationError::WasiFsSetupError(format!(
-                            "Could not create specified current directory at '{}': {err}",
-                            dir.display()
-                        ))
-                    })?;
+                    match fs_backing.create_dir(dir) {
+                        // Another program that starts there may have made it by now.
+                        Ok(()) | Err(FsError::AlreadyExists) => {}
+                        Err(err) => {
+                            return Err(WasiStateCreationError::WasiFsSetupError(format!(
+                                "Could not create specified current directory at '{}': {err}",
+                                dir.display()
+                            )));
+                        }
+                    }
                 }
                 Err(err) => {
                     return Err(WasiStateCreationError::WasiFsSetupError(format!(
