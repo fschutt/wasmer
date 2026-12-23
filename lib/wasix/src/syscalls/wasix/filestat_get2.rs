@@ -114,7 +114,8 @@ fn path_filestat_get2_internal(
 
     let st_ino = file_inode.ino().as_u64();
     let guard = file_inode.read();
-    let mut stat = if file_inode.is_preopened {
+    // the root has no file system behind it that could answer
+    let mut stat = if matches!(guard.deref(), Kind::Root { .. }) {
         *file_inode.stat.read().unwrap().deref()
     } else {
         state.fs.get_stat_for_kind(guard.deref())?
