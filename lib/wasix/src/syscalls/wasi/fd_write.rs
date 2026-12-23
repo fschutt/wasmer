@@ -1,5 +1,7 @@
 use std::task::Waker;
 
+use virtual_fs::PipeTx;
+
 use super::*;
 #[cfg(feature = "journal")]
 use crate::{
@@ -227,20 +229,20 @@ impl<'a, M: MemorySize> FdWriteSource<'a, M> {
                         continue;
                     }
 
-                    let buf = WasmPtr::<u8, M>::new(iov.buf)
+                    let start = skip.saturating_sub(iov_start);
+                    let take = room.min(len - start);
+                    // To read a shared memory copies it: only the part that is needed.
+                    let part = WasmPtr::<u8, M>::new(iov.buf)
                         .slice(memory, iov.buf_len)
                         .map_err(mem_error_to_wasi)?
-                        .access()
-                        .map_err(mem_error_to_wasi)?;
-                    let buf = buf.as_ref();
-
-                    let start = skip.saturating_sub(iov_start);
-                    if start >= buf.len() {
-                        continue;
+                        .subslice(start as u64..(start + take) as u64);
+                    if coalesced.is_empty() {
+                        coalesced = part.read_to_vec().map_err(mem_error_to_wasi)?;
+                    } else {
+                        let part = part.access().map_err(mem_error_to_wasi)?;
+                        coalesced.try_reserve(take).map_err(|_| Errno::Nomem)?;
+                        coalesced.extend_from_slice(part.as_ref());
                     }
-                    let take = room.min(buf.len() - start);
-                    coalesced.try_reserve(take).map_err(|_| Errno::Nomem)?;
-                    coalesced.extend_from_slice(&buf[start..start + take]);
                 }
 
                 Ok(Cow::Owned(coalesced))
@@ -252,6 +254,75 @@ impl<'a, M: MemorySize> FdWriteSource<'a, M> {
             }
         }
     }
+}
+
+/// Writes to a pipe or to one end of a socket pair, as Linux does. A blocking write waits
+/// until all is in the pipe, a non-blocking one puts in what there is room for.
+///
+/// A guest handler that runs while the write waits ends it: with the count of what is in the
+/// pipe, or while nothing is with EINTR (with SA_RESTART it starts again).
+///
+/// The caller holds no lock that a reader of the pipe could need.
+fn write_to_pipe<M: MemorySize>(
+    ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+    mut tx: PipeTx,
+    data: &FdWriteSource<'_, M>,
+    nonblocking: bool,
+) -> WasiResult<usize> {
+    let mut written = 0usize;
+    let ended = 'write: loop {
+        let memory = unsafe { ctx.data().memory_view(ctx) };
+        let piece = match data {
+            FdWriteSource::Iovs { .. } => {
+                match data.coalesce_from(&memory, written, MAX_STREAM_COALESCE) {
+                    Ok(piece) if piece.is_empty() => return Ok(Ok(written)),
+                    Ok(piece) => piece,
+                    Err(err) => break err,
+                }
+            }
+            // From a journal. The reader of the pipe does not run yet.
+            FdWriteSource::Buffer(data) => match tx.restore(data) {
+                Ok(()) => return Ok(Ok(data.len())),
+                Err(err) => break map_io_err(err),
+            },
+        };
+
+        let mut rest = piece.as_ref();
+        while !rest.is_empty() {
+            let mut res = std::io::Write::write(&mut tx, rest).map_err(map_io_err);
+            if res == Err(Errno::Again) && !nonblocking {
+                res = __asyncify_light_until_signal(ctx.data(), async {
+                    virtual_fs::AsyncWriteExt::write(&mut tx, rest)
+                        .await
+                        .map_err(map_io_err)
+                })?;
+            }
+            match res {
+                Ok(count) => {
+                    written += count;
+                    rest = &rest[count..];
+                }
+                Err(Errno::Intr) => {
+                    let after = if written == 0 {
+                        AfterHandler::InterruptUnlessRestart
+                    } else {
+                        AfterHandler::Interrupt
+                    };
+                    if !rerun_after_signals_unless(ctx, after)? {
+                        break 'write Errno::Intr;
+                    }
+                }
+                Err(err) => break 'write err,
+            }
+        }
+    };
+
+    if ended == Errno::Pipe {
+        ctx.data().process.signal_own_threads(Signal::Sigpipe);
+        wasi_try_ok_ok!(WasiEnv::process_signals_and_exit(ctx)?);
+    }
+    // The write tells what is in the pipe, and why it ended only when nothing is.
+    Ok(if written > 0 { Ok(written) } else { Err(ended) })
 }
 
 /// Writes `data` to `fd` at `position`, or where the file of the descriptor stands without one.
@@ -467,127 +538,20 @@ pub(crate) fn fd_write_internal<M: MemorySize>(
                     return Ok(Err(Errno::Badf));
                 }
                 Kind::PipeTx { tx } => {
-                    let mut written = 0usize;
+                    let tx = tx.clone();
+                    // A reader and the close of the descriptor need the lock while this waits.
+                    drop(guard);
 
-                    match &data {
-                        FdWriteSource::Iovs { iovs, iovs_len } => {
-                            let mut raise_sigpipe = false;
-                            let iovs_arr = wasi_try_ok_ok!(
-                                iovs.slice(&memory, *iovs_len).map_err(mem_error_to_wasi)
-                            );
-                            let iovs_arr =
-                                wasi_try_ok_ok!(iovs_arr.access().map_err(mem_error_to_wasi));
-                            for iovs in iovs_arr.iter() {
-                                let buf = wasi_try_ok_ok!(
-                                    WasmPtr::<u8, M>::new(iovs.buf)
-                                        .slice(&memory, iovs.buf_len)
-                                        .map_err(mem_error_to_wasi)
-                                );
-                                let buf = wasi_try_ok_ok!(buf.access().map_err(mem_error_to_wasi));
-                                let write_result = std::io::Write::write(tx, buf.as_ref());
-                                let local_written = match write_result {
-                                    Ok(w) => w,
-                                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                                        // Need to do this to avoid double borrow on ctx with iovs_arr
-                                        raise_sigpipe = true;
-                                        break;
-                                    }
-                                    Err(e) => return Ok(Err(map_io_err(e))),
-                                };
-
-                                written += local_written;
-                                if local_written != buf.len() {
-                                    break;
-                                }
-                            }
-
-                            drop(iovs_arr);
-
-                            if raise_sigpipe {
-                                // The handler of the guest may write to this pipe again (2>&1): the lock goes first
-                                drop(guard);
-                                env.process.signal_own_threads(Signal::Sigpipe);
-                                wasi_try_ok_ok!(WasiEnv::process_signals_and_exit(ctx)?);
-                                return Ok(Err(Errno::Pipe));
-                            }
-                        }
-                        FdWriteSource::Buffer(data) => {
-                            match std::io::Write::write_all(tx, data) {
-                                Ok(()) => (),
-                                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                                    drop(guard);
-                                    env.process.signal_own_threads(Signal::Sigpipe);
-                                    wasi_try_ok_ok!(WasiEnv::process_signals_and_exit(ctx)?);
-                                    return Ok(Err(Errno::Pipe));
-                                }
-                                Err(e) => return Ok(Err(map_io_err(e))),
-                            };
-                            written += data.len();
-                        }
-                    }
-
+                    let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
+                    let written = wasi_try_ok_ok!(write_to_pipe(ctx, tx, &data, nonblocking)?);
                     (written, false, true)
                 }
                 Kind::DuplexPipe { pipe } => {
-                    let mut written = 0usize;
+                    let tx = pipe.tx().clone();
+                    drop(guard);
 
-                    match &data {
-                        FdWriteSource::Iovs { iovs, iovs_len } => {
-                            let mut raise_sigpipe = false;
-                            let iovs_arr = wasi_try_ok_ok!(
-                                iovs.slice(&memory, *iovs_len).map_err(mem_error_to_wasi)
-                            );
-                            let iovs_arr =
-                                wasi_try_ok_ok!(iovs_arr.access().map_err(mem_error_to_wasi));
-                            for iovs in iovs_arr.iter() {
-                                let buf = wasi_try_ok_ok!(
-                                    WasmPtr::<u8, M>::new(iovs.buf)
-                                        .slice(&memory, iovs.buf_len)
-                                        .map_err(mem_error_to_wasi)
-                                );
-                                let buf = wasi_try_ok_ok!(buf.access().map_err(mem_error_to_wasi));
-                                let write_result = std::io::Write::write(pipe, buf.as_ref());
-                                let local_written = match write_result {
-                                    Ok(w) => w,
-                                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                                        // Need to do this to avoid double borrow on ctx with iovs_arr
-                                        raise_sigpipe = true;
-                                        break;
-                                    }
-                                    Err(e) => return Ok(Err(map_io_err(e))),
-                                };
-
-                                written += local_written;
-                                if local_written != buf.len() {
-                                    break;
-                                }
-                            }
-
-                            drop(iovs_arr);
-
-                            if raise_sigpipe {
-                                // The handler of the guest may write to this pipe again (2>&1): the lock goes first
-                                drop(guard);
-                                env.process.signal_own_threads(Signal::Sigpipe);
-                                wasi_try_ok_ok!(WasiEnv::process_signals_and_exit(ctx)?);
-                                return Ok(Err(Errno::Pipe));
-                            }
-                        }
-                        FdWriteSource::Buffer(data) => {
-                            match std::io::Write::write_all(pipe, data) {
-                                Ok(()) => (),
-                                Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
-                                    drop(guard);
-                                    env.process.signal_own_threads(Signal::Sigpipe);
-                                    wasi_try_ok_ok!(WasiEnv::process_signals_and_exit(ctx)?);
-                                    return Ok(Err(Errno::Pipe));
-                                }
-                                Err(e) => return Ok(Err(map_io_err(e))),
-                            };
-                            written += data.len();
-                        }
-                    }
-
+                    let nonblocking = fd_flags.contains(Fdflags::NONBLOCK);
+                    let written = wasi_try_ok_ok!(write_to_pipe(ctx, tx, &data, nonblocking)?);
                     (written, false, true)
                 }
                 Kind::Dir { .. } | Kind::Root { .. } => {

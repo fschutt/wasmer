@@ -6,6 +6,10 @@ use crate::{
     syscalls::*,
 };
 
+/// How many bytes one direction of a stream socket pair holds: the send buffer that
+/// Linux gives a socket (`net.core.wmem_default`).
+const SOCKET_CAPACITY: usize = 212_992;
+
 // FIXME
 /// ### `sock_pair()`
 /// Create an interconnected socket pair; or at least it's supposed to.
@@ -56,7 +60,7 @@ pub fn sock_pair<M: MemorySize>(
 
     // FIXME: currently, socket properties are ignored outright, since they
     // make no sense for the underlying pipe
-    let (fd1, fd2) = wasi_try_ok!(sock_pair_internal(&mut ctx, None, None));
+    let (fd1, fd2) = wasi_try_ok!(sock_pair_internal(&mut ctx, ty, None, None));
 
     #[cfg(feature = "journal")]
     if ctx.data().enable_journal {
@@ -76,12 +80,18 @@ pub fn sock_pair<M: MemorySize>(
 
 pub(crate) fn sock_pair_internal(
     ctx: &mut FunctionEnvMut<'_, WasiEnv>,
+    ty: Socktype,
     with_fd1: Option<WasiFd>,
     with_fd2: Option<WasiFd>,
 ) -> Result<(WasiFd, WasiFd), Errno> {
     let env = ctx.data();
     let (memory, state, inodes) = unsafe { env.get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-    let (end1, end2) = Pipe::channel();
+    let (end1, end2) = if ty == Socktype::Stream {
+        Pipe::channel_with_capacity(SOCKET_CAPACITY)
+    } else {
+        // each message stays apart
+        Pipe::channel()
+    };
 
     // Report a proper socket filetype: callers (e.g. libuv's uv_guess_handle)
     // fstat socketpair fds to classify them, and the default filestat's
