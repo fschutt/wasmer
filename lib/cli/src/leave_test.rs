@@ -12,7 +12,11 @@ extern "C" fn handler() {
 /// This test in a process of its own, which ends the way `how` says: its exit code, and whether an exit handler ran.
 fn ended(how: &str) -> (Option<i32>, bool) {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "leave::tests::no_exit_handler_runs", "--nocapture"])
+        .args([
+            "--exact",
+            "leave::tests::no_exit_handler_runs",
+            "--nocapture",
+        ])
         .env(HOW, how)
         .output()
         .unwrap();
@@ -30,6 +34,10 @@ fn no_exit_handler_runs() {
         }
         std::process::exit(7);
     }
-    assert_eq!(ended("exit"), (Some(7), true), "the handler has to be seen where it runs");
+    assert_eq!(
+        ended("exit"),
+        (Some(7), true),
+        "the handler has to be seen where it runs"
+    );
     assert_eq!(ended("leave"), (Some(7), false));
 }
