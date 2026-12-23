@@ -1468,7 +1468,9 @@ impl WasiEnv {
                     // Otherwise a pending Sigquit can win the status race and
                     // make waiters observe a successful exit.
                     process.terminate(process_exit_code);
-                    process.signal_process(Signal::Sigquit);
+                    // Only its own threads: a program that somebody waits for
+                    // may have started a daemon, which goes on.
+                    process.signal_own_threads(Signal::Sigquit);
                     process.disable_atomics();
                 }
             })
