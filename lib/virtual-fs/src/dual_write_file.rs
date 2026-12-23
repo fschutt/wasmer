@@ -58,6 +58,14 @@ impl VirtualFile for DualWriteFile {
         self.inner.unlink()
     }
 
+    fn links(&self) -> Option<u64> {
+        self.inner.links()
+    }
+
+    fn stat(&self) -> crate::Result<crate::OpenFileStat> {
+        self.inner.stat()
+    }
+
     fn lock_key(&self) -> Option<crate::FileKey> {
         self.inner.lock_key()
     }
