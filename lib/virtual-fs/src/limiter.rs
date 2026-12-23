@@ -18,8 +18,22 @@ pub trait FsMemoryLimiter: Send + Sync + std::fmt::Debug {
 
 pub type DynFsMemoryLimiter = Arc<dyn FsMemoryLimiter + Send + Sync>;
 
+/// The capacity a buffer of `capacity` bytes takes to hold `len`: twice what it
+/// has, so that a file written in small pieces is not copied for each.
+fn next_capacity(capacity: usize, len: usize) -> usize {
+    capacity.saturating_mul(2).max(len)
+}
+
+/// Makes room for `capacity` bytes. A file grows by what a program asks for, so
+/// memory that is not there is an error of the program and not of the host.
+fn reserve(data: &mut Vec<u8>, capacity: usize) -> Result<(), FsError> {
+    data.try_reserve_exact(capacity.saturating_sub(data.len()))
+        .map_err(|_| FsError::StorageFull)
+}
+
 #[cfg(feature = "tracking")]
 mod tracked_vec {
+    use super::{next_capacity, reserve};
     use crate::FsError;
 
     use super::DynFsMemoryLimiter;
@@ -88,33 +102,55 @@ mod tracked_vec {
         }
 
         pub fn resize(&mut self, new_len: usize, value: u8) -> Result<(), FsError> {
-            let old_capacity = self.data.capacity();
+            self.make_room(new_len)?;
             self.data.resize(new_len, value);
-            if let Some(limiter) = &self.limiter {
-                let new = self.data.capacity() - old_capacity;
-                limiter.on_grow(new)?;
-            }
             Ok(())
         }
 
         pub fn extend_from_slice(&mut self, other: &[u8]) -> Result<(), FsError> {
-            let old_capacity = self.data.capacity();
+            self.make_room(self.data.len().saturating_add(other.len()))?;
             self.data.extend_from_slice(other);
-            if let Some(limiter) = &self.limiter {
-                let new = self.data.capacity() - old_capacity;
-                limiter.on_grow(new)?;
-            }
             Ok(())
         }
 
         pub fn reserve_exact(&mut self, additional: usize) -> Result<(), FsError> {
-            let old_capacity = self.data.capacity();
-            self.data.reserve_exact(additional);
-            if let Some(limiter) = &self.limiter {
-                let new = self.data.capacity() - old_capacity;
-                limiter.on_grow(new)?;
+            self.grow_to(self.data.len().saturating_add(additional))
+        }
+
+        /// Room for `len` bytes, and for more to come where that is allowed.
+        fn make_room(&mut self, len: usize) -> Result<(), FsError> {
+            if len <= self.data.capacity() {
+                return Ok(());
             }
-            Ok(())
+            self.grow_to(next_capacity(self.data.capacity(), len))
+                .or_else(|_| self.grow_to(len))
+        }
+
+        /// Asks the limiter first: what it refuses is never allocated.
+        fn grow_to(&mut self, capacity: usize) -> Result<(), FsError> {
+            let old = self.data.capacity();
+            let Some(more) = capacity.checked_sub(old).filter(|more| *more > 0) else {
+                return Ok(());
+            };
+            if let Some(limiter) = &self.limiter {
+                limiter.on_grow(more)?;
+            }
+            let done = reserve(&mut self.data, capacity);
+            if let Some(limiter) = &self.limiter {
+                // The allocator may give more than it was asked for, or nothing.
+                match (self.data.capacity() - old).checked_sub(more) {
+                    Some(0) => {}
+                    Some(extra) => {
+                        if let Err(err) = limiter.on_grow(extra) {
+                            self.data.shrink_to(old);
+                            limiter.on_shrink(more);
+                            return Err(err);
+                        }
+                    }
+                    None => limiter.on_shrink(more),
+                }
+            }
+            done
         }
     }
 
@@ -143,6 +179,7 @@ mod tracked_vec {
 
 #[cfg(not(feature = "tracking"))]
 mod tracked_vec {
+    use super::{next_capacity, reserve};
     use crate::FsError;
 
     use super::DynFsMemoryLimiter;
@@ -185,18 +222,29 @@ mod tracked_vec {
         }
 
         pub fn resize(&mut self, new_len: usize, value: u8) -> Result<(), FsError> {
+            self.make_room(new_len)?;
             self.data.resize(new_len, value);
             Ok(())
         }
 
         pub fn extend_from_slice(&mut self, other: &[u8]) -> Result<(), FsError> {
+            self.make_room(self.data.len().saturating_add(other.len()))?;
             self.data.extend_from_slice(other);
             Ok(())
         }
 
         pub fn reserve_exact(&mut self, additional: usize) -> Result<(), FsError> {
-            self.data.reserve_exact(additional);
-            Ok(())
+            let len = self.data.len().saturating_add(additional);
+            reserve(&mut self.data, len)
+        }
+
+        /// Room for `len` bytes, and for more to come where there is memory.
+        fn make_room(&mut self, len: usize) -> Result<(), FsError> {
+            if len <= self.data.capacity() {
+                return Ok(());
+            }
+            let more = next_capacity(self.data.capacity(), len);
+            reserve(&mut self.data, more).or_else(|_| reserve(&mut self.data, len))
         }
     }
 
@@ -214,3 +262,7 @@ mod tracked_vec {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "limiter_test.rs"]
+mod tests;
