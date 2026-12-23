@@ -99,6 +99,7 @@ impl FileSystem {
                         mode,
                         owner: None,
                         file_id: None,
+                        links: None,
                     }
                 },
             }));
@@ -334,6 +335,7 @@ impl FileSystem {
                         mode: None,
                         owner: None,
                         file_id: None,
+                        links: None,
                     }
                 },
             }));
@@ -398,6 +400,7 @@ impl FileSystem {
                     mode: None,
                     owner: None,
                     file_id: None,
+                    links: None,
                 }
             },
         }));
@@ -1302,6 +1305,7 @@ impl Default for FileSystemInner {
                 mode: None,
                 owner: None,
                 file_id: None,
+                links: None,
             },
         }));
 
@@ -1898,7 +1902,7 @@ mod test_filesystem {
                         modified,
                         len: 0,
                         mode: None,
-        owner: None, file_id: Some(_),
+        owner: None, file_id: Some(_), links: None,
                     }) if accessed == created && created == modified && modified > 0
                 ));
 
@@ -1917,7 +1921,7 @@ mod test_filesystem {
                         modified,
                         len: 0,
                         mode: None,
-        owner: None, file_id: Some(_),
+        owner: None, file_id: Some(_), links: None,
                     } if accessed == created && created == modified && modified > 0
                 ));
 
@@ -1935,7 +1939,7 @@ mod test_filesystem {
                                 modified,
                                 len: 0,
                                 mode: None,
-            owner: None, file_id: Some(_),
+            owner: None, file_id: Some(_), links: None,
                             }) if
                                 accessed == foo_metadata.accessed &&
                                 created == foo_metadata.created &&
@@ -1953,7 +1957,7 @@ mod test_filesystem {
                                 modified,
                                 len: 0,
                                 mode: None,
-            owner: None, file_id: Some(_),
+            owner: None, file_id: Some(_), links: None,
                             }) if
                                 accessed <= foo_metadata.accessed &&
                                 created <= foo_metadata.created &&

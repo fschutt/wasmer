@@ -95,7 +95,7 @@ pub(crate) fn path_filestat_get_internal(
         *file_inode.stat.read().unwrap().deref()
     } else {
         let guard = file_inode.read();
-        state.fs.get_stat_for_kind(guard.deref())?
+        state.fs.stat_to_tell(&file_inode, guard.deref())?
     };
     stat.st_ino = st_ino;
     Ok(stat)

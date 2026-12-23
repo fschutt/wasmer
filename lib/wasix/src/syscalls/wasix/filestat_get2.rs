@@ -123,7 +123,7 @@ fn path_filestat_get2_internal(
     let mut stat = if matches!(guard.deref(), Kind::Root { .. }) {
         *file_inode.stat.read().unwrap().deref()
     } else {
-        state.fs.get_stat_for_kind(guard.deref())?
+        state.fs.stat_to_tell(&file_inode, guard.deref())?
     };
     stat.st_ino = st_ino;
     let extra = state
