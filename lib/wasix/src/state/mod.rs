@@ -169,6 +169,8 @@ pub(crate) struct WasiState {
     /// Which signals the guest handles and which handlers have SA_RESTART, as its libc
     /// reported them through `proc_sigaction`.
     pub sigactions: Mutex<crate::os::task::signal::SigactionTable>,
+    /// The file mode creation mask of the process (`proc_umask`).
+    pub umask: std::sync::atomic::AtomicU32,
     /// The real, effective and saved user and group ids of the process.
     /// Children inherit them; `proc_credentials_set` changes them. Read them
     /// with [`Self::credentials`].
@@ -334,6 +336,7 @@ impl WasiState {
             signal_handler_registered: std::sync::atomic::AtomicBool::new(false),
             // A fork keeps its parent's handlers.
             sigactions: Mutex::new(*self.sigactions.lock().unwrap()),
+            umask: self.umask.load(std::sync::atomic::Ordering::SeqCst).into(),
             credentials: Arc::new(Mutex::new(self.credentials())),
             instance_ids: self.instance_ids,
             preopen: self.preopen.clone(),
