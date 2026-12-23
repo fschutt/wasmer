@@ -335,6 +335,20 @@ impl BackendMemory {
         }
     }
 
+    /// Guard the engine's accesses from now on.
+    #[inline]
+    pub fn expect_faults(&self, store: &impl AsStoreRef) {
+        match self {
+            #[cfg(feature = "sys")]
+            Self::Sys(s) => s.expect_faults(store),
+            // No objects are mapped there.
+            #[allow(unreachable_patterns)]
+            _ => {
+                let _ = store;
+            }
+        }
+    }
+
     /// The attachment of type `T` of the object mapped shared at `addr`,
     /// and the offset of `addr` in that object.
     #[inline]

@@ -210,7 +210,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                             let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                 .slice(&memory, iovs.buf_len)
                                 .map_err(mem_error_to_wasi)?
-                                .access()
+                                .output()
                                 .map_err(mem_error_to_wasi)?;
                             // After the first data, a readv takes only what is there.
                             let r = if interruptible && total_read > 0 {
@@ -279,7 +279,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                             let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                 .slice(&memory, iovs.buf_len)
                                 .map_err(mem_error_to_wasi)?
-                                .access()
+                                .output()
                                 .map_err(mem_error_to_wasi)?;
 
                             // After the first data, a readv takes only what is there.
@@ -335,7 +335,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                             let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                 .slice(&memory, iovs.buf_len)
                                 .map_err(mem_error_to_wasi)?
-                                .access()
+                                .output()
                                 .map_err(mem_error_to_wasi)?;
 
                             // After the first data, a readv takes only what is there.
@@ -384,7 +384,7 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                             let mut buf = WasmPtr::<u8, M>::new(iovs.buf)
                                 .slice(&memory, iovs.buf_len)
                                 .map_err(mem_error_to_wasi)?
-                                .access()
+                                .output()
                                 .map_err(mem_error_to_wasi)?;
 
                             // After the first data, a readv takes only what is there.

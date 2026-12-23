@@ -173,6 +173,12 @@ impl Memory {
             .discard(start, len)
     }
 
+    pub(crate) fn expect_faults(&self, store: &impl AsStoreRef) {
+        self.handle
+            .get(store.as_store_ref().objects().as_sys())
+            .expect_faults();
+    }
+
     pub(crate) fn object_at(
         &self,
         store: &impl AsStoreRef,
