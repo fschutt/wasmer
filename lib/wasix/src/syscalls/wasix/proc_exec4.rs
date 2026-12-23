@@ -302,6 +302,10 @@ pub(crate) fn proc_exec4_impl<M: MemorySize>(
 
         match process {
             Ok(mut process) => {
+                // The new program runs on this thread's state from here on. A signal
+                // is for it, and the handler of the old program must not take it.
+                ctx.data_mut().replaced_by_exec = true;
+
                 // If we support deep sleeping then we switch to deep sleep mode
                 let env = ctx.data();
 
