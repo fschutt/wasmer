@@ -6,7 +6,8 @@ use crate::{
     state::context_switching::ContextSwitchingEnvironment,
     syscalls::{
         engine_unwind::{
-            engine_handle_rewind, engine_rewind, engine_unwind, engine_unwinds_through,
+            ENGINE_FORK_SECTION, engine_handle_rewind, engine_rewind, engine_unwind,
+            engine_unwinds_through,
         },
         *,
     },
@@ -91,6 +92,12 @@ pub fn proc_fork<M: MemorySize>(
         .inner()
         .static_module_instance_handles()
         .is_some_and(|handles| engine_unwinds_through(&handles.module_clone(), "proc_fork"));
+    if !engine_unwinds && static_module_asyncify(ctx.data()).is_none() {
+        warn!(
+            "fork: this program was built without asyncify and does not ask the engine for fork. Add the custom section {ENGINE_FORK_SECTION} to its wasm file, or run it with --engine-fork=all"
+        );
+        return Ok(Errno::Nosys);
+    }
     if engine_unwinds && copy_memory == Bool::False {
         // Such a module has no asyncify code that could run the child on
         // the stack of the parent. Its libc builds `vfork` on

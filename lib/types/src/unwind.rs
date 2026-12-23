@@ -53,6 +53,8 @@ pub struct UnwindImport {
     pub module: String,
     /// The name of the import.
     pub name: String,
+    /// Only for modules that carry a custom section of this name.
+    pub section: Option<String>,
 }
 
 impl UnwindImport {
@@ -61,7 +63,21 @@ impl UnwindImport {
         Self {
             module: module.into(),
             name: name.into(),
+            section: None,
         }
+    }
+
+    /// The same import, but only in modules that carry the custom section
+    /// `section`. Other modules are compiled as if it were not listed.
+    pub fn in_modules_with(mut self, section: impl Into<String>) -> Self {
+        self.section = Some(section.into());
+        self
+    }
+
+    fn applies_to(&self, module: &ModuleInfo) -> bool {
+        self.section
+            .as_ref()
+            .is_none_or(|section| module.custom_sections.contains_key(section))
     }
 }
 
@@ -93,9 +109,9 @@ pub fn resolve_unwind_imports(module: &ModuleInfo, imports: &[UnwindImport]) -> 
         let ImportIndex::Function(func_index) = index else {
             continue;
         };
-        let listed = imports
-            .iter()
-            .any(|import| import.module == key.module && import.name == key.field);
+        let listed = imports.iter().any(|import| {
+            import.module == key.module && import.name == key.field && import.applies_to(module)
+        });
         if listed && !roots.contains(func_index) {
             roots.push(*func_index);
         }

@@ -212,6 +212,29 @@ pub struct WasmFeatures {
     pub all: bool,
 }
 
+/// `--engine-fork`: the modules without asyncify that can fork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum EngineForkOf {
+    /// Those with the custom section `wasix.engine_fork`
+    #[default]
+    Marked,
+    /// All of them
+    All,
+    /// None of them
+    Never,
+}
+
+#[cfg(feature = "cranelift")]
+impl From<EngineForkOf> for wasmer_wasix::EngineFork {
+    fn from(which: EngineForkOf) -> Self {
+        match which {
+            EngineForkOf::Marked => Self::Marked,
+            EngineForkOf::All => Self::All,
+            EngineForkOf::Never => Self::Never,
+        }
+    }
+}
+
 #[derive(Debug, Clone, clap::Parser, Default)]
 /// The compiler options
 pub struct RuntimeOptions {
@@ -304,16 +327,16 @@ pub struct RuntimeOptions {
     #[clap(long = "enable-nan-canonicalization")]
     enable_nan_canonicalization: bool,
 
-    /// Compile WASIX modules without the code that unwinds the wasm stack
-    /// for `fork`.
+    /// Which WASIX modules without asyncify can fork, for example modules
+    /// that use wasm exceptions.
     ///
-    /// With that code, a module that was built without asyncify can fork,
-    /// for example a module that uses wasm exceptions. A module that does
-    /// not import `proc_fork` is compiled the same either way.
+    /// The engine adds code to them that unwinds the wasm stack for `fork`.
+    /// A large module then takes more time and memory to compile. A module
+    /// that does not import `proc_fork` is compiled the same either way.
     ///
     /// Available for Cranelift.
-    #[clap(long)]
-    disable_fork_unwind: bool,
+    #[clap(long, value_enum, value_name = "WHICH", default_value_t)]
+    engine_fork: EngineForkOf,
 
     /// Disable LLVM non-volatile memory operations.
     ///
@@ -614,9 +637,7 @@ impl RuntimeOptions {
             #[cfg(feature = "cranelift")]
             BackendType::Cranelift => {
                 let mut config = wasmer_compiler_cranelift::Cranelift::new();
-                if !self.disable_fork_unwind {
-                    config.unwind_imports(wasmer_wasix::engine_unwind_imports());
-                }
+                config.unwind_imports(wasmer_wasix::engine_unwind_imports(self.engine_fork.into()));
                 if self.enable_experimental_unaligned_memory_accesses {
                     config.allow_experimental_unaligned_memory_accesses(true);
                 }
@@ -778,9 +799,9 @@ impl BackendType {
             #[cfg(feature = "cranelift")]
             Self::Cranelift => {
                 let mut config = wasmer_compiler_cranelift::Cranelift::new();
-                if !runtime_opts.disable_fork_unwind {
-                    config.unwind_imports(wasmer_wasix::engine_unwind_imports());
-                }
+                config.unwind_imports(wasmer_wasix::engine_unwind_imports(
+                    runtime_opts.engine_fork.into(),
+                ));
                 if runtime_opts.experimental_artifact {
                     config.experimental_artifact(true);
                 }

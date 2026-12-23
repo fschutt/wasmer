@@ -357,6 +357,10 @@ impl Cranelift {
         for import in &self.unwind_imports {
             add(import.module.as_bytes());
             add(import.name.as_bytes());
+            if let Some(section) = &import.section {
+                add(b"section");
+                add(section.as_bytes());
+            }
         }
         hash
     }
