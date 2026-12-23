@@ -130,12 +130,23 @@ impl PipeRx {
         }
     }
 
-    pub fn set_interest_handler(&self, interest_handler: Box<dyn InterestHandler>) {
+    /// The handler hears at once of data that is there already and of a pipe
+    /// whose writers are gone, then of each change.
+    pub fn set_interest_handler(&self, mut interest_handler: Box<dyn InterestHandler>) {
         let Some(ref rx) = self.rx else {
             return;
         };
         let mut rx = rx.lock().unwrap();
-        rx.interest_handler.replace(interest_handler);
+        if !rx.is_empty() {
+            interest_handler.push_interest(InterestType::Readable);
+        }
+        if rx.has_no_writer() {
+            interest_handler.push_interest(InterestType::Closed);
+        }
+        let previous = rx.interest_handler.replace(interest_handler);
+        // what a handler holds may want this lock when it goes
+        drop(rx);
+        drop(previous);
     }
 
     pub fn remove_interest_handler(&self) -> Option<Box<dyn InterestHandler>> {
@@ -152,6 +163,16 @@ struct PipeReceiver {
     chan: mpsc::UnboundedReceiver<Vec<u8>>,
     buffer: Option<Bytes>,
     interest_handler: Option<Box<dyn InterestHandler>>,
+}
+
+impl PipeReceiver {
+    fn is_empty(&self) -> bool {
+        self.buffer.as_ref().is_none_or(|buffer| buffer.is_empty()) && self.chan.is_empty()
+    }
+
+    fn has_no_writer(&self) -> bool {
+        self.chan.sender_strong_count() == 0
+    }
 }
 
 impl Pipe {
@@ -198,6 +219,11 @@ impl Pipe {
         self.recv.close();
     }
 
+    /// Whether nobody can read what is written (`EPIPE`).
+    pub fn is_write_closed(&self) -> bool {
+        self.send.is_write_closed()
+    }
+
     pub fn set_interest_handler(&self, interest_handler: Box<dyn InterestHandler>) {
         self.recv.set_interest_handler(interest_handler);
     }
@@ -215,7 +241,24 @@ impl Default for Pipe {
 
 impl PipeTx {
     pub fn close(&mut self) {
-        _ = self.tx.take();
+        if self.tx.take().is_none() {
+            return;
+        }
+        // The last writer tells the other end that nothing more comes. Two that
+        // close at the same time may both tell it.
+        if let Some(rx_end) = self.rx_end.upgrade() {
+            let mut rx = rx_end.lock().unwrap();
+            if rx.has_no_writer()
+                && let Some(interest_handler) = rx.interest_handler.as_mut()
+            {
+                interest_handler.push_interest(InterestType::Closed);
+            }
+        }
+    }
+
+    /// Whether nobody can read what is written (`EPIPE`).
+    pub fn is_write_closed(&self) -> bool {
+        self.tx.as_ref().is_none_or(|tx| tx.is_closed())
     }
 
     pub fn poll_write_ready(self: Pin<&mut Self>) -> Poll<io::Result<usize>> {
@@ -240,6 +283,12 @@ impl PipeTx {
                 interest_handler.push_interest(InterestType::Readable);
             }
         }
+    }
+}
+
+impl Drop for PipeTx {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
