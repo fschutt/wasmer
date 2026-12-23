@@ -6,6 +6,7 @@ use bytes::{Buf, Bytes};
 use futures_util::Future;
 use smoltcp::storage::RingBuffer;
 use std::io::{self};
+use std::ops::RangeInclusive;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -14,6 +15,11 @@ use std::time::Duration;
 use std::{net::SocketAddr, task::Poll};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader};
 use virtual_mio::{ArcInterestHandler, InterestType};
+
+/// The sizes a program can give a buffer of a pair, whose memory is that of
+/// the host: a buffer of nothing would take no byte, and one without a limit
+/// would take all there is.
+const BUFFER_SIZES: RangeInclusive<usize> = 4 << 10..=4 << 20;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum State {
@@ -278,6 +284,8 @@ impl SocketBuffer {
         Ok(amt)
     }
 
+    /// Gives the buffer another size, within [`BUFFER_SIZES`], and not less
+    /// than what waits in it to be read.
     pub fn set_max_size(&self, new_size: usize) {
         let mut state = self.state.lock().unwrap();
         state.halt_immediate_poll_write = false;
@@ -288,6 +296,9 @@ impl SocketBuffer {
             existing.resize(amt, 0);
         }
 
+        let new_size = new_size
+            .clamp(*BUFFER_SIZES.start(), *BUFFER_SIZES.end())
+            .max(existing.len());
         state.buffer = RingBuffer::new(vec![0; new_size]);
         if !existing.is_empty() {
             let _ = state.buffer.enqueue_slice(&existing[..]);
@@ -723,5 +734,27 @@ mod tests {
         let before = wake.0.load(Ordering::SeqCst);
         assert_eq!(writer.try_send(b"abcdefgh").unwrap(), 4);
         assert!(wake.0.load(Ordering::SeqCst) > before);
+    }
+
+    #[test]
+    fn a_new_size_has_limits_and_loses_nothing_that_waits() {
+        let addr = "127.0.0.1:5432".parse().unwrap();
+        let (mut writer, mut reader) = TcpSocketHalf::channel(1 << 20, addr, addr);
+        let sent: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8).collect();
+        assert_eq!(writer.try_send(&sent).unwrap(), sent.len());
+        writer.set_send_buf_size(0).unwrap();
+        assert_eq!(reader.recv_buf_size().unwrap(), sent.len());
+        assert_eq!(
+            writer.try_send(b"more").unwrap_err(),
+            NetworkError::WouldBlock
+        );
+        let mut got = vec![std::mem::MaybeUninit::new(0u8); sent.len() + 1];
+        assert_eq!(reader.try_recv(&mut got, false).unwrap(), sent.len());
+        // SAFETY: the bytes were initialised above.
+        assert!((got.iter().zip(&sent)).all(|(got, sent)| unsafe { got.assume_init() } == *sent));
+        writer.set_send_buf_size(0).unwrap();
+        assert_eq!(writer.send_buf_size().unwrap(), *BUFFER_SIZES.start());
+        writer.set_send_buf_size(usize::MAX).unwrap();
+        assert_eq!(writer.send_buf_size().unwrap(), *BUFFER_SIZES.end());
     }
 }
