@@ -423,6 +423,33 @@ fn discard_zeroes_private_bytes_and_keeps_segments() {
     assert_eq!((bytes(&m)[0], bytes(&c)[0]), (0, 3));
 }
 
+#[test]
+fn discard_shows_the_object_of_a_private_segment_again() {
+    for backing in BACKINGS {
+        let mut m = memory(4, 8, MemoryStyle::Static, backing);
+        let object = filled_object(2 * WP, 7);
+        m.map_object(
+            WP as u64,
+            2 * WP as u64,
+            object.clone(),
+            0,
+            Sharing::Private,
+        )
+        .unwrap();
+        bytes(&m)[WP] = 1;
+        bytes(&m)[2 * WP] = 2;
+        m.discard(0, 2 * WP as u64).unwrap();
+        let b = bytes(&m);
+        assert_eq!((b[WP], b[2 * WP]), (7, 2), "{backing:?}");
+        b[WP] = 3;
+        assert_eq!(
+            object_bytes(&object, 0, 1),
+            [7],
+            "{backing:?}: still private"
+        );
+    }
+}
+
 /// Whether a fork finds the written pages with pagemap on this host.
 const SCANS_DIRTY: bool = cfg!(any(target_os = "linux", target_os = "android"));
 const SCANS: [DirtyScan; 2] = [DirtyScan::Auto, DirtyScan::Flatten];

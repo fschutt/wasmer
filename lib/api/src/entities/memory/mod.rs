@@ -252,8 +252,9 @@ impl Memory {
     }
 
     /// Zero the bytes of `start..start + len` that no object is mapped
-    /// over and give their pages back to the host (`munmap` of private
-    /// memory, `madvise(MADV_DONTNEED)`).
+    /// over and give their pages back to the host
+    /// (`madvise(MADV_DONTNEED)`). Where an object is mapped privately its
+    /// own bytes show again.
     pub fn discard(
         &self,
         store: &mut impl AsStoreMut,

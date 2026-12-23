@@ -541,14 +541,28 @@ impl WasmMmap {
     }
 
     /// Zero the private bytes of `start..start + len` (whole host pages
-    /// inside the memory) and give their pages back to the host; segments
-    /// in the range keep their mappings and bytes (`munmap` of a private
-    /// mapping, `madvise(MADV_DONTNEED)`).
+    /// inside the memory) and give their pages back to the host
+    /// (`madvise(MADV_DONTNEED)`). Segments in the range stay mapped: a
+    /// shared one keeps its bytes, a private one shows the object's again.
     #[cfg(unix)]
     fn discard(&mut self, start: u64, len: u64) -> Result<(), MemoryError> {
         let (start, len) = self.check_page_range(start, len)?;
-        for (gap_start, gap_len) in gaps_of(&self.segments, start, start + len) {
+        let end = start + len;
+        for (gap_start, gap_len) in gaps_of(&self.segments, start, end) {
             self.zero_private(gap_start, gap_len)?;
+        }
+        for s in &self.segments {
+            let (from, to) = (s.start.max(start), s.end().min(end));
+            if s.sharing == Sharing::Private && from < to {
+                // Mapped anew, the pages that were written are gone.
+                let piece = Segment {
+                    start: from,
+                    len: to - from,
+                    object_offset: s.object_offset + (from - s.start),
+                    ..s.clone()
+                };
+                Self::map_segment(&mut self.alloc, &piece)?;
+            }
         }
         Ok(())
     }

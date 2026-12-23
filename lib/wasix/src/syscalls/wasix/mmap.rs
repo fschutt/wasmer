@@ -300,7 +300,7 @@ pub(super) fn unreserve(table: &mut MmapTable, start: u64, len: u64) {
     table.remove(start, len);
 }
 
-/// Unmap what is mapped over `start..start + len`: shared objects come
+/// Unmap what is mapped over `start..start + len`: objects and files come
 /// out, private pages become zero, and the table forgets the range.
 pub(super) fn unmap_range(
     memory: &Memory,
@@ -310,11 +310,14 @@ pub(super) fn unmap_range(
     len: u64,
 ) -> Result<(), Errno> {
     for piece in table.overlapping(start, len) {
-        match piece.kind {
-            MapKind::Shared => memory.unmap_object(&mut *store, piece.start, piece.len),
-            MapKind::Private => memory.discard(&mut *store, piece.start, piece.len),
-        }
-        .map_err(mem_errno)?;
+        // A private mapping can hold a file too, and zero pages beside it.
+        memory
+            .unmap_object(&mut *store, piece.start, piece.len)
+            .and_then(|()| match piece.kind {
+                MapKind::Shared => Ok(()),
+                MapKind::Private => memory.discard(&mut *store, piece.start, piece.len),
+            })
+            .map_err(mem_errno)?;
     }
     table.remove(start, len);
     Ok(())
@@ -577,8 +580,9 @@ pub(crate) fn check_advice(advice: u32) -> Result<Advice, Errno> {
 
 /// ### `madvise()`
 /// `MADV_DONTNEED` zeroes the private pages of the range (mapped or the
-/// allocator's) and gives them back to the host; shared objects keep their
-/// bytes, as on Linux. `MADV_FREE` and the other known advice are hints.
+/// allocator's) and gives them back to the host; a private mapping of a file
+/// shows the file again and shared objects keep their bytes, as on Linux.
+/// `MADV_FREE` and the other known advice are hints.
 ///
 /// ## Errors
 /// `Inval` (`addr` not page-aligned, unknown advice), `Nomem` (the range

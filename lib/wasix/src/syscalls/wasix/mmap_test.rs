@@ -161,3 +161,40 @@ fn a_shared_snapshot_cannot_become_writable() {
     let file = [r(MapKind::Shared, MapSource::File)];
     assert_eq!(check_protect(&file, RW), Ok(()));
 }
+
+/// Also a file that was mapped privately is gone after `munmap`, and the next
+/// mapping there is zero.
+#[cfg(unix)]
+#[test]
+fn unmap_takes_every_kind_of_mapping_out() {
+    let mut store = wasmer::Store::default();
+    let memory = Memory::new(&mut store, wasmer::MemoryType::new(4, None, false)).unwrap();
+    let object = wasmer::MemoryObject::new(MAP_PAGE).unwrap();
+    object.write_at(0, &[7; 16]).unwrap();
+    for (kind, sharing) in [
+        (MapKind::Shared, ObjectSharing::Shared),
+        (MapKind::Private, ObjectSharing::Private),
+    ] {
+        let mut table = MmapTable::default();
+        memory
+            .map_object(&mut store, MAP_PAGE, MAP_PAGE, &object, 0, sharing)
+            .unwrap();
+        // The page after it: a private mapping longer than its file.
+        memory.view(&store).write(2 * MAP_PAGE, &[5]).unwrap();
+        table.insert(Region {
+            start: MAP_PAGE,
+            len: 2 * MAP_PAGE,
+            kind,
+            prot: RW,
+            source: MapSource::File,
+        });
+        let read = |store: &wasmer::Store, at| memory.view(store).read_u8(at).unwrap();
+        assert_eq!(read(&store, MAP_PAGE), 7);
+        unmap_range(&memory, &mut store, &mut table, MAP_PAGE, 2 * MAP_PAGE).unwrap();
+        assert_eq!(read(&store, MAP_PAGE), 0, "{kind:?}");
+        if kind == MapKind::Private {
+            assert_eq!(read(&store, 2 * MAP_PAGE), 0);
+        }
+        assert!(!table.is_mapped(MAP_PAGE, 2 * MAP_PAGE));
+    }
+}
