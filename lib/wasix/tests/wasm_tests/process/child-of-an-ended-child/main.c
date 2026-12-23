@@ -1,3 +1,4 @@
+//#BuildEnv: WASIXCC_WASM_EXCEPTIONS=no
 //#ExpectedStdout: the middle one ended with 0
 //#ExpectedStdout: the last one lives on
 
