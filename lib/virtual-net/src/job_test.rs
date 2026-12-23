@@ -51,6 +51,26 @@ async fn give(socket: &mut (dyn VirtualTcpSocket + Sync), mut data: &[u8]) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sizes_of_the_buffers_are_those_of_the_system() {
+    let folder = Folder::new("sizes");
+    let (server, client) = (folder.guest(), folder.guest());
+    let mut listener = server.bind(at("127.0.0.1:5432")).unwrap().listen().unwrap();
+    let connected: Box<dyn VirtualTcpSocket + Sync> = Box::new(client.connect(at("127.0.0.1:5432")).unwrap());
+    let (accepted, _) = listener.accept().await.unwrap();
+    let (plain, _other) = UnixStream::pair().unwrap();
+    let plain = socket2::SockRef::from(&plain);
+    for mut socket in [connected, accepted] {
+        assert_eq!(socket.send_buf_size().unwrap(), plain.send_buffer_size().unwrap());
+        assert_eq!(socket.recv_buf_size().unwrap(), plain.recv_buffer_size().unwrap());
+        socket.set_send_buf_size(30_000).unwrap();
+        socket.set_recv_buf_size(20_000).unwrap();
+        // Linux doubles what is asked for
+        assert!([30_000, 60_000].contains(&socket.send_buf_size().unwrap()));
+        assert!([20_000, 40_000].contains(&socket.recv_buf_size().unwrap()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_guests_talk_and_a_large_text_arrives_whole() {
     let folder = Folder::new("talk");
     let (server, client) = (folder.guest(), folder.guest());

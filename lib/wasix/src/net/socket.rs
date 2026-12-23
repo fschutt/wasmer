@@ -52,7 +52,41 @@ pub struct SocketProperties {
     pub handler: Option<Box<dyn InterestHandler + Send + Sync>>,
 }
 
+/// The sizes a program gave the buffers of a socket that was none of the
+/// network yet. A network that has no such sizes leaves them out.
+#[derive(Debug, Clone, Copy)]
+struct BufferSizes {
+    send: Option<usize>,
+    recv: Option<usize>,
+}
+
+macro_rules! give_buffer_sizes {
+    ($name:ident, $socket:ty) => {
+        fn $name(self, socket: &mut $socket) {
+            if let Some(size) = self.send {
+                socket.set_send_buf_size(size).ok();
+            }
+            if let Some(size) = self.recv {
+                socket.set_recv_buf_size(size).ok();
+            }
+        }
+    };
+}
+
+impl BufferSizes {
+    give_buffer_sizes!(give_to_stream, (dyn VirtualTcpSocket + Sync));
+    give_buffer_sizes!(give_to_listener, (dyn VirtualTcpListener + Sync));
+    give_buffer_sizes!(give_to_udp, (dyn VirtualUdpSocket + Sync));
+}
+
 impl SocketProperties {
+    fn buffer_sizes(&self) -> BufferSizes {
+        BufferSizes {
+            send: self.send_buf_size,
+            recv: self.recv_buf_size,
+        }
+    }
+
     fn snapshot_for_bound(&self) -> Self {
         Self {
             family: self.family,
@@ -473,6 +507,7 @@ impl InodeSocket {
                 addr: SocketAddr,
                 reuse_port: bool,
                 reuse_addr: bool,
+                buffer_sizes: BufferSizes,
             },
         }
 
@@ -514,6 +549,7 @@ impl InodeSocket {
                             addr,
                             reuse_port: props.reuse_port,
                             reuse_addr: props.reuse_addr,
+                            buffer_sizes: props.buffer_sizes(),
                         },
                         _ => return Err(Errno::Inval),
                     }
@@ -558,6 +594,7 @@ impl InodeSocket {
                             addr,
                             reuse_port: props.reuse_port,
                             reuse_addr: props.reuse_addr,
+                            buffer_sizes: props.buffer_sizes(),
                         },
                         _ => return Err(Errno::Inval),
                     }
@@ -625,14 +662,18 @@ impl InodeSocket {
                 addr,
                 reuse_port,
                 reuse_addr,
+                buffer_sizes,
             } => {
                 tokio::select! {
                     socket = net.bind_udp(addr, reuse_port, reuse_addr) => {
                         match socket {
-                            Ok(socket) => Ok(Some(InodeSocket::new(InodeSocketKind::UdpSocket {
-                                socket,
-                                peer: None,
-                            }))),
+                            Ok(mut socket) => {
+                                buffer_sizes.give_to_udp(socket.as_mut());
+                                Ok(Some(InodeSocket::new(InodeSocketKind::UdpSocket {
+                                    socket,
+                                    peer: None,
+                                })))
+                            }
                             Err(err) => {
                                 let mut inner = self.inner.protected.write().unwrap();
                                 if let InodeSocketKind::PreSocket { addr, .. } = &mut inner.kind {
@@ -666,7 +707,7 @@ impl InodeSocket {
             .flatten()
             .unwrap_or(Duration::from_secs(30));
 
-        let socket = {
+        let (socket, buffer_sizes) = {
             let mut inner = self.inner.protected.write().unwrap();
             match &mut inner.kind {
                 InodeSocketKind::PreSocket { props, addr, .. } => match props.ty {
@@ -679,9 +720,13 @@ impl InodeSocket {
                         let only_v6 = props.only_v6;
                         let reuse_port = props.reuse_port;
                         let reuse_addr = props.reuse_addr;
+                        let buffer_sizes = props.buffer_sizes();
                         drop(inner);
 
-                        net.listen_tcp(addr, only_v6, reuse_port, reuse_addr)
+                        (
+                            net.listen_tcp(addr, only_v6, reuse_port, reuse_addr),
+                            buffer_sizes,
+                        )
                     }
                     ty => {
                         tracing::warn!(
@@ -701,9 +746,13 @@ impl InodeSocket {
                         let only_v6 = props.only_v6;
                         let reuse_port = props.reuse_port;
                         let reuse_addr = props.reuse_addr;
+                        let buffer_sizes = props.buffer_sizes();
                         drop(inner);
 
-                        net.listen_tcp(addr, only_v6, reuse_port, reuse_addr)
+                        (
+                            net.listen_tcp(addr, only_v6, reuse_port, reuse_addr),
+                            buffer_sizes,
+                        )
                     }
                     ty => {
                         tracing::warn!(
@@ -713,9 +762,11 @@ impl InodeSocket {
                         return Err(Errno::Notsup);
                     }
                 },
-                InodeSocketKind::BoundTcp { socket, .. } => {
+                InodeSocketKind::BoundTcp { socket, props } => {
+                    let mut socket = socket.listen().map_err(net_error_into_wasi_err)?;
+                    props.buffer_sizes().give_to_listener(socket.as_mut());
                     return Ok(Some(InodeSocket::new(InodeSocketKind::TcpListener {
-                        socket: socket.listen().map_err(net_error_into_wasi_err)?,
+                        socket,
                         accept_timeout: Some(timeout),
                     })));
                 }
@@ -746,7 +797,8 @@ impl InodeSocket {
 
         tokio::select! {
             socket = socket => {
-                let socket = socket.map_err(net_error_into_wasi_err)?;
+                let mut socket = socket.map_err(net_error_into_wasi_err)?;
+                buffer_sizes.give_to_listener(socket.as_mut());
                 Ok(Some(InodeSocket::new(InodeSocketKind::TcpListener {
                     socket,
                     accept_timeout: Some(timeout),
@@ -868,6 +920,7 @@ impl InodeSocket {
                             let no_delay = props.no_delay;
                             let keep_alive = props.keep_alive;
                             let dont_route = props.dont_route;
+                            let buffer_sizes = props.buffer_sizes();
                             let addr = match addr {
                                 Some(a) => *a,
                                 None => {
@@ -892,6 +945,7 @@ impl InodeSocket {
                                 if let Some(dont_route) = dont_route {
                                     ret.set_dontroute(dont_route).ok();
                                 }
+                                buffer_sizes.give_to_stream(ret.as_mut());
                                 if !nonblocking {
                                     futures::future::poll_fn(|cx| ret.poll_write_ready(cx))
                                         .await
@@ -913,6 +967,7 @@ impl InodeSocket {
                             let no_delay = props.no_delay;
                             let keep_alive = props.keep_alive;
                             let dont_route = props.dont_route;
+                            let buffer_sizes = props.buffer_sizes();
                             let mut ret = socket.connect(peer).map_err(net_error_into_wasi_err)?;
                             if let Some(no_delay) = no_delay {
                                 ret.set_nodelay(no_delay).ok();
@@ -923,6 +978,7 @@ impl InodeSocket {
                             if let Some(dont_route) = dont_route {
                                 ret.set_dontroute(dont_route).ok();
                             }
+                            buffer_sizes.give_to_stream(ret.as_mut());
                             Box::pin(async move {
                                 if !nonblocking {
                                     futures::future::poll_fn(|cx| ret.poll_write_ready(cx))
@@ -1180,6 +1236,16 @@ impl InodeSocket {
                     .set_send_buf_size(size)
                     .map_err(net_error_into_wasi_err)?;
             }
+            InodeSocketKind::TcpListener { socket, .. } => {
+                socket
+                    .set_send_buf_size(size)
+                    .map_err(net_error_into_wasi_err)?;
+            }
+            InodeSocketKind::UdpSocket { socket, .. } => {
+                socket
+                    .set_send_buf_size(size)
+                    .map_err(net_error_into_wasi_err)?;
+            }
             _ => return Err(Errno::Notsup),
         }
         Ok(())
@@ -1194,6 +1260,12 @@ impl InodeSocket {
                 Ok(props.send_buf_size.unwrap_or_default())
             }
             InodeSocketKind::TcpStream { socket, .. } => {
+                socket.send_buf_size().map_err(net_error_into_wasi_err)
+            }
+            InodeSocketKind::TcpListener { socket, .. } => {
+                socket.send_buf_size().map_err(net_error_into_wasi_err)
+            }
+            InodeSocketKind::UdpSocket { socket, .. } => {
                 socket.send_buf_size().map_err(net_error_into_wasi_err)
             }
             _ => Err(Errno::Notsup),
@@ -1213,6 +1285,16 @@ impl InodeSocket {
                     .set_recv_buf_size(size)
                     .map_err(net_error_into_wasi_err)?;
             }
+            InodeSocketKind::TcpListener { socket, .. } => {
+                socket
+                    .set_recv_buf_size(size)
+                    .map_err(net_error_into_wasi_err)?;
+            }
+            InodeSocketKind::UdpSocket { socket, .. } => {
+                socket
+                    .set_recv_buf_size(size)
+                    .map_err(net_error_into_wasi_err)?;
+            }
             _ => return Err(Errno::Notsup),
         }
         Ok(())
@@ -1227,6 +1309,12 @@ impl InodeSocket {
                 Ok(props.recv_buf_size.unwrap_or_default())
             }
             InodeSocketKind::TcpStream { socket, .. } => {
+                socket.recv_buf_size().map_err(net_error_into_wasi_err)
+            }
+            InodeSocketKind::TcpListener { socket, .. } => {
+                socket.recv_buf_size().map_err(net_error_into_wasi_err)
+            }
+            InodeSocketKind::UdpSocket { socket, .. } => {
                 socket.recv_buf_size().map_err(net_error_into_wasi_err)
             }
             _ => Err(Errno::Notsup),
