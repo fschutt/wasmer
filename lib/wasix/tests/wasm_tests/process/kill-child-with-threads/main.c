@@ -12,6 +12,8 @@
 #include <unistd.h>
 
 #define CHILDREN 24
+// The closing of the files takes a moment then, in which the other thread ends.
+#define FILES 4000
 
 static int computes;
 
@@ -23,6 +25,8 @@ static void *go_on(void *unused) {
 
 int main(void) {
   int bad = 0;
+  for (int i = 0; i < FILES; i++)
+    if (dup(0) < 0) return 2;
   for (computes = 0; computes < 2; computes++) {
     pid_t child[CHILDREN];
     for (int i = 0; i < CHILDREN; i++) {
