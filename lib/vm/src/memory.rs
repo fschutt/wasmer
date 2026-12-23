@@ -466,12 +466,13 @@ impl WasmMmap {
                 "this memory would hold more than {MAX_SEGMENTS} segments"
             )));
         }
-        if object.may_shrink() && !crate::guarded_copy::SUPPORTED {
+        // A page behind the end of the object faults, now or when it shrinks.
+        let may_fault = object.may_shrink() || object_offset.saturating_add(len) > object.len();
+        if may_fault && !crate::guarded_copy::SUPPORTED {
             return Err(MemoryError::UnsupportedOperation {
                 message: "mapping a file needs a guarded copy, which this host lacks".to_string(),
             });
         }
-        let may_shrink = object.may_shrink();
         let segment = Segment {
             start,
             len,
@@ -482,7 +483,7 @@ impl WasmMmap {
         Self::map_segment(&mut self.alloc, &segment).map_err(|e| MemoryError::InvalidMemory {
             reason: e.to_string(),
         })?;
-        self.may_fault |= may_shrink;
+        self.may_fault |= may_fault;
         self.cut_segments(start, start + len);
         let at = self.segments.partition_point(|s| s.end() <= start);
         self.segments.insert(at, segment);

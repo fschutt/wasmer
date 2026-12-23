@@ -809,6 +809,7 @@ impl VirtualFile for File {
         Ok(Some(crate::HostFile {
             fd: self.inner_std.try_clone()?.into(),
             writable: true,
+            may_shrink: true,
         }))
     }
 

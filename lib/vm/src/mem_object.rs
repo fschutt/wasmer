@@ -152,10 +152,10 @@ impl MemObject {
         self.read_only
     }
 
-    /// Record that a guest now holds a descriptor of the object and can
-    /// shrink it (`shm_open` objects).
-    pub fn set_may_shrink(&self) {
-        self.may_shrink.store(true, Ordering::Release);
+    /// Whether the object can shrink under its mappings; the caller knows who
+    /// else holds it. A mapping behind its end can fault all the same.
+    pub fn set_may_shrink(&self, may: bool) {
+        self.may_shrink.store(may, Ordering::Release);
     }
 
     /// A new descriptor of the object, for a guest that opens it as a file.

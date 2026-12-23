@@ -263,6 +263,7 @@ fn host_object(
     };
     let writable = writable && file.writable;
     let object = wasmer::MemoryObject::from_fd(file.fd, writable).map_err(mem_errno)?;
+    object.set_may_shrink(file.may_shrink);
     // Programs that opened the file apart have an object each: they wake
     // each other through one table for the file.
     let id = object.identity().map_err(map_io_err)?;

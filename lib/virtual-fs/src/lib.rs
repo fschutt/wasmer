@@ -509,6 +509,9 @@ pub struct HostFile {
     pub fd: std::os::fd::OwnedFd,
     /// Whether this handle may change the file, whatever `fd` can do.
     pub writable: bool,
+    /// Whether the bytes behind `fd` can become fewer, so that a page of a
+    /// mapping is not there any more. Never for a file in memory.
+    pub may_shrink: bool,
 }
 
 /// This trait relies on your file closing when it goes out of scope via `Drop`
