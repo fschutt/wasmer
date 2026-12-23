@@ -567,6 +567,13 @@ impl VirtualFile for WasiStateFileGuard {
         }
     }
 
+    fn sync(&mut self, data_only: bool) -> virtual_fs::Result<()> {
+        match self.lock_write().as_mut() {
+            Some(file) => file.sync(data_only),
+            None => Ok(()),
+        }
+    }
+
     #[cfg(unix)]
     fn host_file(&mut self) -> Option<virtual_fs::HostFile> {
         self.lock_write().as_mut().and_then(|file| file.host_file())

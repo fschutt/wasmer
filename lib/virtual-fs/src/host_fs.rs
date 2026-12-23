@@ -783,6 +783,17 @@ impl VirtualFile for File {
         host_lock_key(&self.inner_std.metadata().ok()?)
     }
 
+    fn sync(&mut self, data_only: bool) -> Result<()> {
+        if self.regular == Some(false) {
+            return Ok(());
+        }
+        Ok(if data_only {
+            self.inner_std.sync_data()
+        } else {
+            self.inner_std.sync_all()
+        }?)
+    }
+
     #[cfg(unix)]
     fn host_file(&mut self) -> Option<crate::HostFile> {
         // What the descriptor was opened for, the kernel holds it to.

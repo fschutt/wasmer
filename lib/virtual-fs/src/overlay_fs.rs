@@ -85,6 +85,10 @@ where
         self.inner.set_len(new_size)
     }
 
+    fn sync(&mut self, data_only: bool) -> crate::Result<()> {
+        self.inner.sync(data_only)
+    }
+
     fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
         self.inner.set_mode(mode)
     }

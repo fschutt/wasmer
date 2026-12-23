@@ -155,6 +155,10 @@ impl VirtualFile for ReadOnlyFile {
         self.0.settle_host_file()
     }
 
+    fn sync(&mut self, data_only: bool) -> Result<()> {
+        self.0.sync(data_only)
+    }
+
     #[cfg(unix)]
     fn host_file(&mut self) -> Option<crate::HostFile> {
         Some(crate::HostFile {

@@ -193,6 +193,10 @@ impl VirtualFile for TraceFile {
         self.file.set_append(on)
     }
 
+    fn sync(&mut self, data_only: bool) -> crate::Result<()> {
+        self.file.sync(data_only)
+    }
+
     #[cfg(unix)]
     fn host_file(&mut self) -> Option<crate::HostFile> {
         self.file.host_file()
