@@ -1,4 +1,5 @@
 use crate::host_place::{Place, Volume};
+use crate::plain_path::plain;
 use crate::{
     DirEntry, FileKey, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig,
     Owner, ReadDir, Result, VirtualFile,
@@ -6,6 +7,7 @@ use crate::{
 use bytes::{Buf, Bytes};
 use filetime::FileTime;
 use futures::future::BoxFuture;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fs;
@@ -113,19 +115,26 @@ impl FileSystem {
     }
 
     /// `path` of the guest, relative to the volume.
-    fn relative(&self, path: &Path) -> Result<PathBuf> {
+    fn relative<'p>(&self, path: &'p Path) -> Result<Cow<'p, Path>> {
+        let root = self.volume.root();
+        if let Some(plain) = plain(path)
+            && (root == Path::new("/") || !path.starts_with(root))
+        {
+            return Ok(Cow::Borrowed(plain));
+        }
         let path = normalize_path(path);
 
         if matches!(path.components().next(), Some(Component::Prefix(..))) {
             return Err(FsError::InvalidInput);
         }
 
-        let root = self.volume.root();
         if root != Path::new("/") && path.starts_with(root) {
             return Err(FsError::InvalidInput);
         }
 
-        Ok(path.strip_prefix("/").unwrap_or(&path).to_owned())
+        Ok(Cow::Owned(
+            path.strip_prefix("/").unwrap_or(&path).to_owned(),
+        ))
     }
 
     /// The place of the last name of `path`, for a call that follows no link there.
@@ -246,8 +255,8 @@ impl crate::FileSystem for FileSystem {
 
     #[cfg(unix)]
     fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
-        let key =
-            file_key(&fs::symlink_metadata(self.entry(path)?)?).ok_or(FsError::Unsupported)?;
+        let key = file_key(&self.volume.symlink_metadata(&self.relative(path)?)?)
+            .ok_or(FsError::Unsupported)?;
         self.owners.write().unwrap().insert(key, (uid, gid));
         Ok(())
     }
@@ -373,15 +382,15 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
-        host_lock_key(&fs::metadata(self.target(path).ok()?).ok()?)
+        host_lock_key(&self.volume.metadata(&self.relative(path).ok()?).ok()?)
     }
 
     fn metadata(&self, path: &Path) -> Result<Metadata> {
-        self.host_metadata(fs::metadata(self.target(path)?)?)
+        self.host_metadata(self.volume.metadata(&self.relative(path)?)?)
     }
 
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata> {
-        self.host_metadata(fs::symlink_metadata(self.entry(path)?)?)
+        self.host_metadata(self.volume.symlink_metadata(&self.relative(path)?)?)
     }
 
     fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
@@ -536,7 +545,7 @@ impl crate::FileOpener for FileSystem {
         }
         let host_path = self.volume.root().join(&path);
         let mut file = File::new(self.handle.clone(), file, host_path, read, write, append);
-        file.volume = Some((self.volume.clone(), path));
+        file.volume = Some((self.volume.clone(), path.into_owned()));
         Ok(Box::new(file))
     }
 }

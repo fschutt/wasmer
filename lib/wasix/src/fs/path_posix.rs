@@ -102,7 +102,8 @@ impl<'a> PosixPath<'a> {
         preserve_trailing_slash: bool,
     ) -> Vec<PosixPathComponent<'_>> {
         let path = self.as_str();
-        let mut components = Vec::new();
+        // more names than most paths have
+        let mut components = Vec::with_capacity(16);
 
         if include_root && path.starts_with('/') {
             components.push(PosixPathComponent::RootDir);

@@ -945,6 +945,9 @@ impl WasiFs {
 
     pub(crate) fn ephemeral_symlink_at(&self, full_path: &Path) -> Option<(PathBuf, PathBuf)> {
         let guard = self.ephemeral_symlinks.read().unwrap();
+        if guard.is_empty() {
+            return None;
+        }
         let key = PosixPath::from_path(full_path)
             .normalize_virtual_symlink_key()
             .into_path_buf();
@@ -1767,7 +1770,18 @@ impl WasiFs {
                 PosixPathComponent::RootDir => unreachable!("RootDir is handled above"),
             };
 
-            'component_lookup: loop {
+            // Nearly every component is a known entry of its folder: that is all there
+            // is to do for it, without another count of the folder itself.
+            let known = match cur_inode.read().deref() {
+                Kind::Dir { entries, .. } => entries.get(component_str).cloned(),
+                _ => None,
+            };
+            let is_known = known.is_some();
+            if let Some(entry) = known {
+                cur_inode = entry;
+            }
+
+            'component_lookup: while !is_known {
                 // 1. Read-Only Lookup Phase
                 // --
                 // Match current inode against known entry types, and if it happens
@@ -2371,13 +2385,14 @@ impl WasiFs {
     /// saw at the start of the program, whatever the program does with them.
     pub fn get_dir_fd(&self, fd: WasiFd) -> Result<Fd, Errno> {
         let entry = self.get_fd(fd);
-        if let Ok(entry) = &entry
-            && matches!(
+        let is_folder = entry.as_ref().is_ok_and(|entry| {
+            matches!(
                 entry.inode.read().deref(),
                 Kind::Dir { .. } | Kind::Root { .. }
             )
-        {
-            return Ok(entry.clone());
+        });
+        if is_folder {
+            return entry;
         }
         let folders = self.folders.read().unwrap();
         match folders.iter().find(|(number, _)| *number == fd) {
