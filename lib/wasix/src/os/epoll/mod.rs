@@ -160,11 +160,13 @@ impl EpollJoinGuard {
         match inode.read().deref() {
             Kind::Socket { socket } => {
                 let mut inner = socket.inner.protected.write().unwrap();
-                if again {
-                    // only a new registration makes the system tell the state again
+                if again || inner.epoll.is_some_and(|key| key != self.key) {
+                    // only a new registration makes the system tell the state again,
+                    // also what it told to the epoll that had the socket before
                     inner.remove_handler();
                 }
                 inner.set_handler(handler).map_err(net_error_into_io_err)?;
+                inner.epoll = Some(self.key);
             }
             Kind::EventNotifications { inner } => {
                 // a counter can always be written
@@ -201,7 +203,10 @@ impl Drop for EpollJoinGuard {
             return;
         };
         match kind.deref() {
-            Kind::Socket { socket } => socket.inner.protected.write().unwrap().remove_handler(),
+            Kind::Socket { socket } => {
+                let mut inner = socket.inner.protected.write().unwrap();
+                inner.remove_epoll_handler(self.key);
+            }
             Kind::EventNotifications { inner } => drop(inner.remove_interest_handler()),
             Kind::DuplexPipe { pipe } => {
                 drop(pipe.tx().remove_interest_handler(self.key));

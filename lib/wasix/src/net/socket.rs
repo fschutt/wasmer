@@ -228,6 +228,8 @@ pub(crate) struct InodeSocketProtected {
     pub kind: InodeSocketKind,
     /// Set for AF_UNIX sockets once they are bound, connected or accepted.
     pub unix: Option<UnixNames>,
+    /// The epoll subscription whose handler the socket has.
+    pub epoll: Option<usize>,
 }
 
 /// The name of an AF_UNIX socket: a guest path or an abstract name (leading NUL).
@@ -266,7 +268,11 @@ impl InodeSocket {
     }
 
     fn with_unix(kind: InodeSocketKind, unix: Option<UnixNames>) -> Self {
-        let protected = InodeSocketProtected { kind, unix };
+        let protected = InodeSocketProtected {
+            kind,
+            unix,
+            epoll: None,
+        };
         Self {
             inner: Arc::new(InodeSocketInner {
                 protected: RwLock::new(protected),
@@ -1882,6 +1888,16 @@ fn try_recv_from_connected_udp(
 }
 
 impl InodeSocketProtected {
+    /// Takes the handler of the epoll subscription `key` away, and leaves the
+    /// one that came in its place: a subscription can end long after another
+    /// epoll took the socket over.
+    pub fn remove_epoll_handler(&mut self, key: usize) {
+        if self.epoll == Some(key) {
+            self.epoll = None;
+            self.remove_handler();
+        }
+    }
+
     pub fn remove_handler(&mut self) {
         match &mut self.kind {
             InodeSocketKind::TcpListener { socket, .. } => socket.remove_handler(),
