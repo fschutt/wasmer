@@ -91,7 +91,7 @@ impl MmapTable {
 
     /// The mappings that overlap `start..start + len`, clipped to it.
     pub fn overlapping(&self, start: u64, len: u64) -> Vec<Region> {
-        let end = start + len;
+        let end = start.saturating_add(len);
         let first = self
             .regions
             .range(..start)

@@ -79,6 +79,7 @@ pub(crate) fn check_map(addr: u64, len: u64, prot: u32, flags: u32) -> Result<Ma
         if addr % MAP_PAGE != 0 {
             return Err(Errno::Inval);
         }
+        addr.checked_add(len).ok_or(Errno::Nomem)?;
         Some(addr)
     } else {
         None
@@ -281,12 +282,15 @@ fn host_object(
 }
 
 /// Check an address range of `munmap`, `mprotect`, `msync` or `madvise`:
-/// `addr` page-aligned, `len` rounded up to whole pages.
+/// `addr` page-aligned, `len` rounded up to whole pages, and the end of the
+/// range an address too (the calls of 64-bit memories take any number).
 pub(crate) fn check_range(addr: u64, len: u64) -> Result<u64, Errno> {
     if addr % MAP_PAGE != 0 {
         return Err(Errno::Inval);
     }
-    round_up(len).ok_or(Errno::Nomem)
+    let len = round_up(len).ok_or(Errno::Nomem)?;
+    addr.checked_add(len).ok_or(Errno::Nomem)?;
+    Ok(len)
 }
 
 fn round_up(len: u64) -> Option<u64> {
@@ -419,6 +423,14 @@ pub fn mmap<M: MemorySize>(
         Ok(req) => req,
         Err(errno) => return Ok(errno),
     };
+    {
+        // Before anything is made for it: no memory holds more than its maximum.
+        let (env, store) = ctx.data_and_store_mut();
+        let most = unsafe { env.memory() }.ty(&store).maximum;
+        if req.len > most.unwrap_or(Pages::max_value()).bytes().0 as u64 {
+            return Ok(Errno::Nomem);
+        }
+    }
     let file = if req.file {
         match file_object(ctx.data(), fd, &req, offset)? {
             Ok(file) => Some(file),
@@ -502,9 +514,8 @@ pub fn munmap<M: MemorySize>(
     WasiEnv::do_pending_operations(&mut ctx)?;
     let addr: u64 = addr.into();
     let len = match check_range(addr, len.into()) {
-        Ok(0) => return Ok(Errno::Inval),
+        Ok(0) | Err(_) => return Ok(Errno::Inval),
         Ok(len) => len,
-        Err(errno) => return Ok(errno),
     };
     let (env, mut store) = ctx.data_and_store_mut();
     let memory = unsafe { env.memory() };

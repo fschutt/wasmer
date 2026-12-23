@@ -161,3 +161,17 @@ fn a_shared_snapshot_cannot_become_writable() {
     let file = [r(MapKind::Shared, MapSource::File)];
     assert_eq!(check_protect(&file, RW), Ok(()));
 }
+
+#[test]
+fn a_range_ends_at_an_address() {
+    let high = u64::MAX - MAP_PAGE + 1;
+    assert_eq!(check_range(MAP_PAGE, 1), Ok(MAP_PAGE));
+    assert_eq!(check_range(high, 2 * MAP_PAGE), Err(Errno::Nomem));
+    assert_eq!(check_range(high, MAP_PAGE), Err(Errno::Nomem));
+    for fixed in [MAP_FIXED, MAP_FIXED_NOREPLACE] {
+        let flags = MAP_SHARED | MAP_ANONYMOUS | fixed;
+        assert_eq!(check_map(high, MAP_PAGE, RW, flags), Err(Errno::Nomem));
+    }
+    // the table of mappings stands it too
+    assert!(!MmapTable::default().is_mapped(high, 2 * MAP_PAGE));
+}
