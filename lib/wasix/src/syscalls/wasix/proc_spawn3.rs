@@ -76,13 +76,12 @@ pub(crate) fn proc_spawn_syscall<M: MemorySize>(
     let memory = unsafe { ctx.data().memory_view(&ctx) };
     let mut name = unsafe { get_input_str_ok!(&memory, name, name_len) };
     Span::current().record("name", name.as_str());
-    // argv is passed on as raw bytes: bytes that are not valid UTF-8 are not
-    // an error, as on a native posix_spawn.
+    // argv and the environment are passed on as raw bytes: bytes that are not
+    // valid UTF-8 are not an error, as on a native posix_spawn.
     let args = wasi_try_ok!(read_bytes_array(&memory, args, args_len));
 
     let envs = if !envs.is_null() {
-        let envs = wasi_try_ok!(read_string_array(&memory, envs, envs_len));
-        Some(wasi_try_ok!(parse_env_entries(envs)))
+        Some(wasi_try_ok!(read_bytes_array(&memory, envs, envs_len)))
     } else {
         None
     };
@@ -133,7 +132,7 @@ pub(crate) fn proc_spawn3_impl<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     name: &mut String,
     args: Vec<Vec<u8>>,
-    envs: Option<Vec<(String, String)>>,
+    envs: Option<Vec<Vec<u8>>>,
     fd_ops: Vec<ProcSpawnFdOp<M>>,
     signals: Option<Vec<SignalDisposition>>,
     search_path: Bool,
@@ -249,7 +248,7 @@ fn start_child<M: MemorySize>(
     name: String,
     invoked_as: Option<String>,
     args: Vec<Vec<u8>>,
-    envs: Option<Vec<(String, String)>>,
+    envs: Option<Vec<Vec<u8>>>,
     signals: Option<Vec<SignalDisposition>>,
     fd_ops: &[ProcSpawnFdOp<M>],
 ) -> Result<(), Errno> {

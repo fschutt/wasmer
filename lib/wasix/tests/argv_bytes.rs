@@ -1,6 +1,6 @@
-//! Program arguments are bytes, as on a native exec: an argument that is not
-//! valid UTF-8 must reach the guest unchanged, and a guest must be able to
-//! hand such an argument to `proc_exec4`.
+//! Arguments and variables are bytes, as on a native exec: an argument that is
+//! not valid UTF-8 must reach the guest unchanged, and a guest must be able to
+//! hand such an argument or variable to `proc_exec4`.
 #![cfg(not(target_family = "wasm"))]
 
 use wasmer::{Instance, Memory, Module, Store, Value};
@@ -20,6 +20,9 @@ const NAME: u32 = 1024;
 const EXEC_ARGV: u32 = 2048;
 const EXEC_ARG0: u32 = 3072;
 const EXEC_ARG1: u32 = 3584;
+const EXEC_ENVP: u32 = 4096;
+const EXEC_VARIABLE: u32 = 4608;
+const MISSING: &[u8] = b"/no-such-program";
 
 const ARGS_GUEST: &str = r#"
 (module
@@ -136,40 +139,34 @@ fn a_non_utf8_argument_reaches_the_guest_unchanged() {
     assert_eq!(guest.read(ARGV_BUF, buf_size), expected_buf);
 }
 
+/// Calls `proc_exec4` with the name, two arguments and one variable.
+fn exec4(guest: &mut Guest, name_len: usize, variable: &[u8]) -> Errno {
+    let terminated = |bytes: &[u8]| [bytes, &[0]].concat();
+    guest.write(NAME, MISSING);
+    guest.write(EXEC_ARG0, &terminated(MISSING));
+    guest.write(EXEC_ARG1, &terminated(NON_UTF8));
+    guest.write(EXEC_ARGV, &EXEC_ARG0.to_le_bytes());
+    guest.write(EXEC_ARGV + 4, &EXEC_ARG1.to_le_bytes());
+    guest.write(EXEC_VARIABLE, &terminated(variable));
+    guest.write(EXEC_ENVP, &EXEC_VARIABLE.to_le_bytes());
+    // no search, and no PATH
+    let args = [NAME, name_len as u32, EXEC_ARGV, 2, EXEC_ENVP, 1, 0, 0, 0];
+    guest.call("proc_exec4", &args.map(|arg| Value::I32(arg as i32)))
+}
+
 #[test]
-fn proc_exec4_reads_a_non_utf8_argv() {
-    // Before arguments were bytes, reading this argv failed with EINVAL and
-    // the guest was terminated. Now the argv is read and the exec gets as far
-    // as looking up the program, which does not exist.
+fn proc_exec4_reads_arguments_and_variables_that_are_not_utf8() {
+    // The lists are read, and the exec gets as far as looking up the program,
+    // which does not exist. A variable without a `=` is no error either.
+    for variable in [b"A=\xff".as_slice(), b"\xff=1", b"A"] {
+        let mut guest = Guest::new(EXEC_GUEST, |builder| builder);
+        assert_eq!(exec4(&mut guest, MISSING.len(), variable), Errno::Noent);
+    }
+}
+
+#[test]
+fn proc_exec4_that_cannot_read_its_name_returns_to_the_caller() {
+    // The guest has one page. Ending it here would end the parent of a vfork.
     let mut guest = Guest::new(EXEC_GUEST, |builder| builder);
-
-    let name = b"/no-such-program";
-    guest.write(NAME, name);
-    guest.write(EXEC_ARG0, b"/no-such-program\0");
-    let mut arg1 = NON_UTF8.to_vec();
-    arg1.push(0);
-    guest.write(EXEC_ARG1, &arg1);
-    let mut argv = Vec::new();
-    argv.extend_from_slice(&EXEC_ARG0.to_le_bytes());
-    argv.extend_from_slice(&EXEC_ARG1.to_le_bytes());
-    guest.write(EXEC_ARGV, &argv);
-
-    let errno = guest.call(
-        "proc_exec4",
-        &[
-            Value::I32(NAME as i32),
-            Value::I32(name.len() as i32),
-            Value::I32(EXEC_ARGV as i32),
-            Value::I32(2),
-            // A null envs pointer inherits the current environment.
-            Value::I32(0),
-            Value::I32(0),
-            // search_path = false
-            Value::I32(0),
-            // no PATH
-            Value::I32(0),
-            Value::I32(0),
-        ],
-    );
-    assert_eq!(errno, Errno::Noent);
+    assert_eq!(exec4(&mut guest, 1 << 17, b"A=1"), Errno::Memviolation);
 }

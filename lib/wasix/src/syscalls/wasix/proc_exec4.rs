@@ -38,29 +38,39 @@ pub fn proc_exec4<M: MemorySize>(
     }
 
     let memory = unsafe { ctx.data().memory_view(&ctx) };
-    let mut name = name.read_utf8_string(&memory, name_len).map_err(|err| {
-        warn!("failed to execve as the name could not be read - {}", err);
-        WasiError::Exit(Errno::Inval.into())
-    })?;
+    // What cannot be read fails the call, as on Linux. It must not end the caller:
+    // after a vfork that is the parent too.
+    let mut name = match name.read_utf8_string(&memory, name_len) {
+        Ok(name) => name,
+        Err(err) => {
+            debug!("failed to execve as the name could not be read - {}", err);
+            return Ok(mem_error_to_wasi(err));
+        }
+    };
     Span::current().record("name", name.as_str());
 
-    // argv is passed on as raw bytes, as on a native execve: bytes that are
-    // not valid UTF-8 are not an error.
-    let mut args = read_bytes_array(&memory, args, args_len).map_err(|err| {
-        warn!("failed to execve as the args could not be read - {}", err);
-        WasiError::Exit(err.into())
-    })?;
+    // argv and the environment are passed on as raw bytes, as on a native execve:
+    // bytes that are not valid UTF-8 are not an error.
+    let mut args = match read_bytes_array(&memory, args, args_len) {
+        Ok(args) => args,
+        Err(err) => {
+            debug!("failed to execve as the args could not be read - {}", err);
+            return Ok(err);
+        }
+    };
     if args.is_empty() {
         // POSIX expects argv[0] to be present even if caller passed empty argv.
         args.push(name.clone().into_bytes());
     }
 
     let envs = if !envs.is_null() {
-        let envs = read_string_array(&memory, envs, envs_len).map_err(|err| {
-            warn!("failed to execve as the envs could not be read - {}", err);
-            WasiError::Exit(err.into())
-        })?;
-        Some(parse_env_entries(envs).map_err(|err| WasiError::Exit(err.into()))?)
+        match read_bytes_array(&memory, envs, envs_len) {
+            Ok(envs) => Some(envs),
+            Err(err) => {
+                debug!("failed to execve as the envs could not be read - {}", err);
+                return Ok(err);
+            }
+        }
     } else {
         None
     };
@@ -68,10 +78,13 @@ pub fn proc_exec4<M: MemorySize>(
     let path = if path.is_null() {
         None
     } else {
-        Some(path.read_utf8_string(&memory, path_len).map_err(|err| {
-            warn!("failed to execve as the path could not be read - {}", err);
-            WasiError::Exit(Errno::Inval.into())
-        })?)
+        match path.read_utf8_string(&memory, path_len) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                debug!("failed to execve as the path could not be read - {}", err);
+                return Ok(mem_error_to_wasi(err));
+            }
+        }
     };
 
     proc_exec4_impl::<M>(ctx, &mut name, args, envs, search_path, path.as_deref())
@@ -81,7 +94,7 @@ pub(crate) fn proc_exec4_impl<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
     name: &mut String,
     args: Vec<Vec<u8>>,
-    envs: Option<Vec<(String, String)>>,
+    envs: Option<Vec<Vec<u8>>>,
     search_path: Bool,
     path: Option<&str>,
 ) -> Result<Errno, WasiError> {

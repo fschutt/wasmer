@@ -106,10 +106,7 @@ pub(crate) use self::types::{
     },
     *,
 };
-use self::{
-    state::{WasiInstanceGuardMemory, conv_env_vars},
-    utils::WasiDummyWaker,
-};
+use self::{state::WasiInstanceGuardMemory, utils::WasiDummyWaker};
 pub(crate) use crate::os::task::{
     process::{WasiProcessId, WasiProcessWait},
     signal::{AfterHandler, HandlerRun},
@@ -1105,30 +1102,9 @@ pub(crate) fn write_buffer_array<M: MemorySize>(
     Errno::Success
 }
 
-pub(crate) fn read_string_array<M: MemorySize>(
-    memory: &MemoryView,
-    ptrs: WasmPtr<WasmPtr<u8, M>, M>,
-    count: M::Offset,
-) -> Result<Vec<String>, Errno> {
-    if ptrs.is_null() || count == M::ZERO {
-        return Ok(vec![]);
-    }
-
-    let ptr_slice = ptrs.slice(memory, count).map_err(mem_error_to_wasi)?;
-    let capacity = from_offset::<M>(count)?;
-    let mut result = Vec::with_capacity(capacity);
-    for ptr in ptr_slice.access().map_err(mem_error_to_wasi)?.iter() {
-        let s = ptr
-            .read_utf8_string_with_nul(memory)
-            .map_err(mem_error_to_wasi)?;
-        result.push(s);
-    }
-    Ok(result)
-}
-
-/// Reads an array of nul-terminated byte strings (such as `argv`) from guest
-/// memory. The bytes are returned unchanged: unlike [`read_string_array`],
-/// entries that are not valid UTF-8 are not rejected, as on a native exec.
+/// Reads an array of nul-terminated byte strings (`argv`, `envp`) from guest
+/// memory. The bytes are returned unchanged: entries that are not valid UTF-8
+/// are not rejected, as on a native exec.
 pub(crate) fn read_bytes_array<M: MemorySize>(
     memory: &MemoryView,
     ptrs: WasmPtr<WasmPtr<u8, M>, M>,
@@ -1150,15 +1126,6 @@ pub(crate) fn read_bytes_array<M: MemorySize>(
     Ok(result)
 }
 
-pub(crate) fn parse_env_entries(envs: Vec<String>) -> Result<Vec<(String, String)>, Errno> {
-    envs.into_iter()
-        .map(|env| {
-            let (key, value) = env.split_once('=').ok_or(Errno::Inval)?;
-            Ok((key.to_string(), value.to_string()))
-        })
-        .collect()
-}
-
 pub(crate) fn parse_delimited_string_list(s: &str) -> Vec<String> {
     s.split(&['\n', '\r'])
         .map(|a| a.to_string())
@@ -1176,7 +1143,7 @@ pub(crate) fn parse_delimited_exec_args(s: &str) -> Vec<String> {
 /// The variables as the older calls hand them over: one line each. A value can have
 /// lines as well (a function that bash exports, a text in a secret of a job), so a
 /// line that does not start with a name goes on with the value before it.
-pub(crate) fn parse_delimited_env_list(s: &str) -> Result<Vec<(String, String)>, Errno> {
+pub(crate) fn parse_delimited_env_list(s: &str) -> Result<Vec<Vec<u8>>, Errno> {
     let is_name = |name: &str| {
         !name.is_empty()
             && !name.contains(|c: char| {
@@ -1195,7 +1162,10 @@ pub(crate) fn parse_delimited_env_list(s: &str) -> Result<Vec<(String, String)>,
             _ => entries.push(line.to_string()),
         }
     }
-    parse_env_entries(entries)
+    if entries.iter().any(|entry| !entry.contains('=')) {
+        return Err(Errno::Inval);
+    }
+    Ok(entries.into_iter().map(String::into_bytes).collect())
 }
 
 #[cfg(test)]
@@ -1205,8 +1175,8 @@ mod env_list_tests {
     #[test]
     fn a_line_without_a_name_belongs_to_the_value_before_it() {
         let pairs = |s: &str| parse_delimited_env_list(s).unwrap();
-        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
-        assert_eq!(pairs(""), []);
+        let pair = |name: &str, value: &str| format!("{name}={value}").into_bytes();
+        assert!(pairs("").is_empty());
         assert_eq!(pairs("A=1\nB=\n"), [pair("A", "1"), pair("B", "")]);
         assert_eq!(
             pairs("BASH_FUNC_f%%=() {  local x=1;\n echo \"a=b\"\n}\nKEY=two\n\nlines\nC=c=d\n"),
@@ -1828,7 +1798,7 @@ where
 pub(crate) fn _prepare_wasi(
     wasi_env: &mut WasiEnv,
     args: Option<Vec<Vec<u8>>>,
-    envs: Option<Vec<(String, String)>>,
+    envs: Option<Vec<Vec<u8>>>,
     signals: Option<Vec<SignalDisposition>>,
 ) {
     // A new image starts without handlers: its libc reports its own (exec, spawn).
@@ -1851,11 +1821,7 @@ pub(crate) fn _prepare_wasi(
     // the environment, because system() and execv() of the wasix-libc releases up
     // to 2026-10-02 pass one and mean "the same as mine".
     if let Some(envs) = envs.filter(|envs| !envs.is_empty()) {
-        let envs = envs
-            .into_iter()
-            .map(|(key, val)| (key, val.into_bytes()))
-            .collect();
-        *wasi_env.state.envs.lock().unwrap() = conv_env_vars(envs);
+        *wasi_env.state.envs.lock().unwrap() = envs;
     }
 
     if let Some(signals) = signals {
