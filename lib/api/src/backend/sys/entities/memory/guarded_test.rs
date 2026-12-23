@@ -9,6 +9,13 @@ use crate::{
 
 const PAGE: u64 = 65536;
 
+/// A page of a file that was opened only to read.
+fn read_only_file() -> MemoryObject {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    std::io::Write::write_all(&mut file, &vec![0x5a; PAGE as usize]).unwrap();
+    MemoryObject::from_fd(OwnedFd::from(std::fs::File::open(file.path()).unwrap())).unwrap()
+}
+
 #[test]
 fn accesses_past_the_end_of_a_truncated_file_fail() {
     let mut store = Store::default();
@@ -63,6 +70,37 @@ fn accesses_past_the_end_of_a_truncated_file_fail() {
     drop(a);
     view.read(PAGE, &mut b).unwrap();
     assert_eq!(b, [1, 0x5a, 0x5a, 0x5a]);
+}
+
+/// An access works on a copy where pages can fault: only `commit` tells
+/// whether the memory took it, and it writes no more than it is told.
+#[test]
+fn an_access_tells_that_the_memory_refused_it() {
+    let mut store = Store::default();
+    let memory = Memory::new(&mut store, MemoryType::new(2, None, false)).unwrap();
+    let object = read_only_file();
+    memory
+        .map_object(&mut store, PAGE, PAGE, &object, 0, ObjectSharing::Shared)
+        .unwrap();
+    let view = memory.view(&store);
+    let access = |at: u64| {
+        let p = WasmPtr::<u8, Memory32>::new(at as u32);
+        p.slice(&view, 4).unwrap().access().unwrap()
+    };
+
+    let mut refused = access(PAGE);
+    refused.as_mut()[0] = 1;
+    assert!(matches!(refused.commit(1), Err(MemoryAccessError::Fault)));
+    let mut b = [0u8; 4];
+    view.read(PAGE, &mut b).unwrap();
+    assert_eq!(b, [0x5a; 4]);
+
+    let mut taken = access(0);
+    taken.as_mut().fill(1);
+    view.write(0, &[9; 4]).unwrap();
+    taken.commit(2).unwrap();
+    view.read(0, &mut b).unwrap();
+    assert_eq!(b, [1, 1, 9, 9]);
 }
 
 #[test]
