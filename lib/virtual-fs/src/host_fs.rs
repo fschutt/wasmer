@@ -793,7 +793,7 @@ impl VirtualFile for File {
     }
 
     fn sync(&mut self, data_only: bool) -> Result<()> {
-        if self.regular == Some(false) {
+        if !self.is_regular() {
             return Ok(());
         }
         Ok(if data_only {
