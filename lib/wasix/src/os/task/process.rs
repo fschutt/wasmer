@@ -9,7 +9,7 @@ use std::{
     convert::TryInto,
     ops::Range,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, RwLock, Weak,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU32, Ordering},
     },
     task::Waker,
@@ -95,8 +95,6 @@ pub struct WasiProcess {
     pub(crate) pid: WasiProcessId,
     /// Hash of the module that this process is using
     pub(crate) module_hash: ModuleHash,
-    /// List of all the children spawned from this thread
-    pub(crate) parent: Option<Weak<RwLock<WasiProcessInner>>>,
     /// The inner protected region of the process with a conditional
     /// variable that is used for coordination such as snapshots.
     pub(crate) inner: LockableWasiProcessInner,
@@ -166,6 +164,9 @@ pub struct WasiProcessInner {
     pub signal_intervals: HashMap<Signal, WasiSignalInterval>,
     /// The generation of the last timer set in `signal_intervals`
     pub signal_interval_generation: u64,
+    /// The process that made this one (fork, spawn); none for the first of an
+    /// instance.
+    pub parent: Option<WasiProcessId>,
     /// List of all the children spawned from this thread
     pub children: Vec<WasiProcess>,
     /// The process group, as Linux's pgid. The first process of an instance
@@ -452,6 +453,7 @@ impl WasiProcess {
                 thread_count: Default::default(),
                 signal_intervals: Default::default(),
                 signal_interval_generation: 0,
+                parent: None,
                 children: Default::default(),
                 pgid: pid,
                 sid: pid,
@@ -490,7 +492,6 @@ impl WasiProcess {
         WasiProcess {
             pid,
             module_hash,
-            parent: None,
             compute: plane,
             inner: inner.clone(),
             finished: Arc::new(
@@ -546,14 +547,19 @@ impl WasiProcess {
         self.pid
     }
 
-    /// Gets the process ID of the parent process
+    /// The process ID of the parent, as `getppid` gives it: 0 for the first
+    /// process of an instance, and that one takes over a process whose parent
+    /// has ended.
     pub fn ppid(&self) -> WasiProcessId {
-        self.parent
-            .iter()
-            .filter_map(|parent| parent.upgrade())
-            .map(|parent| parent.read().unwrap().pid)
-            .next()
-            .unwrap_or(WasiProcessId(0))
+        let Some(parent) = self.lock().parent else {
+            return WasiProcessId(0);
+        };
+        let runs = self
+            .compute
+            .upgrade()
+            .and_then(|plane| plane.get_process(parent))
+            .is_some_and(|parent| parent.is_alive());
+        if runs { parent } else { WasiProcessId(1) }
     }
 
     /// Gains access to the process internals
