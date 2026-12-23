@@ -16,17 +16,43 @@ use super::*;
 /// The import namespaces a module can take a WASIX syscall from.
 const WASIX_NAMESPACES: [&str; 2] = ["wasix_32v1", "wasix_64v1"];
 
+/// The custom section by which a module asks the engine to unwind its stack
+/// for `fork`. Its content does not matter.
+pub const ENGINE_FORK_SECTION: &str = "wasix.engine_fork";
+
+/// Which modules without asyncify can `fork`.
+///
+/// The engine adds code to every function of such a module that may be on the
+/// stack at a `fork`. That makes a large module take more time and memory to
+/// compile, whether it ever forks or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EngineFork {
+    /// The modules that ask for it with [`ENGINE_FORK_SECTION`].
+    #[default]
+    Marked,
+    /// Every module.
+    All,
+    /// No module.
+    Never,
+}
+
 /// The syscalls that unwind the wasm stack with the engine's unwind support.
 ///
 /// A compiler that gets this list through its `unwind_imports` option
-/// compiles the modules that import one of these syscalls so that the
-/// syscall works without asyncify. Today that is `proc_fork` with a copy of
-/// the memory.
-pub fn engine_unwind_imports() -> Vec<UnwindImport> {
-    WASIX_NAMESPACES
+/// compiles the modules of `which` that import one of these syscalls so that
+/// the syscall works without asyncify. Today that is `proc_fork` with a copy
+/// of the memory.
+pub fn engine_unwind_imports(which: EngineFork) -> Vec<UnwindImport> {
+    let imports = WASIX_NAMESPACES
         .iter()
-        .map(|namespace| UnwindImport::new(*namespace, "proc_fork"))
-        .collect()
+        .map(|namespace| UnwindImport::new(*namespace, "proc_fork"));
+    match which {
+        EngineFork::Marked => imports
+            .map(|import| import.in_modules_with(ENGINE_FORK_SECTION))
+            .collect(),
+        EngineFork::All => imports.collect(),
+        EngineFork::Never => Vec::new(),
+    }
 }
 
 /// Whether `module` was compiled so that the engine can unwind the wasm

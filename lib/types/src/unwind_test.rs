@@ -36,6 +36,22 @@ fn a_listed_import_is_found_by_namespace_and_name() {
 }
 
 #[test]
+fn an_import_can_ask_for_a_custom_section() {
+    let mut module = module_with_imports(&[("wasix_32v1", "proc_fork")]);
+    let list = [UnwindImport::new("wasix_32v1", "proc_fork").in_modules_with("mark")];
+    assert!(resolve_unwind_imports(&module, &list).is_empty());
+    let other = module.custom_sections_data.push(Box::default());
+    module.custom_sections.insert("other".to_string(), other);
+    assert!(resolve_unwind_imports(&module, &list).is_empty());
+    let mark = module.custom_sections_data.push(Box::default());
+    module.custom_sections.insert("mark".to_string(), mark);
+    assert_eq!(
+        resolve_unwind_imports(&module, &list),
+        vec![FunctionIndex::new(0)]
+    );
+}
+
+#[test]
 fn a_module_with_asyncify_exports_is_left_alone() {
     let mut module = module_with_imports(&[("wasix_32v1", "proc_fork")]);
     module.exports.insert(
