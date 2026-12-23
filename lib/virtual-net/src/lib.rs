@@ -278,6 +278,27 @@ pub trait VirtualTcpListener: VirtualIoSource + fmt::Debug + Send + Sync + 'stat
 
     /// Returns the maximum number of network hops before packets are dropped
     fn ttl(&self) -> Result<u8>;
+
+    /// Sets the size of the receive buffer, which accepted connections take
+    /// over
+    fn set_recv_buf_size(&mut self, _size: usize) -> Result<()> {
+        Err(NetworkError::Unsupported)
+    }
+
+    /// Size of the receive buffer that accepted connections begin with
+    fn recv_buf_size(&self) -> Result<usize> {
+        Err(NetworkError::Unsupported)
+    }
+
+    /// Sets the size of the send buffer, which accepted connections take over
+    fn set_send_buf_size(&mut self, _size: usize) -> Result<()> {
+        Err(NetworkError::Unsupported)
+    }
+
+    /// Size of the send buffer that accepted connections begin with
+    fn send_buf_size(&self) -> Result<usize> {
+        Err(NetworkError::Unsupported)
+    }
 }
 
 pub trait VirtualTcpBoundSocket: fmt::Debug + Send + Sync + 'static {
@@ -772,6 +793,26 @@ impl<'a> AsyncWrite for Box<dyn VirtualTcpSocket + Sync + 'a> {
 pub trait VirtualUdpSocket:
     VirtualConnectionlessSocket + fmt::Debug + Send + Sync + 'static
 {
+    /// Sets the size of the receive buffer
+    fn set_recv_buf_size(&mut self, _size: usize) -> Result<()> {
+        Err(NetworkError::Unsupported)
+    }
+
+    /// Size of the receive buffer
+    fn recv_buf_size(&self) -> Result<usize> {
+        Err(NetworkError::Unsupported)
+    }
+
+    /// Sets the size of the send buffer
+    fn set_send_buf_size(&mut self, _size: usize) -> Result<()> {
+        Err(NetworkError::Unsupported)
+    }
+
+    /// Size of the send buffer
+    fn send_buf_size(&self) -> Result<usize> {
+        Err(NetworkError::Unsupported)
+    }
+
     /// Sets a flag that means that the UDP socket is able
     /// to receive and process broadcast packets.
     fn set_broadcast(&mut self, broadcast: bool) -> Result<()>;
