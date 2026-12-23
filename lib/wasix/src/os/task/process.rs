@@ -167,6 +167,12 @@ pub struct WasiProcessInner {
     /// The process that made this one (fork, spawn); none for the first of an
     /// instance.
     pub parent: Option<WasiProcessId>,
+    /// Whether the program can take SIGCHLD: its libc says so with the export
+    /// [`SIGNAL_DEFAULTS_SAFE_EXPORT`](crate::syscalls::SIGNAL_DEFAULTS_SAFE_EXPORT)
+    /// when it registers its signal callback.
+    pub takes_sigchld: bool,
+    /// Whether the parent has been told that this process ended.
+    pub parent_told: bool,
     /// List of all the children spawned from this thread
     pub children: Vec<WasiProcess>,
     /// The process group, as Linux's pgid. The first process of an instance
@@ -218,6 +224,16 @@ pub enum MaybeCheckpointResult<'a> {
 }
 
 impl WasiProcessInner {
+    /// For a new program, until its libc says that it can take SIGCHLD: what the
+    /// end of a child left for the program before it goes as well. By default
+    /// that is ignored, so nothing is missed.
+    pub(crate) fn refuse_sigchld(&mut self) {
+        self.takes_sigchld = false;
+        for thread in self.threads.values() {
+            thread.discard_signal(Signal::Sigchld);
+        }
+    }
+
     /// Checkpoints the process which will cause all other threads to
     /// pause and for the thread and memory state to be saved
     #[cfg(feature = "journal")]
@@ -454,6 +470,8 @@ impl WasiProcess {
                 signal_intervals: Default::default(),
                 signal_interval_generation: 0,
                 parent: None,
+                takes_sigchld: false,
+                parent_told: false,
                 children: Default::default(),
                 pgid: pid,
                 sid: pid,
@@ -1039,6 +1057,46 @@ impl WasiProcess {
         }
         // stops the host tasks of the interval timers
         guard.signal_intervals.clear();
+
+        let told = std::mem::replace(&mut guard.parent_told, true);
+        let parent = guard.parent;
+        drop(guard);
+        if let Some(parent) = parent
+            && !told
+        {
+            self.signal_parent(parent);
+        }
+    }
+
+    /// Tells the parent by SIGCHLD that this process has ended. A shell or
+    /// libuv waits for it in `sigsuspend` or `poll` and asks `waitpid` then.
+    ///
+    /// Only a program whose libc can take a signal that it has no handler for
+    /// gets it. The dispatcher of wasix-libc up to v2026-10-02.1 calls a null
+    /// handler then, and a program that never thought of signals would trap when
+    /// its first child ends.
+    fn signal_parent(&self, parent: WasiProcessId) {
+        let parent = self
+            .compute
+            .upgrade()
+            .and_then(|plane| plane.get_process(parent));
+        let Some(parent) = parent.filter(|parent| parent.is_alive()) else {
+            return;
+        };
+        let inner = parent.lock();
+        if !inner.takes_sigchld {
+            return;
+        }
+        trace!(pid = %self.pid, parent = %inner.pid, "signal-parent(Sigchld)");
+        wake_atomic_waiters(&inner, Signal::Sigchld);
+        let main: WasiThreadId = inner.pid.raw().into();
+        if let Some(thread) = inner
+            .threads
+            .get(&main)
+            .or_else(|| inner.threads.values().next())
+        {
+            thread.signal(Signal::Sigchld);
+        }
     }
 }
 

@@ -820,8 +820,13 @@ impl WasiEnv {
             let signals = env.thread.pop_signals();
             if !signals.is_empty() {
                 for sig in signals {
+                    // What the parent ignores stays ignored in the program that it starts.
+                    let ignored = matches!(
+                        env.state.signals.lock().unwrap().get(&sig),
+                        Some(wasmer_wasix_types::wasi::Disposition::Ignore)
+                    );
                     // No handler: the POSIX default action applies (SIGTERM, SIGHUP, SIGUSR1, ... end the process)
-                    if crate::os::task::signal::default_action_terminates(sig) {
+                    if !ignored && crate::os::task::signal::default_action_terminates(sig) {
                         let exit_code = env.thread.set_or_get_exit_code_for_signal(sig);
                         return Err(WasiError::Exit(exit_code));
                     } else {
@@ -958,6 +963,17 @@ impl WasiEnv {
                                         runtime_err=&runtime_err as &dyn std::error::Error,
                                         "signal handler runtime error",
                                     );
+                                }
+                                // The libcs up to v2026-10-02.1 trap in the default action
+                                // of a signal that ends the process: it ended by the signal.
+                                if !action.has_handler(signal)
+                                    && crate::os::task::signal::default_action_terminates(signal)
+                                {
+                                    let exit_code = ctx
+                                        .data()
+                                        .thread
+                                        .set_or_get_exit_code_for_signal(signal);
+                                    return Err(WasiError::Exit(exit_code));
                                 }
                                 return Err(WasiError::Exit(Errno::Intr.into()));
                             }
