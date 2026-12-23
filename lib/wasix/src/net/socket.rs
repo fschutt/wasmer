@@ -262,6 +262,18 @@ pub struct InodeSocket {
     pub(crate) inner: Arc<InodeSocketInner>,
 }
 
+/// Waits for the end of a connect and tells how it went: a socket is writable
+/// too when the connection was refused, the reason is its pending error.
+async fn connection_stands(socket: &mut (dyn VirtualTcpSocket + Sync)) -> Result<(), Errno> {
+    futures::future::poll_fn(|cx| socket.poll_write_ready(cx))
+        .await
+        .map_err(net_error_into_wasi_err)?;
+    match socket.last_error().map_err(net_error_into_wasi_err)? {
+        Some(err) => Err(net_error_into_wasi_err(err)),
+        None => Ok(()),
+    }
+}
+
 impl InodeSocket {
     pub fn new(kind: InodeSocketKind) -> Self {
         Self::with_unix(kind, None)
@@ -893,9 +905,7 @@ impl InodeSocket {
                                     ret.set_dontroute(dont_route).ok();
                                 }
                                 if !nonblocking {
-                                    futures::future::poll_fn(|cx| ret.poll_write_ready(cx))
-                                        .await
-                                        .map_err(net_error_into_wasi_err)?;
+                                    connection_stands(ret.as_mut()).await?;
                                 }
                                 Ok(ret)
                             })
@@ -925,9 +935,7 @@ impl InodeSocket {
                             }
                             Box::pin(async move {
                                 if !nonblocking {
-                                    futures::future::poll_fn(|cx| ret.poll_write_ready(cx))
-                                        .await
-                                        .map_err(net_error_into_wasi_err)?;
+                                    connection_stands(ret.as_mut()).await?;
                                 }
                                 Ok(ret)
                             })
