@@ -135,7 +135,9 @@ async fn a_watched_socket_says_what_it_is_ready_for() {
         assert_eq!(near.try_recv(&mut two, false).unwrap(), 2);
         assert_eq!(near.readiness(), Some(idle));
     }
+    // the thread that watches both ends can still hold this one for a moment
     drop(far);
+    while told.recv_timeout(Duration::from_secs(5)).unwrap() != InterestType::Closed {}
     let end = near.readiness().unwrap();
     assert!(end.readable && end.closed, "{end:?}");
     near.remove_handler();
