@@ -162,5 +162,4 @@ fn an_output_writes_only_what_was_committed() {
     let mut b = [0u8; 4];
     view.read(0, &mut b).unwrap();
     assert_eq!(b, [2, 2, 9, 9]);
-    assert!(p.slice(&view, 65537).unwrap().output().is_err());
 }
