@@ -1939,10 +1939,16 @@ pub(super) struct File {
 enum FileBytes {
     /// In a buffer of the engine: every file starts so.
     Buffer(TrackedVec),
-    /// In an object of the host, since a program mapped the file.
+    /// In an object of the host, since a program mapped the file or left a
+    /// long hole in it.
     #[cfg(all(unix, feature = "host-fs"))]
     Host(HostBytes),
 }
+
+/// A hole of this length moves a file into an object of the host, which takes
+/// memory only for the pages that are written. A shorter one is filled.
+#[cfg(all(unix, feature = "host-fs"))]
+const LONG_HOLE: usize = 1 << 20;
 
 impl File {
     pub(super) fn new(limiter: Option<crate::limiter::DynFsMemoryLimiter>) -> Self {
@@ -1971,6 +1977,7 @@ impl File {
     }
 
     pub(super) fn set_len(&mut self, len: usize) -> Result<()> {
+        self.before_hole(len)?;
         match &mut self.bytes {
             FileBytes::Buffer(buffer) => buffer.resize(len, 0),
             #[cfg(all(unix, feature = "host-fs"))]
@@ -1978,18 +1985,35 @@ impl File {
         }
     }
 
-    /// Move the bytes into an object of the host, once, and hand out a
-    /// descriptor of it. Reads, writes and mappings meet there from now on.
+    /// The file is about to have nothing but zeros from its end to `end`.
+    fn before_hole(&mut self, end: usize) -> io::Result<()> {
+        #[cfg(all(unix, feature = "host-fs"))]
+        if end.saturating_sub(self.len()) >= LONG_HOLE {
+            self.host_bytes()?;
+        }
+        #[cfg(not(all(unix, feature = "host-fs")))]
+        let _ = end;
+        Ok(())
+    }
+
+    /// Move the bytes into an object of the host, once. Reads, writes and
+    /// mappings meet there from now on.
     #[cfg(all(unix, feature = "host-fs"))]
-    pub(super) fn descriptor(&mut self) -> io::Result<std::os::fd::OwnedFd> {
+    fn host_bytes(&mut self) -> io::Result<&HostBytes> {
         if let FileBytes::Buffer(buffer) = &self.bytes {
             let host = HostBytes::new(buffer, buffer.limiter().cloned())?;
             self.bytes = FileBytes::Host(host);
         }
         match &self.bytes {
-            FileBytes::Host(host) => host.descriptor(),
+            FileBytes::Host(host) => Ok(host),
             FileBytes::Buffer(_) => unreachable!("the bytes moved to the host just now"),
         }
+    }
+
+    /// A descriptor of the object of the host that holds the bytes.
+    #[cfg(all(unix, feature = "host-fs"))]
+    pub(super) fn descriptor(&mut self) -> io::Result<std::os::fd::OwnedFd> {
+        self.host_bytes()?.descriptor()
     }
 }
 
@@ -2069,6 +2093,7 @@ impl File {
             .checked_add(buf.len())
             .ok_or(io::ErrorKind::InvalidInput)?;
 
+        self.before_hole(position)?;
         let buffer = match &mut self.bytes {
             FileBytes::Buffer(buffer) => buffer,
             #[cfg(all(unix, feature = "host-fs"))]
@@ -2079,7 +2104,7 @@ impl File {
             }
         };
         if position > buffer.len() {
-            // Materialize the sparse gap with zeroes in this contiguous in-memory buffer.
+            // Fill the short hole with zeroes in this contiguous in-memory buffer.
             buffer.resize(position, 0)?;
         }
 

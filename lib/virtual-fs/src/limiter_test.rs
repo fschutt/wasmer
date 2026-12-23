@@ -15,8 +15,8 @@ fn new_file(fs: &FileSystem) -> Box<dyn VirtualFile + Send + Sync> {
         .unwrap()
 }
 
-/// More than any address space holds.
-const HUGE: u64 = 1 << 60;
+/// The longest file there is; no store holds it.
+const HUGE: u64 = i64::MAX as u64;
 
 #[tokio::test]
 async fn a_file_larger_than_the_memory_is_refused() {
