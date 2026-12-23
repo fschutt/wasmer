@@ -1,6 +1,6 @@
 use super::*;
 use crate::VIRTUAL_ROOT_FD;
-use crate::fs::{FdList, WasiFs};
+use crate::fs::{FdList, LockReach, WasiFs};
 use crate::syscalls::*;
 
 /// ### `path_open()`
@@ -361,6 +361,7 @@ fn path_open_internal_with_symlink_depth(
     };
     let maybe_inode = maybe_owned_inode.map(|(inode, _)| inode);
     let ceiling = state.fs.preopen_ceiling(&owner);
+    let lock_reach = LockReach::of_folder(ceiling);
     let working_dir_rights = working_dir.inner.rights & ceiling;
     let working_dir_rights_inheriting = working_dir.inner.rights_inheriting & ceiling;
 
@@ -623,7 +624,7 @@ fn path_open_internal_with_symlink_depth(
 
                 let out_fd = wasi_try_ok_ok!(insert_fd_locked(
                     &mut fd_map,
-                    state,
+                    lock_reach,
                     adjusted_rights,
                     adjusted_rights_inheriting,
                     fs_flags,
@@ -643,7 +644,7 @@ fn path_open_internal_with_symlink_depth(
                 drop(guard);
                 wasi_try_ok_ok!(insert_fd_locked(
                     &mut fd_map,
-                    state,
+                    lock_reach,
                     adjusted_rights,
                     adjusted_rights_inheriting,
                     fs_flags,
@@ -664,7 +665,7 @@ fn path_open_internal_with_symlink_depth(
                 drop(guard);
                 wasi_try_ok_ok!(insert_fd_locked(
                     &mut fd_map,
-                    state,
+                    lock_reach,
                     adjusted_rights,
                     adjusted_rights_inheriting,
                     fs_flags,
@@ -683,7 +684,7 @@ fn path_open_internal_with_symlink_depth(
                 drop(guard);
                 wasi_try_ok_ok!(insert_fd_locked(
                     &mut fd_map,
-                    state,
+                    lock_reach,
                     adjusted_rights,
                     adjusted_rights_inheriting,
                     fs_flags,
@@ -870,7 +871,7 @@ fn path_open_internal_with_symlink_depth(
 
             Ok(Ok(wasi_try_ok_ok!(insert_fd_locked(
                 &mut fd_map,
-                state,
+                lock_reach,
                 adjusted_rights,
                 adjusted_rights_inheriting,
                 fs_flags,
@@ -887,7 +888,7 @@ fn path_open_internal_with_symlink_depth(
 
 fn insert_fd_locked(
     fd_map: &mut FdList,
-    _state: &WasiState,
+    lock_reach: LockReach,
     adjusted_rights: Rights,
     adjusted_rights_inheriting: Rights,
     fs_flags: Fdflags,
@@ -906,6 +907,7 @@ fn insert_fd_locked(
         fd_flags,
         open_flags,
         inode,
+        lock_reach,
         with_fd,
         with_fd.is_some(),
     )
