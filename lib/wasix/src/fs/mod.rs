@@ -3938,6 +3938,7 @@ pub fn fs_error_into_wasi_err(fs_error: FsError) -> Errno {
         FsError::StorageFull => Errno::Nospc,
         FsError::Lock | FsError::UnknownError => Errno::Io,
         FsError::Unsupported => Errno::Notsup,
+        FsError::TooManyOpenFiles => Errno::Nfile,
     }
 }
 

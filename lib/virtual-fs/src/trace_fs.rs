@@ -198,7 +198,7 @@ impl VirtualFile for TraceFile {
     }
 
     #[cfg(unix)]
-    fn host_file(&mut self) -> Option<crate::HostFile> {
+    fn host_file(&mut self) -> crate::Result<Option<crate::HostFile>> {
         self.file.host_file()
     }
 

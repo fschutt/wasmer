@@ -350,6 +350,12 @@ impl From<Errno> for std::io::Error {
 impl From<std::io::Error> for Errno {
     fn from(err: std::io::Error) -> Self {
         use std::io::ErrorKind;
+        // `ENFILE` and `EMFILE`: the host has no descriptor left. A program
+        // that knows it closes some of its files and asks again.
+        #[cfg(unix)]
+        if matches!(err.raw_os_error(), Some(23 | 24)) {
+            return Errno::Nfile;
+        }
         match err.kind() {
             ErrorKind::NotFound => Errno::Noent,
             ErrorKind::PermissionDenied => Errno::Perm,

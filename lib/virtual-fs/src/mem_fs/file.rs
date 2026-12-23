@@ -598,19 +598,19 @@ impl VirtualFile for FileHandle {
     }
 
     #[cfg(all(unix, feature = "host-fs"))]
-    fn host_file(&mut self) -> Option<crate::HostFile> {
-        let mut fs = self.filesystem.inner.write().ok()?;
-        match fs.storage.get_mut(self.inode)? {
-            Node::File(node) => Some(crate::HostFile {
-                fd: node.file.descriptor().ok()?,
+    fn host_file(&mut self) -> Result<Option<crate::HostFile>> {
+        let mut fs = self.filesystem.inner.write().map_err(|_| FsError::Lock)?;
+        match fs.storage.get_mut(self.inode) {
+            Some(Node::File(node)) => Ok(Some(crate::HostFile {
+                fd: node.file.descriptor()?,
                 writable: self.writable,
-            }),
-            Node::CustomFile(node) => node.file.lock().ok()?.host_file(),
-            Node::ArcFile(_) => {
+            })),
+            Some(Node::CustomFile(node)) => node.file.lock().unwrap().host_file(),
+            Some(Node::ArcFile(_)) => {
                 drop(fs);
-                self.lazy_load_arc_file_mut().ok()?.host_file()
+                self.lazy_load_arc_file_mut()?.host_file()
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 

@@ -1,5 +1,7 @@
 //! Utility functions for the WebAssembly module
 
+#[cfg(unix)]
+mod limits;
 pub(crate) mod package_wizard;
 pub(crate) mod prompts;
 pub(crate) mod render;
@@ -17,6 +19,9 @@ use url::Url;
 use wasmer_wasix::runners::MappedDirectory;
 
 pub(crate) const WAPM_SOURCE_CACHE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[cfg(unix)]
+pub(crate) use limits::raise_open_file_limit;
 
 pub(crate) fn registry_query_cache_dir(cache_dir: &Path, endpoint: &Url) -> PathBuf {
     cache_dir

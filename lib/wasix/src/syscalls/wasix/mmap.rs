@@ -167,7 +167,10 @@ fn file_object(
     let rights = entry.inner.rights;
     let readable = rights.contains(Rights::FD_READ);
     let writable = rights.contains(Rights::FD_WRITE);
-    let host = host_object(env, &handle, writable);
+    let host = match host_object(env, &handle, writable) {
+        Ok(host) => host,
+        Err(errno) => return Ok(Err(errno)),
+    };
     match plan_file_map(
         req.kind,
         req.prot,
@@ -241,24 +244,30 @@ fn host_object(
     env: &WasiEnv,
     handle: &std::sync::RwLock<Box<dyn VirtualFile + Send + Sync + 'static>>,
     writable: bool,
-) -> Option<(wasmer::MemoryObject, bool)> {
+) -> Result<Option<(wasmer::MemoryObject, bool)>, Errno> {
     // A memory with a file mapping cannot be snapshotted safely (its pages
     // can fault), so journaling engines map copies only.
     #[cfg(feature = "journal")]
     if env.should_journal() {
-        return None;
+        return Ok(None);
     }
     // Without the guarded copy a fault could reach the host: copy instead.
     if !wasmer::MemoryObject::files_mappable() {
-        return None;
+        return Ok(None);
     }
-    let file = handle.write().ok()?.host_file()?;
+    let file = handle.write().map_err(|_| Errno::Io)?.host_file();
+    let file = match file {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(fs_error_into_wasi_err(err)),
+    };
     let writable = writable && file.writable;
-    let object = wasmer::MemoryObject::from_fd(file.fd, writable).ok()?;
+    let object = wasmer::MemoryObject::from_fd(file.fd, writable).map_err(mem_errno)?;
     // Programs that opened the file apart have an object each: they wake
     // each other through one table for the file.
-    object.attach(env.control_plane.file_futexes().table(object.identity().ok()?));
-    Some((object, writable))
+    let id = object.identity().map_err(map_io_err)?;
+    object.attach(env.control_plane.file_futexes().table(id));
+    Ok(Some((object, writable)))
 }
 
 #[cfg(not(unix))]
@@ -266,8 +275,8 @@ fn host_object(
     _env: &WasiEnv,
     _handle: &std::sync::RwLock<Box<dyn VirtualFile + Send + Sync + 'static>>,
     _writable: bool,
-) -> Option<(wasmer::MemoryObject, bool)> {
-    None
+) -> Result<Option<(wasmer::MemoryObject, bool)>, Errno> {
+    Ok(None)
 }
 
 /// Check an address range of `munmap`, `mprotect`, `msync` or `madvise`:

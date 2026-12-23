@@ -575,8 +575,11 @@ impl VirtualFile for WasiStateFileGuard {
     }
 
     #[cfg(unix)]
-    fn host_file(&mut self) -> Option<virtual_fs::HostFile> {
-        self.lock_write().as_mut().and_then(|file| file.host_file())
+    fn host_file(&mut self) -> virtual_fs::Result<Option<virtual_fs::HostFile>> {
+        match self.lock_write().as_mut() {
+            Some(file) => file.host_file(),
+            None => Ok(None),
+        }
     }
 
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {

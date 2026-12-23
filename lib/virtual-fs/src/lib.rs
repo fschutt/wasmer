@@ -621,8 +621,8 @@ pub trait VirtualFile:
     /// memory moves its bytes into an object of the host at the first call.
     /// `None` for files whose bytes the host cannot hold (packages, layers).
     #[cfg(unix)]
-    fn host_file(&mut self) -> Option<HostFile> {
-        None
+    fn host_file(&mut self) -> Result<Option<HostFile>> {
+        Ok(None)
     }
 
     /// Writes to this file using an mmap offset and reference
@@ -798,10 +798,23 @@ pub enum FsError {
     /// Operation is not supported on this filesystem
     #[error("unsupported")]
     Unsupported,
+    /// The host has no descriptor left for another open file
+    #[error("too many open files")]
+    TooManyOpenFiles,
 }
+
+/// `ENFILE` and `EMFILE`, the same numbers on every Unix.
+#[cfg(unix)]
+const TOO_MANY_OPEN_FILES: [i32; 2] = [23, 24];
 
 impl From<io::Error> for FsError {
     fn from(io_error: io::Error) -> Self {
+        #[cfg(unix)]
+        if let Some(code) = io_error.raw_os_error()
+            && TOO_MANY_OPEN_FILES.contains(&code)
+        {
+            return FsError::TooManyOpenFiles;
+        }
         match io_error.kind() {
             io::ErrorKind::AddrInUse => FsError::AddressInUse,
             io::ErrorKind::AddrNotAvailable => FsError::AddressNotAvailable,
@@ -862,6 +875,12 @@ impl From<FsError> for io::Error {
             FsError::UnknownError => io::ErrorKind::Other,
             FsError::StorageFull => io::ErrorKind::StorageFull,
             FsError::Unsupported => io::ErrorKind::Unsupported,
+            #[cfg(unix)]
+            FsError::TooManyOpenFiles => {
+                return io::Error::from_raw_os_error(TOO_MANY_OPEN_FILES[0]);
+            }
+            #[cfg(not(unix))]
+            FsError::TooManyOpenFiles => io::ErrorKind::Other,
         };
         kind.into()
     }

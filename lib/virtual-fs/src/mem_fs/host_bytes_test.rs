@@ -28,7 +28,7 @@ async fn a_mapped_file_and_its_handles_show_the_same_bytes() {
     let fs = FileSystem::default();
     let mut file = open(&fs, true);
     file.write_all(b"hello world").await.unwrap();
-    let host = file.host_file().unwrap();
+    let host = file.host_file().unwrap().unwrap();
     assert!(host.writable);
     let object = File::from(host.fd);
 
@@ -53,7 +53,7 @@ async fn every_open_of_a_file_gets_the_same_object() {
     use std::os::unix::fs::MetadataExt;
     let fs = FileSystem::default();
     let ino = |file: &mut Handle| {
-        let host = file.host_file().unwrap();
+        let host = file.host_file().unwrap().unwrap();
         File::from(host.fd).metadata().unwrap().ino()
     };
     let (mut a, mut b) = (open(&fs, true), open(&fs, true));
@@ -66,7 +66,7 @@ async fn every_open_of_a_file_gets_the_same_object() {
 async fn a_handle_for_reading_says_so() {
     let fs = FileSystem::default();
     drop(open(&fs, true));
-    assert!(!open(&fs, false).host_file().unwrap().writable);
+    assert!(!open(&fs, false).host_file().unwrap().unwrap().writable);
 }
 
 #[tokio::test]
@@ -74,7 +74,7 @@ async fn opening_with_truncate_empties_the_object() {
     let fs = FileSystem::default();
     let mut file = open(&fs, true);
     file.write_all(b"old").await.unwrap();
-    let object = File::from(file.host_file().unwrap().fd);
+    let object = File::from(file.host_file().unwrap().unwrap().fd);
     fs.new_open_options()
         .write(true)
         .truncate(true)

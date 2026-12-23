@@ -160,11 +160,11 @@ impl VirtualFile for ReadOnlyFile {
     }
 
     #[cfg(unix)]
-    fn host_file(&mut self) -> Option<crate::HostFile> {
-        Some(crate::HostFile {
+    fn host_file(&mut self) -> Result<Option<crate::HostFile>> {
+        Ok(self.0.host_file()?.map(|file| crate::HostFile {
             writable: false,
-            ..self.0.host_file()?
-        })
+            ..file
+        }))
     }
 
     fn set_len(&mut self, _new_size: u64) -> Result<()> {
