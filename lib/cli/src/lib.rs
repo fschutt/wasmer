@@ -30,6 +30,7 @@ mod types;
 mod utils;
 
 mod edge_config;
+mod leave;
 
 /// Version number of this crate.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
