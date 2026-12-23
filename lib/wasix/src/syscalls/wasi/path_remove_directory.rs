@@ -56,16 +56,19 @@ pub(crate) fn path_remove_directory_internal(
         .fs
         .check_path_right(&base_dir, &owner, Rights::PATH_REMOVE_DIRECTORY)?;
 
+    // The look at the path puts a folder that no program of this engine has named yet
+    // into its parent, and what somebody else took out of it since keeps it no longer.
+    let child_inode = state.fs.get_inode_at_path(inodes, fd, path, false)?;
+    if let Kind::Dir { entries, .. } = child_inode.write().deref_mut() {
+        entries.retain(|_, entry| !state.fs.is_deleted_outside(entry));
+    }
+
     let mut guard = parent_inode.write();
     match guard.deref_mut() {
         Kind::Dir {
             entries: parent_entries,
             ..
         } => {
-            let Some(child_inode) = parent_entries.get(&dir_name) else {
-                return Err(Errno::Noent);
-            };
-
             {
                 let Kind::Dir {
                     entries: ref child_entries,
@@ -86,9 +89,7 @@ pub(crate) fn path_remove_directory_internal(
                 }
             }
 
-            parent_entries.remove(&dir_name).expect(
-                "Entry should exist since we checked before and have an exclusive write lock",
-            );
+            parent_entries.remove(&dir_name);
 
             Ok(())
         }
