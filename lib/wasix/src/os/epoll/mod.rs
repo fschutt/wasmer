@@ -184,6 +184,29 @@ impl EpollJoinGuard {
         Ok(())
     }
 
+    /// What the file is ready for at this moment, or `None` where only a new
+    /// registration tells it.
+    fn present_bits(&self) -> Option<u8> {
+        let inode = self.inode.upgrade()?;
+        let kind = inode.read();
+        let Kind::Socket { socket } = kind.deref() else {
+            return None;
+        };
+        let now = socket
+            .inner
+            .protected
+            .write()
+            .unwrap()
+            .epoll_readiness(self.key)?;
+        let bit = |is: bool, bit: u8| if is { bit } else { 0 };
+        Some(
+            bit(now.readable, READABLE_BIT)
+                | bit(now.writable, WRITABLE_BIT)
+                | bit(now.closed, HUP_BIT)
+                | bit(now.error, ERR_BIT),
+        )
+    }
+
     fn is_gone(&self) -> bool {
         self.inode
             .upgrade()
@@ -402,6 +425,18 @@ impl EpollSubState {
         !joins.is_empty() && joins.iter().all(EpollJoinGuard::is_gone)
     }
 
+    /// What the watched file is ready for at this moment (see
+    /// [`EpollJoinGuard::present_bits`]).
+    fn present_bits(&self) -> Option<u8> {
+        let joins = self.joins.lock().unwrap();
+        if joins.is_empty() {
+            return None;
+        }
+        joins
+            .iter()
+            .try_fold(0, |bits, join| Some(bits | join.present_bits()?))
+    }
+
     /// Detaches and drops all registered handlers for this subscription.
     pub fn detach_joins(&self) {
         self.joins.lock().unwrap().clear();
@@ -537,13 +572,19 @@ pub(crate) fn drain_ready_events(
             continue;
         }
 
-        let bits = sub_state.take_pending_bits();
+        let mut bits = sub_state.take_pending_bits();
         sub_state.clear_enqueued();
 
         if bits == 0 {
             repair_ready_queue_after_drain(epoll_state, item.fd, &sub_state);
             epoll_empty_dequeue_entry();
             continue;
+        }
+
+        // What a host told is from a moment ago, and the program may have read all of
+        // it since: the file itself says what is so now.
+        if let Some(now) = sub_state.present_bits() {
+            bits = now;
         }
 
         let event = sub_state.fd_meta();
@@ -578,6 +619,9 @@ struct EpollHandler {
     sub_state: Arc<EpollSubState>,
     /// See [`EpollSubState::handler`].
     number: u64,
+    /// The bits that the subscription asks for. A socket tells with everything
+    /// that it can be written, and a program that waits to read sleeps on.
+    wanted: u8,
 }
 
 impl EpollHandler {
@@ -586,11 +630,20 @@ impl EpollHandler {
     fn new(fd: WasiFd, epoll_state: Arc<EpollState>, sub_state: Arc<EpollSubState>) -> Box<Self> {
         let number = sub_state.handler.fetch_add(1, Ordering::AcqRel) + 1;
         sub_state.take_pending_bits();
+        let events = sub_state.fd_meta().events();
+        let mut wanted = HUP_BIT | ERR_BIT;
+        if events.contains(EpollType::EPOLLIN) {
+            wanted |= READABLE_BIT;
+        }
+        if events.contains(EpollType::EPOLLOUT) {
+            wanted |= WRITABLE_BIT;
+        }
         Box::new(Self {
             fd,
             epoll_state,
             sub_state,
             number,
+            wanted,
         })
     }
 }
@@ -604,6 +657,9 @@ impl InterestHandler for EpollHandler {
             return;
         }
         let bit = interest_to_pending_bit(interest);
+        if bit & self.wanted == 0 {
+            return;
+        }
         if !self.sub_state.set_pending(bit) {
             EPOLL_ENQUEUE_DEDUPE_HITS.fetch_add(1, Ordering::Relaxed);
             return;
@@ -681,8 +737,9 @@ pub(crate) fn register_epoll_handler(
 
 /// Tells the subscriptions that the last `epoll_wait` told once more if they are
 /// still ready: without `EPOLLET` a descriptor is told as long as it is ready,
-/// and not at each change only. The handlers are put on their files again, which
-/// makes these tell their present state.
+/// and not at each change only. A socket of the host is asked, and its handler
+/// stays where it is. On other files the handlers are put again, which makes
+/// these tell their present state.
 ///
 /// To be called once for each `epoll_wait`, before it waits: the program had its
 /// chance to read what it was told.
@@ -693,6 +750,16 @@ pub(crate) fn rearm_level_triggered(epoll_state: &Arc<EpollState>) {
             continue;
         };
         if sub_state.generation() != item.generation {
+            continue;
+        }
+        if let Some(now) = sub_state.present_bits() {
+            let events = pending_bits_to_event(now, sub_state.fd_meta().events());
+            if !events.is_empty() {
+                sub_state.set_pending(now);
+                if sub_state.mark_enqueued() {
+                    epoll_state.enqueue_ready(item.fd, item.generation);
+                }
+            }
             continue;
         }
         let handler = EpollHandler::new(item.fd, epoll_state.clone(), sub_state.clone());
@@ -835,6 +902,19 @@ mod tests {
         drop(second);
         assert_eq!(level(), EpollType::EPOLLHUP);
         assert_eq!(level(), EpollType::EPOLLHUP);
+    }
+
+    #[test]
+    fn a_program_that_waits_to_read_is_not_woken_by_room_to_write() {
+        let epoll_state = Arc::new(EpollState::new());
+        let (_, sub) = epoll_state
+            .prepare_add(5, &test_epoll_event_ctl(5))
+            .unwrap();
+        let mut handler = EpollHandler::new(5, epoll_state.clone(), sub);
+        handler.push_interest(InterestType::Writable);
+        assert!(epoll_state.dequeue_ready().is_none());
+        handler.push_interest(InterestType::Closed);
+        assert!(epoll_state.dequeue_ready().is_some());
     }
 
     #[test]

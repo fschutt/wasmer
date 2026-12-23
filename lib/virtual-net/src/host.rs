@@ -7,7 +7,7 @@ use crate::{
     VirtualRawSocket, VirtualSocket, VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket,
     VirtualUdpSocket,
 };
-use crate::{VirtualIoSource, io_err_into_net_error};
+use crate::{Readiness, VirtualIoSource, io_err_into_net_error};
 use bytes::{Buf, BytesMut};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -480,6 +480,15 @@ impl LocalTcpListener {
 }
 
 impl VirtualIoSource for LocalTcpListener {
+    #[cfg(not(target_os = "windows"))]
+    fn readiness(&mut self) -> Option<Readiness> {
+        ready_with(
+            &self.handler_guard,
+            self.stream.as_raw_fd(),
+            !self.backlog.is_empty(),
+        )
+    }
+
     fn remove_handler(&mut self) {
         let mut guard = HandlerGuardState::None;
         std::mem::swap(&mut guard, &mut self.handler_guard);
@@ -946,6 +955,15 @@ impl LocalTcpStream {
 }
 
 impl VirtualIoSource for LocalTcpStream {
+    #[cfg(not(target_os = "windows"))]
+    fn readiness(&mut self) -> Option<Readiness> {
+        ready_with(
+            &self.handler_guard,
+            self.stream.as_raw_fd(),
+            !self.buffer.is_empty(),
+        )
+    }
+
     fn remove_handler(&mut self) {
         let mut guard = HandlerGuardState::None;
         std::mem::swap(&mut guard, &mut self.handler_guard);
@@ -1035,6 +1053,49 @@ pub(crate) fn poll_now(fd: RawFd, events: libc::c_short) -> Option<libc::c_short
         true => Some(fds[0].revents),
         false => None,
     }
+}
+
+/// What the socket is ready for now, in the terms in which `mio` reports an
+/// event of it. Where the system has no word for a half that was closed there is
+/// no answer: a new registration tells it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn ready_now(fd: RawFd) -> Option<Readiness> {
+    let mut asked = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLPRI | libc::POLLOUT | libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: one entry, which lives across the call
+    if unsafe { libc::poll(&mut asked, 1, 0) } < 0 {
+        return None;
+    }
+    let now = asked.revents;
+    let is = |bits: libc::c_short| now & bits != 0;
+    Some(Readiness {
+        readable: is(libc::POLLIN | libc::POLLPRI),
+        writable: is(libc::POLLOUT),
+        closed: is(libc::POLLHUP)
+            || (is(libc::POLLIN) && is(libc::POLLRDHUP))
+            || (is(libc::POLLOUT) && is(libc::POLLERR))
+            || now == libc::POLLERR,
+        error: is(libc::POLLERR),
+    })
+}
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub(crate) fn ready_now<T>(_: T) -> Option<Readiness> {
+    None
+}
+
+/// [`ready_now`] of a socket whose handler is in place. `taken`: it holds
+/// something that the system gave away already.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn ready_with(guard: &HandlerGuardState, fd: RawFd, taken: bool) -> Option<Readiness> {
+    if !matches!(guard, HandlerGuardState::ExternalHandler(_)) {
+        return None;
+    }
+    let mut now = ready_now(fd)?;
+    now.readable |= taken;
+    Some(now)
 }
 
 #[derive(Debug)]
@@ -1273,6 +1334,15 @@ impl LocalUdpSocket {
 }
 
 impl VirtualIoSource for LocalUdpSocket {
+    #[cfg(not(target_os = "windows"))]
+    fn readiness(&mut self) -> Option<Readiness> {
+        ready_with(
+            &self.handler_guard,
+            self.socket.as_raw_fd(),
+            !self.backlog.is_empty(),
+        )
+    }
+
     fn remove_handler(&mut self) {
         let mut guard = HandlerGuardState::None;
         std::mem::swap(&mut guard, &mut self.handler_guard);

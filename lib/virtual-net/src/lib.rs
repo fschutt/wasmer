@@ -80,6 +80,16 @@ pub struct IpRoute {
     pub expires_at: Option<Duration>,
 }
 
+/// What a source is ready for at one moment, as `poll(2)` tells it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Readiness {
+    pub readable: bool,
+    pub writable: bool,
+    /// The other end has closed, or its half.
+    pub closed: bool,
+    pub error: bool,
+}
+
 /// Represents an IO source
 pub trait VirtualIoSource: fmt::Debug + Send + Sync + 'static {
     /// Removes a previously registered waker using a token
@@ -90,6 +100,14 @@ pub trait VirtualIoSource: fmt::Debug + Send + Sync + 'static {
 
     /// Polls the source to see if data can be sent
     fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>>;
+
+    /// What the source is ready for at this moment. Nothing waits, and the
+    /// handler of `set_handler` stays: it goes on to hear of each change.
+    ///
+    /// `None` when the source cannot tell, or has no such handler any more.
+    fn readiness(&mut self) -> Option<Readiness> {
+        None
+    }
 }
 
 /// An implementation of virtual networking

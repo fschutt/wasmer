@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::task::{Context, Poll};
 
-use crate::{Ipv4Addr, Ipv6Addr, NetworkError, VirtualIoSource, VirtualTcpListener};
+use crate::{Ipv4Addr, Ipv6Addr, NetworkError, Readiness, VirtualIoSource, VirtualTcpListener};
 use virtual_mio::ArcInterestHandler;
 
 #[derive(Debug)]
@@ -26,6 +26,18 @@ impl Default for CompositeTcpListener {
 }
 
 impl VirtualIoSource for CompositeTcpListener {
+    fn readiness(&mut self) -> Option<Readiness> {
+        let mut all = Readiness::default();
+        for port in self.ports.iter_mut() {
+            let one = port.readiness()?;
+            all.readable |= one.readable;
+            all.writable |= one.writable;
+            all.closed |= one.closed;
+            all.error |= one.error;
+        }
+        Some(all)
+    }
+
     fn remove_handler(&mut self) {
         for port in self.ports.iter_mut() {
             port.remove_handler();
