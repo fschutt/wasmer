@@ -446,6 +446,9 @@ struct WasiThreadState {
     stopper: Mutex<Option<ThreadStopper>>,
     /// The signal for which the thread was stopped.
     stopped_by: Mutex<Option<Signal>>,
+    /// How the thread is about to end, for a signal that came. It has ended
+    /// when its files are closed: until then nobody who waits for it is told.
+    ends_with: Mutex<Option<ExitCode>>,
 
     // Registers the task termination with the ControlPlane on drop.
     // Never accessed, since it's a drop guard.
@@ -475,6 +478,7 @@ impl WasiThread {
                 deep_sleeping: AtomicBool::new(false),
                 stopper: Mutex::new(None),
                 stopped_by: Mutex::new(None),
+                ends_with: Mutex::new(None),
                 _task_count_guard: guard,
             }),
             layout,
@@ -519,11 +523,15 @@ impl WasiThread {
         // The process ends by the signal: the parent's waitpid sees WIFSIGNALED with `sig`,
         // and the host's exit status is 128 + sig (ExitCode::raw).
         let default_exitcode = ExitCode::signaled(sig);
-        // This will only set the status code if its not already set
-        self.set_status_finished(Ok(default_exitcode));
-        self.try_join()
-            .map(|r| r.unwrap_or(default_exitcode))
-            .unwrap_or(default_exitcode)
+        match self.try_join() {
+            Some(ended) => ended.unwrap_or(default_exitcode),
+            None => *self
+                .state
+                .ends_with
+                .lock()
+                .unwrap()
+                .get_or_insert(default_exitcode),
+        }
     }
 
     /// Marks the thread as finished (which will cause anyone that
