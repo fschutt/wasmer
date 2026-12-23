@@ -300,11 +300,6 @@ impl<'a> WasmSliceAccess<'a, u8> {
         if !slice.buffer.is_owned() {
             return Self::new_borrowed(slice);
         }
-        // Before anything is made for it: no buffer is longer than the memory.
-        let end = slice.offset.checked_add(slice.len);
-        if end.ok_or(MemoryAccessError::Overflow)? > slice.buffer.len() as u64 {
-            return Err(MemoryAccessError::HeapOutOfBounds);
-        }
         Ok(Self {
             buf: SliceCow::Output(vec![0; slice.len as usize]),
             slice,
