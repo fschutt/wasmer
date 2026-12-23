@@ -17,8 +17,8 @@ pub enum ObjectSharing {
     Private,
 }
 
-/// A host memory object (a memfd on Linux, an unlinked `shm_open` object on
-/// the other Unix hosts) that lives apart from any memory and can be mapped
+/// A host memory object (a memfd on Linux, a file without a name on the
+/// other Unix hosts) that lives apart from any memory and can be mapped
 /// into several of them at once, with [`crate::Memory::map_object`].
 ///
 /// Clones are handles to the same object. Needs the `sys` backend on a Unix

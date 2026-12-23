@@ -3,7 +3,7 @@
 //! A linear memory is a reservation of host address space. By default its
 //! bytes are anonymous private pages ([`MemoryBacking::Anonymous`]). With
 //! [`MemoryBacking::Object`] they live in a host memory object instead (a
-//! memfd on Linux, an unlinked `shm_open` object on the other Unix hosts),
+//! memfd on Linux, a file without a name on the other Unix hosts),
 //! mapped over the reservation. Further objects can be mapped over parts of
 //! a memory as [`Segment`]s, shared (`MAP_SHARED`) or copy-on-write
 //! (`MAP_PRIVATE`). That is what WASIX `mmap` and a copy-on-write `fork`
@@ -231,8 +231,7 @@ impl MemObject {
     }
 
     /// Map the bytes `offset..offset + len` for the time of `f`, which gets
-    /// the address of the first one. Shared memory objects of macOS take no
-    /// `pwrite`, a mapping works everywhere.
+    /// the address of the first one.
     #[cfg(unix)]
     fn window(&self, offset: usize, len: usize, f: impl FnOnce(*mut u8)) -> Result<(), String> {
         let page = region::page::size();
@@ -349,41 +348,34 @@ fn create_fd() -> std::io::Result<std::os::fd::OwnedFd> {
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
 }
 
+/// A file without a name. A POSIX shared memory object is no use here: macOS
+/// sizes one only once and never maps one `MAP_PRIVATE`.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn create_fd() -> std::io::Result<std::os::fd::OwnedFd> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
-    use std::os::fd::FromRawFd;
-    // shm_open needs a name; it is unlinked at once, so only the
-    // descriptor keeps the object. macOS allows 31 bytes.
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir();
     for _ in 0..64 {
         let nonce = RandomState::new().build_hasher().finish();
-        let name = format!(
-            "/wsm{:x}-{:012x}",
-            std::process::id(),
-            nonce & 0xffff_ffff_ffff
-        );
-        let cname = std::ffi::CString::new(name).expect("the name has no NUL");
-        // No cast on the mode: macOS declares shm_open variadic (the
-        // literal goes as an int), the BSDs take a mode_t.
-        let raw = unsafe {
-            libc::shm_open(
-                cname.as_ptr(),
-                libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
-                0o600,
-            )
-        };
-        if raw < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EEXIST) {
-                continue;
+        let path = dir.join(format!(".wasmer-{:x}-{nonce:016x}", std::process::id()));
+        let made = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        match made {
+            Ok(file) => {
+                std::fs::remove_file(&path)?;
+                return Ok(file.into());
             }
-            return Err(err);
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
-        unsafe { libc::shm_unlink(cname.as_ptr()) };
-        return Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) });
     }
-    Err(std::io::Error::from_raw_os_error(libc::EEXIST))
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 #[cfg(all(test, unix))]
