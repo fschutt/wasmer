@@ -530,6 +530,7 @@ fn run<M: MemorySize>(
 
     // Clean up the environment and return the result
     ctx.on_exit((&mut store), Some(ret));
+    child_handle.set_status_finished(Ok(ret));
 
     // We drop the handle at the last moment which will close the thread
     drop(child_handle);

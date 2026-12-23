@@ -810,7 +810,14 @@ impl Drop for WasiThreadHandleProtected {
                         "the host thread that ran WASIX thread {id} panicked"
                     ))))
                 } else {
-                    Ok(Errno::Success.into())
+                    // A thread that a signal ends has not ended well, also when nobody
+                    // said so before its handle went.
+                    let ends_with = *ctrl
+                        .state
+                        .ends_with
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    Ok(ends_with.unwrap_or_else(|| Errno::Success.into()))
                 };
                 ctrl.set_status_finished(status);
             }

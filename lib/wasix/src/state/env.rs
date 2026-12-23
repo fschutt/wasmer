@@ -1468,8 +1468,19 @@ impl WasiEnv {
                     // Otherwise a pending Sigquit can win the status race and
                     // make waiters observe a successful exit.
                     process.terminate(process_exit_code);
-                    process.signal_process(Signal::Sigquit);
+                    // Only its own threads: a program that somebody waits for
+                    // may have started a daemon, which goes on.
+                    process.signal_own_threads(Signal::Sigquit);
                     process.disable_atomics();
+                } else {
+                    // Another thread closes the files and then says how the process ended.
+                    // Until then it has not ended, and this thread must not say it has.
+                    // Not with join(): a process that somebody waits for in its own name
+                    // hands its signals on to its children.
+                    tokio::select! {
+                        _ = timeout => {},
+                        _ = process.finished.await_termination() => {}
+                    }
                 }
             })
         } else {
