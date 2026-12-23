@@ -655,6 +655,15 @@ impl FileSystem for WasiFsRoot {
         self.root.set_owner(path, uid, gid)
     }
 
+    fn set_times(
+        &self,
+        path: &Path,
+        atime: Option<u64>,
+        mtime: Option<u64>,
+    ) -> virtual_fs::Result<()> {
+        self.root.set_times(path, atime, mtime)
+    }
+
     fn create_dir_mode(&self, path: &Path, mode: u32) -> virtual_fs::Result<()> {
         self.root.create_dir_mode(path, mode)
     }
