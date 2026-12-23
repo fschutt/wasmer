@@ -38,6 +38,35 @@ const LISTEN_BACKLOG: i32 = libc::SOMAXCONN;
 #[cfg(not(all(target_family = "unix", feature = "libc")))]
 const LISTEN_BACKLOG: i32 = 128;
 
+/// The sizes of the buffers as the system has them, for a socket with a
+/// `with_sock_ref`. What it answers need not be what was set: Linux keeps to
+/// its limits, and counts its own bookkeeping, which doubles the number.
+macro_rules! buffer_sizes_of_the_system {
+    () => {
+        fn set_recv_buf_size(&mut self, size: usize) -> Result<()> {
+            self.with_sock_ref(|s| s.set_recv_buffer_size(size.min(i32::MAX as usize)))
+                .map_err(io_err_into_net_error)
+        }
+
+        fn recv_buf_size(&self) -> Result<usize> {
+            self.with_sock_ref(|s| s.recv_buffer_size())
+                .map_err(io_err_into_net_error)
+        }
+
+        fn set_send_buf_size(&mut self, size: usize) -> Result<()> {
+            self.with_sock_ref(|s| s.set_send_buffer_size(size.min(i32::MAX as usize)))
+                .map_err(io_err_into_net_error)
+        }
+
+        fn send_buf_size(&self) -> Result<usize> {
+            self.with_sock_ref(|s| s.send_buffer_size())
+                .map_err(io_err_into_net_error)
+        }
+    };
+}
+#[cfg(unix)]
+pub(crate) use buffer_sizes_of_the_system;
+
 #[derive(Debug)]
 pub struct LocalNetworking {
     selector: Arc<Selector>,
@@ -412,6 +441,8 @@ impl LocalTcpListener {
 }
 
 impl VirtualTcpListener for LocalTcpListener {
+    buffer_sizes_of_the_system!();
+
     fn try_accept(&mut self) -> Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
         if let Some(child) = self.backlog.pop_front() {
             return Ok(child);
@@ -468,6 +499,23 @@ impl VirtualTcpListener for LocalTcpListener {
 }
 
 impl LocalTcpListener {
+    fn with_sock_ref<F, R>(&self, f: F) -> R
+    where
+        for<'a> F: FnOnce(socket2::SockRef<'a>) -> R,
+    {
+        #[cfg(not(windows))]
+        let r = socket2::SockRef::from(&self.stream);
+
+        #[cfg(windows)]
+        let b = unsafe {
+            std::os::windows::io::BorrowedSocket::borrow_raw(self.stream.as_raw_socket())
+        };
+        #[cfg(windows)]
+        let r = socket2::SockRef::from(&b);
+
+        f(r)
+    }
+
     fn split_borrow(
         &mut self,
     ) -> (
@@ -678,21 +726,7 @@ impl LocalTcpStream {
 }
 
 impl VirtualTcpSocket for LocalTcpStream {
-    fn set_recv_buf_size(&mut self, size: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn recv_buf_size(&self) -> Result<usize> {
-        Err(NetworkError::Unsupported)
-    }
-
-    fn set_send_buf_size(&mut self, size: usize) -> Result<()> {
-        Ok(())
-    }
-
-    fn send_buf_size(&self) -> Result<usize> {
-        Err(NetworkError::Unsupported)
-    }
+    buffer_sizes_of_the_system!();
 
     fn set_nodelay(&mut self, nodelay: bool) -> Result<()> {
         self.stream
@@ -1129,6 +1163,8 @@ impl LocalUdpSocket {
 }
 
 impl VirtualUdpSocket for LocalUdpSocket {
+    buffer_sizes_of_the_system!();
+
     fn set_broadcast(&mut self, broadcast: bool) -> Result<()> {
         self.socket
             .set_broadcast(broadcast)

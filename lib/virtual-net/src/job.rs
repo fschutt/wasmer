@@ -36,7 +36,7 @@ use virtual_mio::{
 
 use crate::{
     NetworkError, Readiness, Result, SocketStatus, VirtualConnectedSocket, VirtualIoSource, VirtualSocket,
-    VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket, host::{poll_now, ready_with},
+    VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket, host::{buffer_sizes_of_the_system, poll_now, ready_with},
     io_err_into_net_error,
 };
 
@@ -423,34 +423,21 @@ struct Settings {
     keepalive: bool,
     dontroute: bool,
     linger: Option<Duration>,
-    sizes: (usize, usize),
 }
 
 impl JobStream {
     fn new(selector: Arc<Selector>, stream: UnixStream, own: SocketAddr, peer: SocketAddr) -> JobStream {
-        let said = Settings { ttl: 64, nodelay: false, keepalive: false, dontroute: false, linger: None, sizes: (212_992, 212_992) };
+        let said = Settings { ttl: 64, nodelay: false, keepalive: false, dontroute: false, linger: None };
         JobStream { stream, own, peer, selector, guard: HandlerGuardState::None, read: BytesMut::new(), said }
+    }
+
+    fn with_sock_ref<R>(&self, of: impl FnOnce(socket2::SockRef<'_>) -> R) -> R {
+        of(socket2::SockRef::from(&self.stream))
     }
 }
 
 impl VirtualTcpSocket for JobStream {
-    fn set_recv_buf_size(&mut self, size: usize) -> Result<()> {
-        self.said.sizes.0 = size;
-        Ok(())
-    }
-
-    fn recv_buf_size(&self) -> Result<usize> {
-        Ok(self.said.sizes.0)
-    }
-
-    fn set_send_buf_size(&mut self, size: usize) -> Result<()> {
-        self.said.sizes.1 = size;
-        Ok(())
-    }
-
-    fn send_buf_size(&self) -> Result<usize> {
-        Ok(self.said.sizes.1)
-    }
+    buffer_sizes_of_the_system!();
 
     fn set_nodelay(&mut self, nodelay: bool) -> Result<()> {
         self.said.nodelay = nodelay;

@@ -118,6 +118,34 @@ impl VirtualTcpListener for CompositeTcpListener {
         Ok(())
     }
 
+    fn set_recv_buf_size(&mut self, size: usize) -> crate::Result<()> {
+        for port in self.ports.iter_mut() {
+            port.set_recv_buf_size(size)?;
+        }
+        Ok(())
+    }
+
+    fn recv_buf_size(&self) -> crate::Result<usize> {
+        self.ports
+            .first()
+            .ok_or(NetworkError::Unsupported)?
+            .recv_buf_size()
+    }
+
+    fn set_send_buf_size(&mut self, size: usize) -> crate::Result<()> {
+        for port in self.ports.iter_mut() {
+            port.set_send_buf_size(size)?;
+        }
+        Ok(())
+    }
+
+    fn send_buf_size(&self) -> crate::Result<usize> {
+        self.ports
+            .first()
+            .ok_or(NetworkError::Unsupported)?
+            .send_buf_size()
+    }
+
     fn ttl(&self) -> crate::Result<u8> {
         let mut ret = u8::MAX;
         for port in self.ports.iter() {
