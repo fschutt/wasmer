@@ -138,7 +138,8 @@ Errors:
 ## munmap
 
 `munmap` removes every mapping that overlaps the range. Shared objects
-are taken out, and private pages are zeroed and given back to the host.
+and files are taken out, and private pages are zeroed and given back to
+the host.
 The memory itself does not shrink: the range stays addressable and reads
 as zero. A later `mmap` may reuse ranges that `mmap` grew. Parts of the
 range that hold no mapping are left alone. A `len` of 0 returns `EINVAL`.
@@ -156,8 +157,8 @@ unknown flags or for `MS_ASYNC` together with `MS_SYNC`.
 
 ## madvise
 
-`MADV_DONTNEED` zeroes the private pages of the range and gives them back
-to the host. This works whether the pages are an `mmap` mapping or the
+`MADV_DONTNEED` shows a privately mapped file again, zeroes the other
+private pages of the range and gives them back to the host. This works whether the pages are an `mmap` mapping or the
 allocator's own memory. Shared objects keep their bytes, as on Linux. The
 other advice values listed above are hints and do nothing. An unknown
 advice returns `EINVAL`. A range that ends beyond the memory returns

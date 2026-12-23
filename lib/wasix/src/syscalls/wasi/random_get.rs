@@ -46,6 +46,8 @@ pub fn random_get<M: MemorySize>(
         if getrandom::fill(buf.as_mut()).is_err() {
             return Errno::Io;
         }
+        let len = buf.len();
+        wasi_try_mem!(buf.commit(len));
     }
 
     Errno::Success

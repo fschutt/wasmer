@@ -239,8 +239,10 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 Err(_) if total_read > 0 => break,
                                 Err(err) => return Err(err),
                             };
+                            let full = local_read == buf.len();
+                            buf.commit(local_read).map_err(mem_error_to_wasi)?;
                             total_read += local_read;
-                            if local_read != buf.len() {
+                            if !full {
                                 break;
                             }
                         }
@@ -295,8 +297,10 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                 Err(_) if total_read > 0 => break,
                                 Err(err) => return Err(err),
                             };
+                            let full = local_read == buf.len();
+                            buf.commit(local_read).map_err(mem_error_to_wasi)?;
                             total_read += local_read;
-                            if total_read != buf.len() {
+                            if !full {
                                 break;
                             }
                         }
@@ -347,8 +351,10 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                     virtual_fs::AsyncReadExt::read(&mut rx, buf.as_mut()).await?
                                 }
                             };
+                            let full = local_read == buf.len();
+                            buf.commit(local_read).map_err(mem_error_to_wasi)?;
                             total_read += local_read;
-                            if local_read != buf.len() {
+                            if !full {
                                 break;
                             }
                         }
@@ -394,8 +400,10 @@ pub(crate) fn fd_read_internal<M: MemorySize>(
                                     virtual_fs::AsyncReadExt::read(&mut pipe, buf.as_mut()).await?
                                 }
                             };
+                            let full = local_read == buf.len();
+                            buf.commit(local_read).map_err(mem_error_to_wasi)?;
                             total_read += local_read;
-                            if local_read != buf.len() {
+                            if !full {
                                 break;
                             }
                         }

@@ -90,9 +90,23 @@ fn a_write_into_a_read_only_object_fails() {
         view.write(PAGE, &[1]),
         Err(MemoryAccessError::Fault)
     ));
+    let p = WasmPtr::<u8, Memory32>::new(PAGE as u32);
+    let mut slice = p.slice(&view, 4).unwrap().access().unwrap();
+    slice.as_mut()[0] = 1;
+    assert!(matches!(slice.commit(1), Err(MemoryAccessError::Fault)));
     let mut b = [0u8; 1];
     view.read(PAGE, &mut b).unwrap();
     assert_eq!(b, [0x5a]);
+
+    // On a page that takes it: what the access was ended with, and no more.
+    let p = WasmPtr::<u8, Memory32>::new(0);
+    let mut slice = p.slice(&view, 4).unwrap().access().unwrap();
+    slice.as_mut().fill(1);
+    view.write(0, &[9; 4]).unwrap();
+    slice.commit(2).unwrap();
+    let mut b = [0u8; 4];
+    view.read(0, &mut b).unwrap();
+    assert_eq!(b, [1, 1, 9, 9]);
 }
 
 #[test]
