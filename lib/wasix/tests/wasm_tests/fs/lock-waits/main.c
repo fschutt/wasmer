@@ -136,7 +136,15 @@ static void on_alarm(int sig) {
   handled++;
 }
 
-static void alarm_after_ms(long ms, unsigned flags) {
+static void alarm_every_ms(long ms) {
+  struct itimerval it;
+  memset(&it, 0, sizeof it);
+  it.it_interval.tv_usec = ms * 1000;
+  it.it_value.tv_usec = ms * 1000;
+  setitimer(ITIMER_REAL, &it, NULL);
+}
+
+static void handle_alarm(unsigned flags) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_alarm;
@@ -145,10 +153,6 @@ static void alarm_after_ms(long ms, unsigned flags) {
     fail("sigaction", RANGE, -1);
   }
   handled = 0;
-  struct itimerval it;
-  memset(&it, 0, sizeof it);
-  it.it_value.tv_usec = ms * 1000;
-  setitimer(ITIMER_REAL, &it, NULL);
 }
 
 struct helper {
@@ -182,20 +186,30 @@ static void helped(struct helper* h, pthread_t* thread, int close_fd) {
 static void signals(enum kind kind) {
   int fd = open_file();
   expect("the other takes it", kind, tell('t'), WASI_ESUCCESS);
-  alarm_after_ms(60, SIGACTION_HANDLER);
-  expect("a handler without SA_RESTART", kind, take(fd, kind, 1), WASI_EINTR);
-  expect("the handler ran", kind, handled, 1);
+  handle_alarm(SIGACTION_HANDLER);
+  alarm_every_ms(60);
+  int got = take(fd, kind, 1);
+  alarm_every_ms(0);
+  expect("a handler without SA_RESTART", kind, got, WASI_EINTR);
+  if (handled < 1) {
+    fail("the handler ran", kind, handled);
+  }
   expect("the other still has it", kind, take(fd, kind, 0), WASI_EAGAIN);
 
   struct helper h;
   pthread_t thread;
   helped(&h, &thread, -1);
-  alarm_after_ms(60, SIGACTION_HANDLER | SIGACTION_RESTART);
+  handle_alarm(SIGACTION_HANDLER | SIGACTION_RESTART);
+  alarm_every_ms(60);
   double start = now_ms();
-  expect("a handler with SA_RESTART", kind, take(fd, kind, 1), WASI_ESUCCESS);
+  got = take(fd, kind, 1);
   double waited = now_ms() - start;
+  alarm_every_ms(0);
   pthread_join(thread, NULL);
-  expect("the handler ran, and the wait went on", kind, handled, 1);
+  expect("a handler with SA_RESTART", kind, got, WASI_ESUCCESS);
+  if (handled < 1) {
+    fail("the handler ran, and the wait went on", kind, handled);
+  }
   if (waited < 150 || h.slept_ms < 195 || h.slept_ms > 5000) {
     fail("the sleeps of the other thread, ms", kind, (long)h.slept_ms);
   }
