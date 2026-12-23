@@ -390,6 +390,16 @@ impl<'a, T: ValueType> WasmSlice<'a, T> {
     }
 }
 
+impl<'a> WasmSlice<'a, u8> {
+    /// Gains access to the memory of this slice for an answer that is written
+    /// into it. What is in the slice before is not to be read (a copy is zero),
+    /// and only [`WasmSliceAccess::commit`] is sure to write.
+    #[inline]
+    pub fn output(self) -> Result<WasmSliceAccess<'a, u8>, MemoryAccessError> {
+        WasmSliceAccess::new_output(self)
+    }
+}
+
 impl<T: ValueType> std::fmt::Debug for WasmSlice<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(

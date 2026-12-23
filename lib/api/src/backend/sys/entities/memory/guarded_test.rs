@@ -114,3 +114,46 @@ fn a_memory_without_file_mappings_is_not_guarded() {
     let view = memory.view(&store);
     assert!(!view.buffer().is_owned());
 }
+
+/// A program that can map files is guarded before it does: an access that
+/// already waits when the mapping comes ends with an error too.
+#[test]
+fn an_access_that_waits_while_a_file_is_mapped_is_guarded() {
+    let mut store = Store::default();
+    let memory = Memory::new(&mut store, MemoryType::new(2, None, true)).unwrap();
+    memory.expect_faults(&store);
+    // What another thread does meanwhile, with a store of its own.
+    let mut other = Store::default();
+    let same = memory.share_in_store(&store, &mut other).unwrap();
+
+    let view = memory.view(&store);
+    assert!(view.buffer().is_owned());
+    let p = WasmPtr::<u8, Memory32>::new(PAGE as u32);
+    let mut waiting = p.slice(&view, 4).unwrap().output().unwrap();
+
+    let object = read_only_file();
+    same.map_object(&mut other, PAGE, PAGE, &object, 0, ObjectSharing::Shared)
+        .unwrap();
+
+    waiting.as_mut().fill(1);
+    assert!(matches!(waiting.commit(4), Err(MemoryAccessError::Fault)));
+}
+
+#[test]
+fn an_output_writes_only_what_was_committed() {
+    let mut store = Store::default();
+    let memory = Memory::new(&mut store, MemoryType::new(1, None, false)).unwrap();
+    memory.expect_faults(&store);
+    let view = memory.view(&store);
+    view.write(0, &[9; 4]).unwrap();
+    let p = WasmPtr::<u8, Memory32>::new(0);
+    let mut dropped = p.slice(&view, 4).unwrap().output().unwrap();
+    dropped.as_mut().fill(1);
+    drop(dropped);
+    let mut done = p.slice(&view, 4).unwrap().output().unwrap();
+    done.as_mut().fill(2);
+    done.commit(2).unwrap();
+    let mut b = [0u8; 4];
+    view.read(0, &mut b).unwrap();
+    assert_eq!(b, [2, 2, 9, 9]);
+}

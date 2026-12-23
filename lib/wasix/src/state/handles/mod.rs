@@ -91,6 +91,13 @@ impl WasiModuleInstanceHandles {
             .imports()
             .any(|f| f.name() == "stack_checkpoint");
         let asyncify = Asyncify::new(store, &instance, memory.clone()).ok();
+        // Such a program can map a file over a buffer that a call of another
+        // thread still fills.
+        if instance.module().imports().any(|f| {
+            f.module().starts_with("wasix") && matches!(f.name(), "mmap" | "shm_at" | "dlopen")
+        }) {
+            memory.expect_faults(store);
+        }
         Self {
             memory,
             indirect_function_table: indirect_function_table.or_else(|| {

@@ -11,13 +11,15 @@ pub(crate) enum SliceCow<'a, T> {
     Borrowed(&'a mut [T]),
     #[allow(dead_code)]
     Owned(Vec<T>, bool),
+    /// A copy that never held the memory's bytes: only a commit writes it.
+    Output(Vec<T>),
 }
 
 impl<T> AsRef<[T]> for SliceCow<'_, T> {
     fn as_ref(&self) -> &[T] {
         match self {
             Self::Borrowed(buf) => buf,
-            Self::Owned(buf, _) => buf,
+            Self::Owned(buf, _) | Self::Output(buf) => buf,
         }
     }
 }
@@ -33,6 +35,7 @@ impl<T> AsMut<[T]> for SliceCow<'_, T> {
                 *modified = true;
                 buf.as_mut()
             }
+            Self::Output(buf) => buf,
         }
     }
 }
@@ -93,14 +96,16 @@ where
     /// returns `Ok`. Where the access works on a copy, a drop writes all of it
     /// back and cannot tell that the memory refused (a page that faults).
     pub fn commit(mut self, len: usize) -> Result<(), MemoryAccessError> {
-        match &mut self.buf {
-            SliceCow::Borrowed(_) => Ok(()),
+        let buf = match &mut self.buf {
+            SliceCow::Borrowed(_) => return Ok(()),
             SliceCow::Owned(buf, modified) => {
                 *modified = false;
-                let done = buf.get(..len).ok_or(MemoryAccessError::Overflow)?;
-                self.slice.subslice(0..len as u64).write_slice(done)
+                buf
             }
-        }
+            SliceCow::Output(buf) => buf,
+        };
+        let done = buf.get(..len).ok_or(MemoryAccessError::Overflow)?;
+        self.slice.subslice(0..len as u64).write_slice(done)
     }
 }
 
@@ -286,6 +291,18 @@ where
         Ok(Self {
             slice,
             buf: SliceCow::Owned(buf, false),
+        })
+    }
+}
+
+impl<'a> WasmSliceAccess<'a, u8> {
+    pub(crate) fn new_output(slice: WasmSlice<'a, u8>) -> Result<Self, MemoryAccessError> {
+        if !slice.buffer.is_owned() {
+            return Self::new_borrowed(slice);
+        }
+        Ok(Self {
+            buf: SliceCow::Output(vec![0; slice.len as usize]),
+            slice,
         })
     }
 }
