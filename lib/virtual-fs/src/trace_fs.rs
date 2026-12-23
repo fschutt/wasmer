@@ -223,6 +223,10 @@ impl VirtualFile for TraceFile {
         self.file.lock_key()
     }
 
+    fn host_lock_file(&self) -> std::io::Result<Option<std::sync::Arc<crate::HostLockFile>>> {
+        self.file.host_lock_file()
+    }
+
     #[tracing::instrument(level = "trace", skip_all, fields(path=%self.path.display()))]
     fn poll_read_ready(
         mut self: Pin<&mut Self>,

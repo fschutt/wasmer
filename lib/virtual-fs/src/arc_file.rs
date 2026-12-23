@@ -151,6 +151,10 @@ where
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.lock_key()
     }
+    fn host_lock_file(&self) -> io::Result<Option<Arc<crate::HostLockFile>>> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.host_lock_file()
+    }
     fn is_open(&self) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.is_open()
