@@ -6,6 +6,9 @@
 //! its bytes move into an object of the host that has no name: a memfd on
 //! Linux, an unlinked temporary file elsewhere. Only this file system knows
 //! it, and it goes with the file.
+//!
+//! A file with a long hole is there too: the object takes memory only for the
+//! pages that were written.
 
 use std::fs::File;
 use std::io;
@@ -81,7 +84,8 @@ impl HostBytes {
         if len > self.size {
             let size = len
                 .checked_next_multiple_of(CHUNK)
-                .ok_or(io::ErrorKind::InvalidInput)?;
+                .filter(|size| i64::try_from(*size).is_ok())
+                .ok_or(io::ErrorKind::StorageFull)?;
             self.file.set_len(size as u64)?;
             self.size = size;
         } else if len < self.len {
@@ -91,6 +95,16 @@ impl HostBytes {
     }
 
     fn zero(&self, from: usize, to: usize) -> io::Result<()> {
+        #[cfg(target_vendor = "apple")]
+        {
+            // Only whole blocks can be taken out of a file here.
+            const BLOCK: usize = 4096;
+            let (first, last) = (from.next_multiple_of(BLOCK), to / BLOCK * BLOCK);
+            if first < last && self.punch(first, last) {
+                self.write_zeros(from, first)?;
+                return self.write_zeros(last, to);
+            }
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             use std::os::fd::AsRawFd;
@@ -107,6 +121,24 @@ impl HostBytes {
                 return Ok(());
             }
         }
+        self.write_zeros(from, to)
+    }
+
+    /// Take whole blocks out of the file; they read as zero then.
+    #[cfg(target_vendor = "apple")]
+    fn punch(&self, from: usize, to: usize) -> bool {
+        use std::os::fd::AsRawFd;
+        let hole = libc::fpunchhole_t {
+            fp_flags: 0,
+            reserved: 0,
+            fp_offset: from as libc::off_t,
+            fp_length: (to - from) as libc::off_t,
+        };
+        // SAFETY: the call reads `hole` and changes the bytes of the object only.
+        unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) == 0 }
+    }
+
+    fn write_zeros(&self, from: usize, to: usize) -> io::Result<()> {
         let zeros = vec![0u8; CHUNK.min(to - from)];
         let mut at = from;
         while at < to {
