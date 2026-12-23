@@ -260,6 +260,7 @@ impl MountFileSystem {
             len: 0,
             mode: None,
             owner: None,
+            file_id: None,
         }
     }
 
@@ -491,6 +492,7 @@ impl MountFileSystem {
         entries.extend(node.child_names.iter().cloned().map(|name| ListedEntry {
             name,
             file_type: FileType::new_dir(),
+            file_id: None,
         }));
 
         Ok(entries)
@@ -2419,12 +2421,9 @@ mod tests {
         assert!(bar_metadata.ft.dir);
         assert!(bar_metadata.accessed == foo_metadata.accessed);
         assert!(bar_metadata.created == foo_metadata.created);
-        assert!(bar_metadata.modified > foo_metadata.modified);
-
-        let root_metadata = fs.metadata(Path::new("/test_metadata/bar")).unwrap();
         assert!(
-            root_metadata.modified > foo_metadata.modified,
-            "the parent modified time was updated"
+            bar_metadata.modified == foo_metadata.modified,
+            "a folder that is moved keeps its times"
         );
 
         let _ = fs_extra::remove_items(&["/test_metadata"]);

@@ -69,7 +69,9 @@ pub fn fd_readdir<M: MemorySize>(
                                     .unwrap_or_else(|name| name.to_string_lossy().into_owned());
                                 let file_type =
                                     virtual_file_type_to_wasi_file_type(entry.file_type);
-                                let ino = entry_ino(path, &name, file_type);
+                                let ino = entry
+                                    .file_id
+                                    .unwrap_or_else(|| entry_ino(path, &name, file_type));
                                 (name, file_type, ino)
                             })
                             .collect();
@@ -147,7 +149,8 @@ pub fn fd_readdir<M: MemorySize>(
 
 /// The inode number of an entry of the folder `dir`, the same number that `stat` reports for it.
 ///
-/// The number of a file or a folder is a hash of its path, so it is known without asking the host.
+/// For an entry that its file system gave no number: then the number of a file or a folder is a
+/// hash of its path, and it is known without asking for more.
 /// A libc takes an inode of 0 as unknown and calls `fstatat` for the entry, so every entry gets
 /// the number that its `fstatat` would give. Other kinds (links, devices, pipes) stay 0.
 fn entry_ino(dir: &Path, name: &str, file_type: Filetype) -> u64 {
