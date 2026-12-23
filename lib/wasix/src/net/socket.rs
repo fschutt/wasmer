@@ -230,11 +230,23 @@ pub(crate) struct InodeSocketProtected {
     pub unix: Option<UnixNames>,
 }
 
-/// The names of an AF_UNIX socket: a guest path or an abstract name (leading
-/// NUL). `None` is an unnamed end, as Linux reports for a client that did not bind.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The name of an AF_UNIX socket: a guest path or an abstract name (leading NUL).
+#[derive(Debug, Clone)]
+pub struct UnixName {
+    /// What the registry knows it by: a path is absolute here.
+    pub key: Vec<u8>,
+    /// As the program gave it to `bind`, which is what it reads back.
+    pub shown: Vec<u8>,
+}
+
+/// The names of the two ends of an AF_UNIX socket. `None` is an unnamed end, as
+/// Linux reports for a client that did not bind.
+#[derive(Debug, Clone, Default)]
 pub struct UnixNames {
-    pub local: Option<Vec<u8>>,
+    pub local: Option<UnixName>,
+    /// Holds an abstract local name as long as the socket is open.
+    pub claim: Option<Arc<virtual_net::unix::NameClaim>>,
+    /// As the other end gave it to `bind`.
     pub peer: Option<Vec<u8>>,
 }
 
@@ -279,8 +291,13 @@ impl InodeSocket {
     }
 
     /// Binds an unbound AF_UNIX socket to `name` (`bind(2)`). The caller has
-    /// already created the socket node for a path name.
-    pub fn unix_bind(&self, name: Vec<u8>) -> Result<(), Errno> {
+    /// already created the socket node for a path name, and `claim`s an
+    /// abstract one.
+    pub fn unix_bind(
+        &self,
+        name: UnixName,
+        claim: Option<virtual_net::unix::NameClaim>,
+    ) -> Result<(), Errno> {
         let mut inner = self.inner.protected.write().unwrap();
         match &inner.kind {
             InodeSocketKind::PreSocket { props, .. } if props.family == Addressfamily::Unix => {}
@@ -292,6 +309,7 @@ impl InodeSocket {
             return Err(Errno::Inval);
         }
         names.local = Some(name);
+        names.claim = claim.map(Arc::new);
         Ok(())
     }
 
@@ -313,7 +331,9 @@ impl InodeSocket {
         let name = names.local.clone().ok_or(Errno::Inval)?;
         let accept_timeout = props.accept_timeout;
         drop(inner);
-        let listener = registry.listen(name).map_err(net_error_into_wasi_err)?;
+        let listener = registry
+            .listen(name.key, name.shown)
+            .map_err(net_error_into_wasi_err)?;
         Ok(Some(Self::with_unix(
             InodeSocketKind::TcpListener {
                 socket: Box::new(listener),
@@ -327,7 +347,7 @@ impl InodeSocket {
     pub fn unix_connect(
         &self,
         registry: &virtual_net::unix::UnixSocketRegistry,
-        name: Vec<u8>,
+        name: &[u8],
     ) -> Result<Option<InodeSocket>, Errno> {
         let inner = self.inner.protected.read().unwrap();
         let props = match &inner.kind {
@@ -343,8 +363,8 @@ impl InodeSocket {
         let (write_timeout, read_timeout) = (props.write_timeout, props.read_timeout);
         let mut names = inner.unix.clone().unwrap_or_default();
         drop(inner);
-        let socket = registry.connect(&name).map_err(net_error_into_wasi_err)?;
-        names.peer = Some(name);
+        let (socket, peer) = registry.connect(name).map_err(net_error_into_wasi_err)?;
+        names.peer = Some(peer);
         Ok(Some(Self::with_unix(
             InodeSocketKind::TcpStream {
                 socket: Box::new(socket),

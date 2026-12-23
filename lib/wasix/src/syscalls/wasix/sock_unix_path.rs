@@ -9,17 +9,17 @@
 use std::path::Path;
 
 use super::*;
-use crate::syscalls::*;
+use crate::{net::socket::UnixName, syscalls::*};
 use virtual_net::unix::UNIX_PATH_MAX;
 
-/// Reads a socket name and turns a path name into the absolute guest path the
-/// registry knows it by. Abstract names stay as they are.
+/// Reads a socket name. The registry knows a path by the absolute guest path;
+/// abstract names stay as they are.
 fn read_unix_name<M: MemorySize>(
     env: &WasiEnv,
     memory: &MemoryView,
     name: WasmPtr<u8, M>,
     name_len: M::Offset,
-) -> Result<Vec<u8>, Errno> {
+) -> Result<UnixName, Errno> {
     let len = from_offset::<M>(name_len)?;
     if len == 0 {
         return Err(Errno::Inval);
@@ -32,7 +32,10 @@ fn read_unix_name<M: MemorySize>(
         .and_then(|s| s.read_to_vec())
         .map_err(mem_error_to_wasi)?;
     if bytes[0] == 0 {
-        return Ok(bytes);
+        return Ok(UnixName {
+            key: bytes.clone(),
+            shown: bytes,
+        });
     }
     // A path ends at its first NUL, as sun_path does.
     let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
@@ -49,7 +52,10 @@ fn read_unix_name<M: MemorySize>(
             p => parts.push(p),
         }
     }
-    Ok(format!("/{}", parts.join("/")).into_bytes())
+    Ok(UnixName {
+        key: format!("/{}", parts.join("/")).into_bytes(),
+        shown: bytes[..end].to_vec(),
+    })
 }
 
 fn is_abstract(name: &[u8]) -> bool {
@@ -86,8 +92,16 @@ pub fn sock_bind_path<M: MemorySize>(
         return Ok(Errno::Inval);
     }
 
-    if !is_abstract(&name) {
-        let path = String::from_utf8_lossy(&name).into_owned();
+    let mut claim = None;
+    if is_abstract(&name.key) {
+        let registry = ctx.data().control_plane.unix_sockets();
+        claim = Some(wasi_try_ok!(
+            registry
+                .claim(&name.key)
+                .map_err(crate::net::net_error_into_wasi_err)
+        ));
+    } else {
+        let path = String::from_utf8_lossy(&name.key).into_owned();
         let env = ctx.data();
         let created = env
             .state()
@@ -109,7 +123,7 @@ pub fn sock_bind_path<M: MemorySize>(
         &mut ctx,
         sock,
         Rights::SOCK_BIND,
-        move |s, _| s.unix_bind(name)
+        move |s, _| s.unix_bind(name, claim)
     ));
     Ok(Errno::Success)
 }
@@ -131,8 +145,8 @@ pub fn sock_connect_path<M: MemorySize>(
     let memory = unsafe { env.memory_view(&ctx) };
     let name = wasi_try_ok!(read_unix_name(env, &memory, name, name_len));
 
-    if !is_abstract(&name) {
-        let path = String::from_utf8_lossy(&name).into_owned();
+    if !is_abstract(&name.key) {
+        let path = String::from_utf8_lossy(&name.key).into_owned();
         if let Err(err) = env.state().fs.root_fs.metadata(Path::new(&path)) {
             return Ok(crate::fs::fs_error_into_wasi_err(err));
         }
@@ -143,7 +157,7 @@ pub fn sock_connect_path<M: MemorySize>(
         &mut ctx,
         sock,
         Rights::SOCK_CONNECT,
-        move |socket, _| async move { socket.unix_connect(&registry, name) }
+        move |socket, _| async move { socket.unix_connect(&registry, &name.key) }
     ));
     Ok(Errno::Success)
 }
@@ -182,7 +196,8 @@ pub fn sock_addr_local_path<M: MemorySize>(
         s.unix_names().ok_or(Errno::Afnosupport)
     }));
     let memory = unsafe { ctx.data().memory_view(&ctx) };
-    wasi_try!(write_unix_name(&memory, names.local, buf, buf_len, ret_len));
+    let name = names.local.map(|name| name.shown);
+    wasi_try!(write_unix_name(&memory, name, buf, buf_len, ret_len));
     Errno::Success
 }
 
