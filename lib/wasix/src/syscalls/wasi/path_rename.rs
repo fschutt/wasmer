@@ -87,13 +87,13 @@ pub fn path_rename_internal(
             .get_owned_parent_inode_at_path(inodes, target_fd, Path::new(target_path), true)
     );
     {
-        let source_fd = wasi_try_ok!(state.fs.get_fd(source_fd));
+        let source_fd = wasi_try_ok!(state.fs.get_dir_fd(source_fd));
         wasi_try_ok!(state.fs.check_path_right(
             &source_fd,
             &source_owner,
             Rights::PATH_RENAME_SOURCE
         ));
-        let target_fd = wasi_try_ok!(state.fs.get_fd(target_fd));
+        let target_fd = wasi_try_ok!(state.fs.get_dir_fd(target_fd));
         wasi_try_ok!(state.fs.check_path_right(
             &target_fd,
             &target_owner,

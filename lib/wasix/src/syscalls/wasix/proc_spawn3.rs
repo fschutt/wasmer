@@ -267,13 +267,7 @@ pub(crate) fn apply_fd_op<M: MemorySize>(
 ) -> Result<(), Errno> {
     match op.cmd {
         ProcSpawnFdOpName::Close => {
-            if let Ok(fd) = env.state.fs.get_fd(op.fd)
-                && !fd.is_stdio
-                && fd.inode.is_preopened
-            {
-                trace!("Skipping close FD action for pre-opened FD ({})", op.fd);
-                return Ok(());
-            }
+            // the folders of the program stay (`close_fd_locked`)
             env.state.fs.close_fd(op.fd)
         }
         ProcSpawnFdOpName::Dup2 => {
