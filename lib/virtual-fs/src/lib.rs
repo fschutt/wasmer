@@ -22,6 +22,7 @@ use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::Context;
 use std::task::Poll;
 use thiserror::Error;
@@ -39,6 +40,7 @@ mod file_key;
 pub mod fs_stats;
 #[cfg(feature = "host-fs")]
 pub mod host_fs;
+mod host_lock;
 #[cfg(feature = "host-fs")]
 mod host_place;
 #[cfg(feature = "host-fs")]
@@ -82,6 +84,7 @@ pub use file_key::FileKey;
 pub use filesystems::FileSystems;
 pub use fs_stats::FsStats;
 pub use full_file::*;
+pub use host_lock::{HostLockError, HostLockFile, HostLockMode, HostRangeLock};
 pub use mount_fs::*;
 pub use null_file::*;
 pub use overlay_fs::OverlayFileSystem;
@@ -625,6 +628,15 @@ pub trait VirtualFile:
     /// `None` for files whose bytes the host cannot hold (packages, layers).
     #[cfg(unix)]
     fn host_file(&mut self) -> Result<Option<HostFile>> {
+        Ok(None)
+    }
+
+    /// What carries the advisory locks on this file at the host, so that other
+    /// processes on the host see them too. It is the same one for as long as the
+    /// file is open. `None` for files that only this process has (memory, packages,
+    /// layers), and for files of a read-only volume: they belong to somebody else,
+    /// whom a lock of a program that can only read them must not hold up.
+    fn host_lock_file(&self) -> std::io::Result<Option<Arc<HostLockFile>>> {
         Ok(None)
     }
 

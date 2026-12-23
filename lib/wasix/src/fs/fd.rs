@@ -54,6 +54,38 @@ pub struct FdInner {
 #[derive(Debug, Default)]
 pub struct OpenFileDescription {
     flock: Mutex<Option<OfdFlock>>,
+    pub(crate) lock_reach: LockReach,
+}
+
+/// Who sees the locks that a program takes through an open file description.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockReach {
+    /// The programs of this instance.
+    #[default]
+    Instance,
+    /// Everybody on the host, if the file is one of the host. The description
+    /// comes from a folder that the program may write to.
+    Host,
+}
+
+impl LockReach {
+    /// For a file in a folder that the program has with `rights`. Where it may
+    /// not write, its locks must not be in the way of those who may.
+    pub(crate) fn of_folder(rights: Rights) -> Self {
+        if rights.contains(Rights::FD_WRITE) {
+            LockReach::Host
+        } else {
+            LockReach::Instance
+        }
+    }
+}
+
+/// What an advisory lock on an fd is a lock on.
+#[derive(Debug)]
+pub(crate) struct LockTarget {
+    pub key: FileKey,
+    /// The size of the file, for a range that is counted from its end.
+    pub size: u64,
 }
 
 /// Where this description's flock lock lives: the table, the file, and the
@@ -74,6 +106,13 @@ impl OfdFlock {
 }
 
 impl OpenFileDescription {
+    pub(crate) fn with_lock_reach(lock_reach: LockReach) -> Self {
+        Self {
+            flock: Mutex::default(),
+            lock_reach,
+        }
+    }
+
     /// The owner id of this description for flock locks on `key` in
     /// `table`, made on first use. The id lives as long as the description,
     /// so the table never sees a stale owner.

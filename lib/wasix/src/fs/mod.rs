@@ -41,8 +41,8 @@ use crate::{
 use futures::{Future, future::BoxFuture};
 use tracing::{debug, trace, warn};
 use virtual_fs::{
-    ArcFileSystem, FileKey, FileSystem, FsError, MountFileSystem, OpenOptions, OverlayFileSystem,
-    SubtreeFileSystem, TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
+    ArcFileSystem, FileKey, FileSystem, FsError, HostLockFile, MountFileSystem, OpenOptions,
+    OverlayFileSystem, SubtreeFileSystem, TmpFileSystem, VirtualFile, limiter::DynFsMemoryLimiter,
 };
 use wasmer_config::package::PackageId;
 use wasmer_wasix_types::{
@@ -53,7 +53,7 @@ use wasmer_wasix_types::{
     },
 };
 
-pub(crate) use self::fd::VirtualFileLock;
+pub(crate) use self::fd::{LockReach, LockTarget, VirtualFileLock};
 pub use self::fd::{Fd, FdInner, InodeVal, Kind, OpenFileDescription, SymlinkKind};
 pub(crate) use self::fd_list::FdList;
 pub(crate) use self::inode_guard::{
@@ -2610,6 +2610,7 @@ impl WasiFs {
         fd_flags: Fdflagsext,
         open_flags: u16,
         inode: InodeGuard,
+        lock_reach: LockReach,
     ) -> Fd {
         Fd {
             inner: FdInner {
@@ -2619,7 +2620,7 @@ impl WasiFs {
                 offset: Arc::new(AtomicU64::new(0)),
                 readdir: Arc::default(),
                 fd_flags,
-                ofd: Arc::new(OpenFileDescription::default()),
+                ofd: Arc::new(OpenFileDescription::with_lock_reach(lock_reach)),
             },
             open_flags,
             inode,
@@ -2642,6 +2643,7 @@ impl WasiFs {
         fd_flags: Fdflagsext,
         open_flags: u16,
         inode: InodeGuard,
+        lock_reach: LockReach,
         idx: Option<WasiFd>,
         exclusive: bool,
     ) -> Result<WasiFd, Errno> {
@@ -2652,6 +2654,7 @@ impl WasiFs {
             fd_flags,
             open_flags,
             inode,
+            lock_reach,
         );
 
         match idx {
@@ -2916,6 +2919,7 @@ impl WasiFs {
             fd_flags,
             open_flags,
             inode,
+            LockReach::default(),
             idx,
             exclusive,
         )
@@ -3733,42 +3737,74 @@ impl WasiFs {
             .release_ranges_on_close(owner.pid, key, closed.inode.ino().as_u64());
     }
 
-    /// The lock key of the file behind `fd` and the file's size (for
-    /// whence END). EBADF for a closed handle, EINVAL for an fd with no key:
-    /// pipes, sockets, stdio and files of a filesystem without identities.
-    pub(crate) fn lock_target(&self, fd: &Fd) -> Result<(FileKey, u64), Errno> {
-        enum Target {
-            File(VirtualFileLock),
-            Dir(PathBuf),
-        }
-        let target = {
-            let guard = fd.inode.read();
-            match guard.deref() {
-                // Special files (stdio) have one shared handle that a
-                // blocked read may hold; they have no key anyway.
-                Kind::File { fd: Some(_), .. } => return Err(Errno::Inval),
-                Kind::File {
-                    handle: Some(handle),
-                    ..
-                } => Target::File(handle.clone()),
-                Kind::File { handle: None, .. } => return Err(Errno::Badf),
-                Kind::Dir { path, .. } => Target::Dir(path.clone()),
-                _ => return Err(Errno::Inval),
-            }
-        };
-        match target {
-            Target::File(handle) => {
+    /// What an advisory lock on `fd` is a lock on. EBADF for a closed handle,
+    /// EINVAL for an fd with no key: pipes, sockets, stdio and files of a
+    /// filesystem without identities.
+    pub(crate) fn lock_target(&self, fd: &Fd) -> Result<LockTarget, Errno> {
+        match Self::locked_object(fd)? {
+            LockedObject::File(handle) => {
                 let file = handle.read().unwrap_or_else(|p| p.into_inner());
-                let key = file.lock_key().ok_or(Errno::Inval)?;
-                Ok((key, file.size()))
+                Ok(LockTarget {
+                    key: file.lock_key().ok_or(Errno::Inval)?,
+                    size: file.size(),
+                })
             }
-            Target::Dir(path) => {
-                let key = self.root_fs.lock_key_at(&path).ok_or(Errno::Inval)?;
-                let size = self.root_fs.metadata(&path).map(|m| m.len).unwrap_or(0);
-                Ok((key, size))
-            }
+            LockedObject::Dir(path) => Ok(LockTarget {
+                key: self.root_fs.lock_key_at(&path).ok_or(Errno::Inval)?,
+                size: self.root_fs.metadata(&path).map(|m| m.len).unwrap_or(0),
+            }),
         }
     }
+
+    /// What carries the locks of `fd` on the host. `None` when nobody there is
+    /// to see them: directories, files of the engine's own, and folders that
+    /// the program may not write to. ENOLCK when the host should have it and
+    /// gives none.
+    pub(crate) fn host_lock_file(&self, fd: &Fd) -> Result<Option<Arc<HostLockFile>>, Errno> {
+        match fd.inner.ofd.lock_reach {
+            LockReach::Instance => return Ok(None),
+            LockReach::Host => {}
+        }
+        match Self::locked_object(fd)? {
+            LockedObject::File(handle) => {
+                let file = handle.read().unwrap_or_else(|p| p.into_inner());
+                file.host_lock_file().map_err(|err| {
+                    debug!(?err, "nothing on the host can carry the locks of this file");
+                    Errno::Nolck
+                })
+            }
+            LockedObject::Dir(_) => Ok(None),
+        }
+    }
+
+    fn locked_object(fd: &Fd) -> Result<LockedObject, Errno> {
+        let guard = fd.inode.read();
+        match guard.deref() {
+            // Special files (stdio) have one shared handle that a
+            // blocked read may hold; they have no key anyway.
+            Kind::File { fd: Some(_), .. } => Err(Errno::Inval),
+            Kind::File {
+                handle: Some(handle),
+                ..
+            } => Ok(LockedObject::File(handle.clone())),
+            Kind::File { handle: None, .. } => Err(Errno::Badf),
+            Kind::Dir { path, .. } => Ok(LockedObject::Dir(path.clone())),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    /// Whether `fd` still is a descriptor of the open file description `ofd`.
+    /// Another thread may have closed it since.
+    pub(crate) fn refers_to(&self, fd: WasiFd, ofd: &Arc<OpenFileDescription>) -> bool {
+        self.get_fd(fd)
+            .is_ok_and(|current| Arc::ptr_eq(&current.inner.ofd, ofd))
+    }
+}
+
+/// What the fd of a lock call stands for.
+enum LockedObject {
+    File(VirtualFileLock),
+    Dir(PathBuf),
 }
 
 impl std::fmt::Debug for WasiFs {

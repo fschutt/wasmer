@@ -25,7 +25,7 @@ use std::{
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
 #[cfg(target_os = "linux")]
 use linux as kernel;
@@ -40,6 +40,12 @@ pub(crate) struct Volume {
     /// is nothing to stay below (the volume is `/`, or a single file).
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     folder: Option<Arc<OwnedFd>>,
+}
+
+/// A path that leads to the file behind `open`, whatever has its name by now.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn path_of_open(open: &fs::File) -> io::Result<PathBuf> {
+    kernel::path_of(open)
 }
 
 /// A path for a call of the host, valid for as long as this lives.
@@ -188,8 +194,8 @@ mod linux {
 
     /// The name of an open file in `/proc`. The kernel goes to the file itself there,
     /// whatever has its path by now.
-    pub(super) fn path_of(open: &OwnedFd) -> io::Result<PathBuf> {
-        Ok(format!("/proc/self/fd/{}", open.as_raw_fd()).into())
+    pub(super) fn path_of(open: &impl AsFd) -> io::Result<PathBuf> {
+        Ok(format!("/proc/self/fd/{}", open.as_fd().as_raw_fd()).into())
     }
 
     pub(super) fn target(folder: &OwnedFd, path: &Path) -> io::Result<Place> {
@@ -280,8 +286,8 @@ mod macos {
 
     /// The name of an open file in `/.vol`. The kernel goes to the file itself there,
     /// whatever has its path by now.
-    pub(super) fn path_of(open: &OwnedFd) -> io::Result<PathBuf> {
-        let stat = fs::File::from(open.try_clone()?).metadata()?;
+    pub(super) fn path_of(open: &impl AsFd) -> io::Result<PathBuf> {
+        let stat = fs::File::from(open.as_fd().try_clone_to_owned()?).metadata()?;
         Ok(by_number(stat.dev(), stat.ino()))
     }
 

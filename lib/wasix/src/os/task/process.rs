@@ -1061,6 +1061,12 @@ impl WasiProcess {
         let told = std::mem::replace(&mut guard.parent_told, true);
         let parent = guard.parent;
         drop(guard);
+
+        // Another thread may have got a lock since the first time. The ones
+        // that come after this see the end of the process and give theirs back.
+        if let Some(plane) = self.compute.upgrade() {
+            plane.file_locks().release_process(pid.raw());
+        }
         if let Some(parent) = parent
             && !told
         {

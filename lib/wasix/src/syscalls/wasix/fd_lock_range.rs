@@ -1,5 +1,5 @@
 use super::*;
-use crate::os::task::file_locks::{LockRange, RangeKind};
+use crate::os::task::file_locks::{HeldRange, LockRange, RangeHolder, RangeKind};
 use crate::syscalls::*;
 
 /// `cmd` values of [`fd_lock_range`].
@@ -11,6 +11,10 @@ const SETLKW: u32 = 2;
 const RDLCK: u16 = 0;
 const WRLCK: u16 = 1;
 const UNLCK: u16 = 2;
+
+/// `FileLock::pid` of a holder that is no process of this instance: -1, as
+/// Linux says for a lock that no process owns.
+const PID_ELSEWHERE: u32 = u32::MAX;
 
 /// `FileLock::whence` values (WASI's Whence, Linux's SEEK_*).
 const WHENCE_SET: u16 = 0;
@@ -25,7 +29,9 @@ const WHENCE_END: u16 = 2;
 /// locks of other processes conflict. A process loses its locks on a file
 /// when it closes any fd of that file, and all of them when it exits. Every
 /// process of the runtime instance sees the locks; fork does not pass them
-/// to the child.
+/// to the child. For a file of a host folder that the program may write to they
+/// are locks of the host as well (`F_OFD_SETLK`), so other instances and native
+/// programs see them.
 ///
 /// Inputs:
 /// - `Fd fd`
@@ -34,13 +40,16 @@ const WHENCE_END: u16 = 2;
 ///   GETLK (0), SETLK (1) or SETLKW (2).
 /// - `FileLock *lock`
 ///   The lock (32 bytes). GETLK writes the first conflicting lock back, or
-///   sets only its type to UNLCK when there is none.
+///   sets only its type to UNLCK when there is none. The pid of a holder
+///   outside of the instance is -1.
 ///
-/// Errors: EBADF (fd not open, or RDLCK on an fd not open for reading,
-/// WRLCK on one not open for writing), EINVAL (cmd, type, whence, reserved
+/// Errors: EBADF (fd not open, or closed by another thread before the lock was
+/// there, or RDLCK on an fd not open for reading, WRLCK on one not open for
+/// writing), EINVAL (cmd, type, whence, reserved
 /// fields, a range below 0 or past i64, a file with no identity), EAGAIN
 /// (SETLK and a conflict), EDEADLK (SETLKW would close a cycle of waiting
-/// processes), EINTR (a signal while waiting), ENOLCK (a lock cap).
+/// processes of this instance), EINTR (a signal while waiting whose handler has
+/// no SA_RESTART), ENOLCK (a lock cap, or the host has no locks for the file).
 #[instrument(level = "trace", skip_all, fields(%fd, cmd), ret)]
 pub fn fd_lock_range<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
@@ -69,7 +78,7 @@ pub fn fd_lock_range<M: MemorySize>(
         };
 
         let fd_entry = wasi_try_ok!(env.state.fs.get_fd(fd));
-        let (key, size) = wasi_try_ok!(env.state.fs.lock_target(&fd_entry));
+        let LockTarget { key, size } = wasi_try_ok!(env.state.fs.lock_target(&fd_entry));
         let base = match request.whence {
             WHENCE_SET => 0,
             WHENCE_CUR => wasi_try_ok!(
@@ -87,15 +96,18 @@ pub fn fd_lock_range<M: MemorySize>(
                 return Ok(Errno::Inval);
             };
             let pid = env.pid().raw();
-            let answer = match env
-                .control_plane
-                .file_locks()
-                .range_conflict(&key, pid, kind, range)
-            {
-                Some(holder) => {
-                    let (start, len) = holder.range.start_and_len();
+            let host = wasi_try_ok!(env.state.fs.host_lock_file(&fd_entry));
+            let table = env.control_plane.file_locks();
+            let held = wasi_try_ok!(table.range_held(&key, pid, kind, range, host.as_ref()));
+            let answer = match held {
+                Some(HeldRange {
+                    holder,
+                    kind,
+                    range,
+                }) => {
+                    let (start, len) = range.start_and_len();
                     FileLock {
-                        l_type: match holder.kind {
+                        l_type: match kind {
                             RangeKind::Read => RDLCK,
                             RangeKind::Write => WRLCK,
                         },
@@ -103,7 +115,10 @@ pub fn fd_lock_range<M: MemorySize>(
                         reserved0: 0,
                         start,
                         len,
-                        pid: holder.pid,
+                        pid: match holder {
+                            RangeHolder::Process(pid) => pid,
+                            RangeHolder::Elsewhere => PID_ELSEWHERE,
+                        },
                         reserved1: 0,
                     }
                 }
@@ -138,28 +153,41 @@ pub fn fd_lock_range<M: MemorySize>(
     };
 
     let inode = Some(fd_entry.inode.ino().as_u64());
-    match table.range_try(&key, pid, kind, range, inode) {
-        Ok(()) => return Ok(Errno::Success),
-        Err(Errno::Again) if cmd == SETLKW => {}
-        Err(errno) => return Ok(errno),
-    }
-    // Unlocking never conflicts, so only a lock request gets here.
     let Some(kind) = kind else {
-        return Ok(Errno::Success);
+        return Ok(match table.range_try(&key, pid, None, range, inode, None) {
+            Ok(()) => Errno::Success,
+            Err(errno) => errno,
+        });
     };
+    let host = wasi_try_ok!(ctx.data().state.fs.host_lock_file(&fd_entry));
+    let mut res = table.range_try(&key, pid, Some(kind), range, inode, host.as_ref());
 
     // Wait until the conflicting locks go away. The wait fails with EDEADLK
     // when the holder (or a process it waits for) waits for this process. A
-    // signal ends it with EINTR and drops the request, which takes it out of
-    // the wait-for graph.
-    let res = __asyncify(
-        &mut ctx,
-        None,
-        table.range_wait(&key, pid, kind, range, inode),
-    )?;
-    drop(fd_entry);
-    Ok(match res {
-        Ok(()) => Errno::Success,
-        Err(errno) => errno,
-    })
+    // signal drops the request, which takes it out of the wait-for graph; its
+    // handler says whether a new one follows.
+    let mut waits = cmd == SETLKW && res == Err(Errno::Again);
+    while waits {
+        let tasks = ctx.data().tasks().clone();
+        let wait = table.range_wait(&key, pid, kind, range, inode, host.clone(), tasks);
+        res = __asyncify_light_until_signal(ctx.data(), wait)?;
+        waits = res == Err(Errno::Intr) && rerun_after_signals(&mut ctx)?;
+    }
+    if let Err(errno) = res {
+        return Ok(errno);
+    }
+
+    // What gives the lock back may have come before the lock: the end of the
+    // process, or another thread that closed the fd (Linux looks here too).
+    let env = ctx.data();
+    if let Some(ended) = env.process.try_join() {
+        table.release_process(pid);
+        let code = ended.unwrap_or_else(|_| Errno::Child.into());
+        return Err(WasiError::Exit(code));
+    }
+    if !env.state.fs.refers_to(fd, &fd_entry.inner.ofd) {
+        wasi_try_ok!(table.range_try(&key, pid, None, range, inode, None));
+        return Ok(Errno::Badf);
+    }
+    Ok(Errno::Success)
 }
