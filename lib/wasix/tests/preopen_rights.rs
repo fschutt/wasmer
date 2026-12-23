@@ -31,6 +31,7 @@ const GUEST: &str = r#"
   (import "wasi_snapshot_preview1" "fd_seek" (func $fd_seek (param i32 i64 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_tell" (func $fd_tell (param i32 i32) (result i32)))
   (import "wasix_32v1" "fd_pipe" (func $fd_pipe (param i32 i32) (result i32)))
+  (import "wasix_32v1" "fd_flock" (func $fd_flock (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_fdstat_get" (func $fd_fdstat_get (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_renumber" (func $fd_renumber_stdio (param i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
@@ -52,6 +53,7 @@ const GUEST: &str = r#"
   (export "fd_seek" (func $fd_seek))
   (export "fd_tell" (func $fd_tell))
   (export "fd_pipe" (func $fd_pipe))
+  (export "fd_flock" (func $fd_flock))
   (export "fd_fdstat_get" (func $fd_fdstat_get))
   (export "fd_renumber_stdio" (func $fd_renumber_stdio))
   (export "fd_readdir" (func $fd_readdir))
@@ -645,6 +647,26 @@ fn aliased_preopens_keep_their_own_rights() {
     assert_eq!(errno, Errno::Success);
 }
 
+/// A program that may only read the files of somebody else must not be able to
+/// keep him waiting: there its locks hold between the programs of the instance.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_lock_in_a_read_only_preopen_is_no_lock_of_the_host() {
+    const LOCK_EX_NB: i32 = 2 | 4;
+
+    let mut guest = Guest::new();
+    for (preopen, name, on_host) in [("input", "target.txt", false), ("output", "mine.txt", true)] {
+        let folder = guest.preopen(preopen);
+        let errno = guest.path_open(folder, name, Oflags::empty(), Rights::FD_READ);
+        assert_eq!(errno, Errno::Success);
+        let fd = guest.read_u32(OUT) as i32;
+        let errno = guest.call("fd_flock", &[Value::I32(fd), Value::I32(LOCK_EX_NB)]);
+        assert_eq!(errno, Errno::Success, "{preopen}");
+        let file = std::fs::File::open(guest.host(preopen).join(name)).unwrap();
+        assert_eq!(file.try_lock().is_err(), on_host, "{preopen}");
+    }
+}
+
 /// Creating through a dangling symlink is checked against the target's
 /// parent, not the preopen holding the link.
 #[cfg(unix)]
@@ -749,7 +771,10 @@ fn fd_prestat_get_on_stdio_is_badf() {
     }
     let input = guest.preopen("input");
     assert_eq!(
-        guest.call("fd_prestat_get", &[Value::I32(input), Value::I32(OUT as i32)]),
+        guest.call(
+            "fd_prestat_get",
+            &[Value::I32(input), Value::I32(OUT as i32)]
+        ),
         Errno::Success
     );
 }
@@ -761,10 +786,7 @@ fn fd_renumber_onto_the_root_preopen_keeps_its_paths() {
     let mut guest = Guest::new();
     let input = guest.preopen("input");
     assert_eq!(
-        guest.call(
-            "fd_renumber",
-            &[Value::I32(0), Value::I32(VIRTUAL_ROOT_FD)]
-        ),
+        guest.call("fd_renumber", &[Value::I32(0), Value::I32(VIRTUAL_ROOT_FD)]),
         Errno::Success
     );
     for fd in [VIRTUAL_ROOT_FD, input] {
@@ -856,7 +878,11 @@ fn fd_fdstat_get_on_stdin_replaced_by_a_pipe() {
             Errno::Success
         );
         let mut b = [0u8; 1];
-        guest.memory.view(&guest.store).read(BUF as u64, &mut b).unwrap();
+        guest
+            .memory
+            .view(&guest.store)
+            .read(BUF as u64, &mut b)
+            .unwrap();
         b[0]
     };
     assert_eq!(filetype(&mut guest, 0), CHARACTER_DEVICE);

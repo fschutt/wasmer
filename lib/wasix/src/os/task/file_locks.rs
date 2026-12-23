@@ -22,9 +22,10 @@
 //! between the programs of one instance, and the kernel gives everything back
 //! when the instance ends, however it ends.
 //!
-//! The host wakes nobody here. Whoever waits for a lock of another instance
-//! looks again after a pause ([`FIRST_PAUSE`], [`LONGEST_PAUSE`]) and holds no
-//! thread meanwhile. A circle of waiting programs in several instances is not
+//! No call to the host waits for a lock. The host wakes nobody here either:
+//! whoever waits for a lock of another instance looks again after a pause
+//! ([`FIRST_PAUSE`], [`LONGEST_PAUSE`]). Only the thread that asked for the
+//! lock waits. A circle of waiting programs in several instances is not
 //! noticed, as for the `F_OFD_*` locks of Linux.
 
 use std::{
@@ -175,6 +176,23 @@ impl LockRange {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeLock {
     pub pid: LockPid,
+    pub kind: RangeKind,
+    pub range: LockRange,
+}
+
+/// Who holds a record lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeHolder {
+    /// A process of this instance.
+    Process(LockPid),
+    /// Another instance, or a native program.
+    Elsewhere,
+}
+
+/// A record lock that is in the way of another one, as GETLK tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldRange {
+    pub holder: RangeHolder,
     pub kind: RangeKind,
     pub range: LockRange,
 }
@@ -345,7 +363,8 @@ struct Waiter {
     key: FileKey,
     /// The waiting process, for fcntl waits (the deadlock check follows it).
     pid: Option<LockPid>,
-    /// The process that holds the lock this waiter waits for.
+    /// The process that holds the lock this waiter waits for. `None` from the
+    /// moment the waiter is woken until it has looked again.
     blocked_on: Option<LockPid>,
     waker: Waker,
 }
@@ -563,50 +582,46 @@ impl FileLockTable {
         LockWait::new(self, key, request, host, tasks)
     }
 
-    /// GETLK, second part: a lock that another process on the host has
-    /// against `kind` on `range`, when no program of this instance has one.
-    pub fn range_conflict_on_host(
-        &self,
-        key: &FileKey,
-        kind: RangeKind,
-        range: LockRange,
-        host: &HostLockFile,
-    ) -> Result<Option<(RangeKind, LockRange)>, Errno> {
-        // Asked of what holds the locks of this instance: they are not in its
-        // own way.
-        let current = self
-            .lock_state()
-            .files
-            .get(key)
-            .and_then(|file| file.range_host.clone());
-        let held = current
-            .as_deref()
-            .unwrap_or(host)
-            .range_held(kind.on_host(range))
-            .map_err(|err| Refusal::from(err).errno())?;
-        Ok(held.map(|held| {
-            let kind = match held.mode {
-                HostLockMode::Shared => RangeKind::Read,
-                HostLockMode::Exclusive => RangeKind::Write,
-            };
-            let range = LockRange {
-                start: held.start,
-                end: held.end,
-            };
-            (kind, range)
-        }))
-    }
-
-    /// GETLK: the first lock of another process of this instance that
-    /// conflicts with `kind` on `range`.
-    pub fn range_conflict(
+    /// GETLK: a lock of another process that is against `kind` on `range`. The
+    /// ones of this instance come first; `host` is asked for others.
+    pub fn range_held(
         &self,
         key: &FileKey,
         pid: LockPid,
         kind: RangeKind,
         range: LockRange,
-    ) -> Option<RangeLock> {
-        self.lock_state().range_conflict(key, pid, kind, range)
+        host: Option<&Arc<HostLockFile>>,
+    ) -> Result<Option<HeldRange>, Errno> {
+        // One look at both: what this instance holds on the host stands in
+        // the table.
+        let state = self.lock_state();
+        if let Some(lock) = state.range_conflict(key, pid, kind, range) {
+            return Ok(Some(HeldRange {
+                holder: RangeHolder::Process(lock.pid),
+                kind: lock.kind,
+                range: lock.range,
+            }));
+        }
+        // Asked of what holds the locks of this instance: they are not in its
+        // own way.
+        let current = state.files.get(key).and_then(|f| f.range_host.as_ref());
+        let Some(host) = current.or(host) else {
+            return Ok(None);
+        };
+        let held = host
+            .range_held(kind.on_host(range))
+            .map_err(|err| Refusal::from(err).errno())?;
+        Ok(held.map(|held| HeldRange {
+            holder: RangeHolder::Elsewhere,
+            kind: match held.mode {
+                HostLockMode::Shared => RangeKind::Read,
+                HostLockMode::Exclusive => RangeKind::Write,
+            },
+            range: LockRange {
+                start: held.start,
+                end: held.end,
+            },
+        }))
     }
 
     /// The record locks `pid` holds on `key`, sorted by start.
@@ -722,7 +737,7 @@ impl TableState {
             // Conversion: the old lock goes first, as on Linux.
             file.flocks.swap_remove(pos);
             self.records = self.records.saturating_sub(1);
-            wake_key(&self.waiters, key, wakers);
+            wake_key(&mut self.waiters, key, wakers);
         }
         if file
             .flocks
@@ -747,7 +762,7 @@ impl TableState {
             file.flocks.swap_remove(pos);
             file.settle_flock_host();
             self.records = self.records.saturating_sub(1);
-            wake_key(&self.waiters, key, wakers);
+            wake_key(&mut self.waiters, key, wakers);
         }
     }
 
@@ -859,7 +874,7 @@ impl TableState {
             }
         }
         if changed {
-            wake_key(&self.waiters, key, wakers);
+            wake_key(&mut self.waiters, key, wakers);
         }
         Ok(())
     }
@@ -890,7 +905,7 @@ impl TableState {
             } else {
                 self.fcntl_records.insert(pid, held);
             }
-            wake_key(&self.waiters, key, wakers);
+            wake_key(&mut self.waiters, key, wakers);
         }
         forget_key(&mut self.inode_keys, pid, key);
         if !self.fcntl_records.contains_key(&pid) {
@@ -995,9 +1010,12 @@ fn apply_range(
     merged
 }
 
-fn wake_key(waiters: &HashMap<u64, Waiter>, key: &FileKey, wakers: &mut Vec<Waker>) {
-    for waiter in waiters.values() {
+/// Every waiter on `key` has to look again. Until it has, nobody knows whom it
+/// waits for, so it is no part of a circle.
+fn wake_key(waiters: &mut HashMap<u64, Waiter>, key: &FileKey, wakers: &mut Vec<Waker>) {
+    for waiter in waiters.values_mut() {
         if waiter.key == *key {
+            waiter.blocked_on = None;
             wakers.push(waiter.waker.clone());
         }
     }
@@ -1074,18 +1092,20 @@ impl LockWait {
         }
     }
 
-    /// Ready when the pause is over; starts one when there is none.
-    fn poll_pause(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Wakes the task when the pause is over; starts one when there is none.
+    fn wake_after_pause(&mut self, cx: &mut Context<'_>) {
         let timer = self.timer.get_or_insert_with(|| {
             let pause = self.next_pause;
             self.next_pause = (pause * 2).min(LONGEST_PAUSE);
             self.tasks.sleep_now(pause)
         });
-        let poll = timer.as_mut().poll(cx);
-        if poll.is_ready() {
+        if timer.as_mut().poll(cx).is_ready() {
+            // The next look belongs to the next poll: a timer that gives no
+            // pause, as one of a runtime that shuts down, must not keep the
+            // task from everything else that it waits for.
             self.timer = None;
+            cx.waker().wake_by_ref();
         }
-        poll
     }
 
     /// One attempt. After a refusal that waiting can change, the waiter is in
@@ -1152,18 +1172,14 @@ impl Future for LockWait {
         {
             this.timer = None;
         }
-        loop {
-            match this.attempt(cx) {
-                Ok(()) => return Poll::Ready(Ok(())),
-                Err(Refusal::Error(errno)) => return Poll::Ready(Err(errno)),
-                Err(Refusal::Conflict { .. }) => {
-                    // whoever gives the lock back wakes this one
-                    this.timer = None;
-                    return Poll::Pending;
-                }
-                Err(Refusal::HeldOnHost) => std::task::ready!(this.poll_pause(cx)),
-            }
+        match this.attempt(cx) {
+            Ok(()) => return Poll::Ready(Ok(())),
+            Err(Refusal::Error(errno)) => return Poll::Ready(Err(errno)),
+            // whoever gives the lock back wakes this one
+            Err(Refusal::Conflict { .. }) => this.timer = None,
+            Err(Refusal::HeldOnHost) => this.wake_after_pause(cx),
         }
+        Poll::Pending
     }
 }
 

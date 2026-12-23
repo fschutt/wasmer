@@ -370,20 +370,22 @@ fn getlk_reports_the_first_conflicting_lock_of_another_process() {
         ),
         Ok(())
     );
-    let conflict = table
-        .range_conflict(&FILE, 2, RangeKind::Read, range(0, 9))
+    let held = |pid, kind, range| table.range_held(&FILE, pid, kind, range, None);
+    let conflict = held(2, RangeKind::Read, range(0, 9))
+        .unwrap()
         .expect("pid 1's write lock conflicts");
-    assert_eq!(conflict, lock(1, RangeKind::Write, 5, LockRange::TO_END));
+    assert_eq!(
+        conflict,
+        HeldRange {
+            holder: RangeHolder::Process(1),
+            kind: RangeKind::Write,
+            range: range(5, LockRange::TO_END),
+        }
+    );
     assert_eq!(conflict.range.start_and_len(), (5, 0));
     // The holder itself sees no conflict, nor does a range before the lock.
-    assert_eq!(
-        table.range_conflict(&FILE, 1, RangeKind::Write, range(0, 9)),
-        None
-    );
-    assert_eq!(
-        table.range_conflict(&FILE, 2, RangeKind::Write, range(0, 4)),
-        None
-    );
+    assert_eq!(held(1, RangeKind::Write, range(0, 9)), Ok(None));
+    assert_eq!(held(2, RangeKind::Write, range(0, 4)), Ok(None));
 }
 
 #[test]
@@ -514,6 +516,55 @@ fn a_waiter_leaves_the_wait_for_graph_when_it_stops_waiting() {
 
     let mut second = table.range_wait(&FILE, 2, RangeKind::Write, range(0, 0), None, None, tasks());
     assert_eq!(poll_once(&mut second, &counter), Poll::Pending);
+}
+
+#[test]
+fn a_waiter_whose_lock_came_free_is_no_part_of_a_cycle() {
+    let table = Arc::new(FileLockTable::new());
+    let woken = Arc::new(CountingWaker::default());
+    let set = |pid, kind, byte| {
+        let range = range(byte, byte);
+        table.range_try(&FILE, pid, kind, range, None, None)
+    };
+    let wait = |pid, byte| {
+        table.range_wait(
+            &FILE,
+            pid,
+            RangeKind::Write,
+            range(byte, byte),
+            None,
+            None,
+            tasks(),
+        )
+    };
+    assert_eq!(set(1, Some(RangeKind::Write), 0), Ok(()));
+    assert_eq!(set(2, Some(RangeKind::Write), 1), Ok(()));
+    let mut first = wait(1, 1);
+    assert_eq!(poll_once(&mut first, &woken), Poll::Pending);
+
+    // 2 gives its byte back and wants the one of 1, before 1 has looked again
+    assert_eq!(set(2, None, 1), Ok(()));
+    assert_eq!(woken.wakes(), 1);
+    let mut second = wait(2, 0);
+    assert_eq!(poll_once(&mut second, &woken), Poll::Pending);
+    assert_eq!(poll_once(&mut first, &woken), Poll::Ready(Ok(())));
+    assert_eq!(set(1, None, 0), Ok(()));
+    assert_eq!(poll_once(&mut second, &woken), Poll::Ready(Ok(())));
+
+    // when 2 was quicker and has its byte again, it is one
+    assert_eq!(set(1, Some(RangeKind::Write), 2), Ok(()));
+    assert_eq!(set(1, None, 1), Ok(()));
+    assert_eq!(set(3, Some(RangeKind::Write), 1), Ok(()));
+    let mut first = wait(1, 1);
+    assert_eq!(poll_once(&mut first, &woken), Poll::Pending);
+    assert_eq!(set(3, None, 1), Ok(()));
+    assert_eq!(set(2, Some(RangeKind::Write), 1), Ok(()));
+    let mut second = wait(2, 2);
+    assert_eq!(poll_once(&mut second, &woken), Poll::Pending);
+    assert_eq!(
+        poll_once(&mut first, &woken),
+        Poll::Ready(Err(Errno::Deadlk))
+    );
 }
 
 #[test]

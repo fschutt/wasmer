@@ -154,19 +154,27 @@ fn a_range_of_another_instance_is_named_without_its_process() {
     assert_eq!(second.range(&two, 1, WRITE, range(30, 39)), Ok(()));
     let held = |table: &FileLockTable, open: &Open| {
         table
-            .range_conflict_on_host(
+            .range_held(
                 &open.key,
+                1,
                 RangeKind::Read,
                 range(0, LockRange::TO_END),
-                &open.host,
+                Some(&open.host),
             )
             .unwrap()
     };
-    assert_eq!(held(&two, &second), Some((RangeKind::Write, range(10, 19))));
-    assert_eq!(held(&one, &first), Some((RangeKind::Write, range(30, 39))));
+    let elsewhere = |start, end| {
+        Some(HeldRange {
+            holder: RangeHolder::Elsewhere,
+            kind: RangeKind::Write,
+            range: range(start, end),
+        })
+    };
+    assert_eq!(held(&two, &second), elsewhere(10, 19));
+    assert_eq!(held(&one, &first), elsewhere(30, 39));
     // another open of the file in an instance does not find its own locks
     let third = bed.open("lock");
-    assert_eq!(held(&two, &third), Some((RangeKind::Write, range(10, 19))));
+    assert_eq!(held(&two, &third), elsewhere(10, 19));
     one.release_process(1);
     assert_eq!(held(&two, &third), None);
 }
@@ -279,6 +287,118 @@ fn who_waits_for_another_instance_gets_the_lock_soon_after_it_is_free() {
     assert_eq!(second.flock(&two, 1, FlockKind::Exclusive), Ok(()));
 }
 
+/// Counts how often the future in it is polled.
+struct Counted<'a, F>(Pin<&'a mut F>, &'a mut usize);
+
+impl<F: Future> Future for Counted<'_, F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        *self.1 += 1;
+        self.0.as_mut().poll(cx)
+    }
+}
+
+#[test]
+fn who_waits_for_another_instance_looks_again_after_pauses_only() {
+    let bed = Bed::new();
+    let (one, two) = (Arc::new(FileLockTable::new()), FileLockTable::new());
+    let (first, second) = (bed.open("lock"), bed.open("lock"));
+    assert_eq!(second.flock(&two, 1, FlockKind::Exclusive), Ok(()));
+
+    let host = Some(first.host.clone());
+    let mut wait = one.flock_wait(&first.key, 1, FlockKind::Shared, host, bed.tasks());
+    let (mut polls, begin) = (0, Instant::now());
+    let result = bed.runtime.block_on(async {
+        let wait = Counted(Pin::new(&mut wait), &mut polls);
+        tokio::time::timeout(Duration::from_millis(400), wait).await
+    });
+    assert!(result.is_err());
+    // each pause gives at most two polls: its end, and the timer of the test
+    let most = 2 * (begin.elapsed().as_millis() / LONGEST_PAUSE.as_millis()) as usize + 20;
+    assert!((5..most).contains(&polls), "{polls} polls, {most}");
+}
+
+#[test]
+fn a_timer_that_gives_no_pause_keeps_nobody_in_the_wait() {
+    let bed = Bed::new();
+    let (one, two) = (Arc::new(FileLockTable::new()), FileLockTable::new());
+    let (first, second) = (bed.open("lock"), bed.open("lock"));
+    assert_eq!(second.flock(&two, 1, FlockKind::Exclusive), Ok(()));
+
+    // the timers of a runtime that has ended are over at once
+    let ended = tokio::runtime::Runtime::new().unwrap();
+    let tasks: Arc<dyn VirtualTaskManager> =
+        Arc::new(TokioTaskManager::new(ended.handle().clone()));
+    ended.shutdown_background();
+    let host = Some(first.host.clone());
+    let mut wait = one.flock_wait(&first.key, 1, FlockKind::Shared, host, tasks);
+    let (done, is_done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cx = Context::from_waker(Waker::noop());
+        let polls = [(); 3].map(|()| Pin::new(&mut wait).poll(&mut cx));
+        done.send(polls).unwrap();
+    });
+    let polls = is_done.recv_timeout(Duration::from_secs(20));
+    assert_eq!(polls, Ok([Poll::Pending; 3]));
+}
+
+/// Threads in two instances, each a program of its own, add one to a number in a file. One
+/// that has the lock while another has it too loses a change.
+#[test]
+fn many_threads_in_two_instances_lose_no_change() {
+    const THREADS: u32 = 4;
+    const ROUNDS: u64 = 500;
+
+    let bed = Bed::new();
+    let tables = [(); 2].map(|()| Arc::new(FileLockTable::new()));
+    for flock in [true, false] {
+        let name = if flock { "whole" } else { "range" };
+        bed.open(name);
+        let path = bed.root.join(name);
+        std::fs::write(&path, "0").unwrap();
+        std::thread::scope(|scope| {
+            for table in &tables {
+                for thread in 1..=THREADS {
+                    let (bed, path) = (&bed, &path);
+                    scope.spawn(move || {
+                        let open = bed.open(name);
+                        let host = Some(open.host.clone());
+                        for _ in 0..ROUNDS {
+                            let (host, tasks) = (host.clone(), bed.tasks());
+                            let got = futures::executor::block_on(if flock {
+                                let kind = FlockKind::Exclusive;
+                                table.flock_wait(&open.key, thread.into(), kind, host, tasks)
+                            } else {
+                                let (kind, range) = (RangeKind::Write, range(3, 5));
+                                table.range_wait(&open.key, thread, kind, range, None, host, tasks)
+                            });
+                            assert_eq!(got, Ok(()));
+                            let number: u64 =
+                                std::fs::read_to_string(path).unwrap().parse().unwrap();
+                            std::fs::write(path, (number + 1).to_string()).unwrap();
+                            if flock {
+                                table.flock_unlock(&open.key, thread.into());
+                            } else {
+                                assert_eq!(
+                                    open.range(table, thread, None, LockRange::WHOLE),
+                                    Ok(())
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        });
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            (2 * u64::from(THREADS) * ROUNDS).to_string(),
+            "{name}"
+        );
+        assert!(tables.iter().all(|table| table.record_count() == 0));
+    }
+}
+
 /// xorshift, so that a run can be repeated.
 struct Dice(u64);
 
@@ -346,15 +466,13 @@ fn programs_in_several_instances_get_the_answers_of_programs_in_one() {
             7 => {
                 let open = &ranges[instance][program as usize];
                 let kind = RangeKind::Write;
-                let held = table.range_conflict(&open.key, pid, kind, range).is_some()
-                    || table
-                        .range_conflict_on_host(&open.key, kind, range, &open.host)
-                        .unwrap()
-                        .is_some();
+                let held = table
+                    .range_held(&open.key, pid, kind, range, Some(&open.host))
+                    .unwrap();
                 let right = judge
-                    .range_conflict(&open.key, pid_of_all, kind, range)
-                    .is_some();
-                assert_eq!(held, right, "step {step}: {range:?}");
+                    .range_held(&open.key, pid_of_all, kind, range, None)
+                    .unwrap();
+                assert_eq!(held.is_some(), right.is_some(), "step {step}: {range:?}");
                 (Ok(()), Ok(()))
             }
             8 | 9 => {

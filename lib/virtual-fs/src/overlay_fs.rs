@@ -1217,6 +1217,14 @@ where
             }
         }
 
+        /// The one of the copy. Nobody shares a file of the lower layer to change it.
+        fn host_lock_file(&self) -> io::Result<Option<Arc<crate::HostLockFile>>> {
+            match &self.state {
+                CowState::Copied(copy) => copy.host_lock_file(),
+                _ => Ok(None),
+            }
+        }
+
         fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
             self.new_size = Some(new_size);
             replace_with_or_abort(&mut self.state, |state| match state {

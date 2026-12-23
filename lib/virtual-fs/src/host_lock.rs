@@ -8,8 +8,9 @@
 //!
 //! No call here waits.
 //!
-//! On macOS the two kinds of lock see each other, as for every program there: a `flock` lock
-//! is a lock on all ranges. On Linux they do not.
+//! On macOS the two kinds of lock see each other, also those of one program and of one
+//! description: a `flock` lock is a lock on all ranges for whoever asks for one. On Linux they
+//! do not.
 
 use std::io;
 
