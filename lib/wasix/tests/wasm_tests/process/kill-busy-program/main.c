@@ -66,6 +66,10 @@ int main(int argc, char **argv) {
   int status = 0;
   waitpid(child, &status, 0);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 7) bad++, printf("exit with a thread: status %x\n", status);
+  // a child of a fork that crashes has not ended well
+  if (!(child = fork())) __builtin_trap();
+  waitpid(child, &status, 0);
+  if (status == 0) bad++, printf("a trap: status %x\n", status);
   if (bad) return 1;
   printf("ok");
   return 0;
