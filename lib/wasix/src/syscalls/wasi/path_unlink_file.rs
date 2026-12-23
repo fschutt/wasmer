@@ -1,5 +1,5 @@
 use super::*;
-use crate::syscalls::*;
+use crate::{fs::NoEntryName, syscalls::*};
 
 /// ### `path_unlink_file()`
 /// Unlink a file, deleting if the number of hardlinks is 1
@@ -53,12 +53,14 @@ pub(crate) fn path_unlink_file_internal(
 
     let base_dir = wasi_try_ok!(state.fs.get_dir_fd(fd));
     let inode = wasi_try_ok!(state.fs.get_inode_at_path(inodes, fd, path, false));
-    let (parent_inode, owner, child_name) = wasi_try_ok!(state.fs.get_owned_parent_inode_at_path(
-        inodes,
-        fd,
-        std::path::Path::new(path),
-        false
-    ));
+    let (parent_inode, owner, child_name) =
+        wasi_try_ok!(
+            state
+                .fs
+                .get_owned_parent_of_entry(inodes, fd, path, true, |no_name| match no_name {
+                    NoEntryName::Root | NoEntryName::Dot | NoEntryName::DotDot => Errno::Isdir,
+                })
+        );
     wasi_try_ok!(
         state
             .fs

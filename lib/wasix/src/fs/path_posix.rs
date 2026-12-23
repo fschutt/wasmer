@@ -23,6 +23,18 @@ pub(crate) enum PosixPathComponent<'a> {
     Normal(&'a str),
 }
 
+/// The end of a path that names no entry of a folder, so nothing can be made, moved
+/// or removed by it. POSIX has an error of its own for each call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoEntryName {
+    /// Only slashes.
+    Root,
+    /// `.` is the last part.
+    Dot,
+    /// `..` is the last part.
+    DotDot,
+}
+
 #[derive(Debug)]
 pub(crate) struct PosixPath<'a> {
     path: Cow<'a, str>,
@@ -127,6 +139,19 @@ impl<'a> PosixPath<'a> {
             PosixPathBuf::from(format!("{base}{relative}"))
         } else {
             PosixPathBuf::from(format!("{base}/{relative}"))
+        }
+    }
+
+    /// Why the last part of this path is not the name of an entry, `None` for one that is.
+    /// Slashes at the end do not count.
+    pub(crate) fn no_entry_name(&self) -> Option<NoEntryName> {
+        let path = self.as_str();
+        let trimmed = path.trim_end_matches('/');
+        match trimmed.rsplit('/').next() {
+            Some("") if !path.is_empty() => Some(NoEntryName::Root),
+            Some(".") => Some(NoEntryName::Dot),
+            Some("..") => Some(NoEntryName::DotDot),
+            _ => None,
         }
     }
 
