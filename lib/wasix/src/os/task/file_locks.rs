@@ -259,12 +259,12 @@ impl FileLocks {
     fn move_ranges_to(&mut self, host: &Arc<HostLockFile>) -> Result<(), Refusal> {
         for lock in &self.ranges {
             if let Err(err) = host.lock_range(lock.kind.on_host(lock.range)) {
-                report(host.unlock_range(0, LockRange::TO_END));
+                give_all_back(host);
                 return Err(err.into());
             }
         }
         if let Some(old) = self.range_host.replace(host.clone()) {
-            report(old.unlock_range(0, LockRange::TO_END));
+            give_all_back(&old);
         }
         Ok(())
     }
@@ -276,7 +276,7 @@ impl FileLocks {
             return;
         };
         if self.ranges.is_empty() {
-            report(host.unlock_range(0, LockRange::TO_END));
+            give_all_back(host);
             self.range_host = None;
             return;
         }
@@ -296,6 +296,12 @@ fn report(released: Result<(), HostLockError>) {
     if let Err(err) = released {
         tracing::warn!(?err, "the host kept a file lock that was given back");
     }
+}
+
+/// Gives back on the host every record lock that `host` holds.
+fn give_all_back(host: &HostLockFile) {
+    let LockRange { start, end } = LockRange::WHOLE;
+    report(host.unlock_range(start, end));
 }
 
 /// The parts of `ranges` (sorted by start, not overlapping) that no lock of
