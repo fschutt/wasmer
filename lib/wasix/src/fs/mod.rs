@@ -3766,6 +3766,10 @@ pub fn virtual_file_type_to_wasi_file_type(file_type: virtual_fs::FileType) -> F
         Filetype::RegularFile
     } else if file_type.is_symlink() {
         Filetype::SymbolicLink
+    } else if file_type.is_char_device() {
+        Filetype::CharacterDevice
+    } else if file_type.is_block_device() {
+        Filetype::BlockDevice
     } else {
         Filetype::Unknown
     }
@@ -3792,7 +3796,7 @@ pub fn fs_error_from_wasi_err(err: Errno) -> FsError {
         Errno::Timedout => FsError::TimedOut,
         Errno::Proto => FsError::UnexpectedEof,
         Errno::Again => FsError::WouldBlock,
-        Errno::Nospc => FsError::WriteZero,
+        Errno::Nospc => FsError::StorageFull,
         Errno::Notempty => FsError::DirectoryNotEmpty,
         _ => FsError::UnknownError,
     }
@@ -3841,7 +3845,7 @@ pub fn fs_error_into_wasi_err(fs_error: FsError) -> Errno {
         FsError::WouldBlock => Errno::Again,
         FsError::WriteZero => Errno::Nospc,
         FsError::DirectoryNotEmpty => Errno::Notempty,
-        FsError::StorageFull => Errno::Overflow,
+        FsError::StorageFull => Errno::Nospc,
         FsError::Lock | FsError::UnknownError => Errno::Io,
         FsError::Unsupported => Errno::Notsup,
     }

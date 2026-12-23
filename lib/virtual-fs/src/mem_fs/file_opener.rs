@@ -233,12 +233,26 @@ impl FileSystem {
         self.insert_arc_directory_at(target_path.clone(), other, target_path)
     }
 
-    /// Inserts a arc file into the file system that references another file
-    /// in another file system (does not copy the real data)
+    /// Inserts a character device: `file` answers what is read and takes what is written.
     pub fn insert_device_file(
         &self,
         path: PathBuf,
         file: Box<dyn crate::VirtualFile + Send + Sync>,
+    ) -> Result<()> {
+        let device = FileType {
+            char_device: true,
+            ..Default::default()
+        };
+        self.insert_custom_file(path, file, device, Some(0o666))
+    }
+
+    /// Inserts `file` as it is, under a type and with permission bits.
+    pub fn insert_custom_file(
+        &self,
+        path: PathBuf,
+        file: Box<dyn crate::VirtualFile + Send + Sync>,
+        ft: FileType,
+        mode: Option<u32>,
     ) -> Result<()> {
         let _ = crate::FileSystem::remove_file(self, path.as_path());
         let (inode_of_parent, maybe_inode_of_file, name_of_file) =
@@ -268,15 +282,12 @@ impl FileSystem {
             metadata: {
                 let time = time();
                 Metadata {
-                    ft: FileType {
-                        file: true,
-                        ..Default::default()
-                    },
+                    ft,
                     accessed: time,
                     created: time,
                     modified: time,
                     len: 0,
-                    mode: None,
+                    mode,
                     owner: None,
                     file_id: None,
                 }
