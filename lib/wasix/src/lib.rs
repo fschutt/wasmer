@@ -120,8 +120,9 @@ pub use crate::{
         WasiModuleInstanceHandles, WasiModuleTreeHandles, WasiStateCreationError,
     },
     syscalls::{
-        engine_unwind::engine_unwind_imports, journal::wait_for_snapshot, rewind, rewind_ext,
-        types, unwind,
+        engine_unwind::{ENGINE_FORK_SECTION, EngineFork, engine_unwind_imports},
+        journal::wait_for_snapshot,
+        rewind, rewind_ext, types, unwind,
     },
     utils::is_wasix_module,
     utils::{
