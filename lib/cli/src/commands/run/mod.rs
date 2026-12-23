@@ -951,7 +951,7 @@ fn exit_with_wasi_exit_code(result: Result<(), Error>, watch: &HostPanicWatch) -
     std::io::stdout().flush().ok();
     std::io::stderr().flush().ok();
 
-    std::process::exit(exit_code);
+    crate::leave::leave(exit_code);
 }
 
 fn get_exit_code(
