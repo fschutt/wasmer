@@ -38,6 +38,8 @@ pub mod empty_fs;
 mod file_key;
 pub mod fs_stats;
 #[cfg(feature = "host-fs")]
+mod host_cursor;
+#[cfg(feature = "host-fs")]
 pub mod host_fs;
 #[cfg(feature = "host-fs")]
 mod host_place;
@@ -503,6 +505,20 @@ pub struct HostFileIdentity {
     pub changed_ns: i128,
 }
 
+/// What an open file tells of itself at one moment ([`VirtualFile::stat`]). The times are in
+/// nanoseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenFileStat {
+    pub size: u64,
+    pub accessed: u64,
+    pub modified: u64,
+    pub created: u64,
+    /// As [`VirtualFile::lock_key`].
+    pub key: Option<FileKey>,
+    /// As [`VirtualFile::links`].
+    pub links: Option<u64>,
+}
+
 /// The bytes of a file as the host holds them ([`VirtualFile::host_file`]).
 #[cfg(unix)]
 #[derive(Debug)]
@@ -536,6 +552,19 @@ pub trait VirtualFile:
 
     /// the size of the file in bytes
     fn size(&self) -> u64;
+
+    /// All that `fstat` tells of the file. A file that asks its system overrides this, so that it
+    /// asks once and the answers belong together.
+    fn stat(&self) -> Result<OpenFileStat> {
+        Ok(OpenFileStat {
+            size: self.size(),
+            accessed: self.last_accessed(),
+            modified: self.last_modified(),
+            created: self.created_time(),
+            key: self.lock_key(),
+            links: self.links(),
+        })
+    }
 
     /// The identity of the file on the host, or `None` for a file that is not a host file.
     /// Only the host file system on Unix answers.

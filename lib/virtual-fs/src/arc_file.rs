@@ -131,6 +131,10 @@ where
         let mut inner = self.inner.lock().unwrap();
         inner.set_mode(mode)
     }
+    fn stat(&self) -> crate::Result<crate::OpenFileStat> {
+        let inner = self.inner.lock().unwrap();
+        inner.stat()
+    }
     fn links(&self) -> Option<u64> {
         let inner = self.inner.lock().unwrap();
         inner.links()

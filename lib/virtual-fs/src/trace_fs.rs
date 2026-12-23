@@ -188,6 +188,11 @@ impl VirtualFile for TraceFile {
         self.file.links()
     }
 
+    #[tracing::instrument(level = "trace", skip(self), fields(path=%self.path.display()), err)]
+    fn stat(&self) -> crate::Result<crate::OpenFileStat> {
+        self.file.stat()
+    }
+
     #[tracing::instrument(level = "trace", skip(self), fields(path=%self.path.display()))]
     fn set_append(&mut self, on: bool) -> bool {
         self.file.set_append(on)

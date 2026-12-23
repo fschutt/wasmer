@@ -1,8 +1,9 @@
+use crate::host_cursor::Cursor;
 use crate::host_place::{Place, Volume};
 use crate::plain_path::plain;
 use crate::{
-    DirEntry, FileKey, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig,
-    Owner, ReadDir, Result, VirtualFile,
+    DirEntry, FileKey, FileType, FsError, ListedEntry, Metadata, OpenFileStat, OpenOptions,
+    OpenOptionsConfig, Owner, ReadDir, Result, VirtualFile,
 };
 use bytes::{Buf, Bytes};
 use filetime::FileTime;
@@ -11,10 +12,10 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fs;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Seek};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs as tfs;
@@ -546,6 +547,7 @@ impl crate::FileOpener for FileSystem {
         let host_path = self.volume.root().join(&path);
         let mut file = File::new(self.handle.clone(), file, host_path, read, write, append);
         file.volume = Some((self.volume.clone(), path.into_owned()));
+        file.cursor = Cursor::Own(0);
         Ok(Box::new(file))
     }
 }
@@ -590,9 +592,9 @@ pub struct File {
     /// file which is only opened and closed does not pay for it. A regular file reads, writes and
     /// seeks on the calling thread. Every other kind of file (a FIFO, a character device, a
     /// socket) goes through `inner`, so a read that waits does not block the thread that polls it.
-    regular: Option<bool>,
-    /// The result of the last `start_seek` of a regular file, handed out by `poll_complete`.
-    seek_result: Option<io::Result<u64>>,
+    regular: OnceLock<bool>,
+    /// Where a regular file stands.
+    cursor: Cursor,
     /// Whether the host has the file open with `O_APPEND`.
     appends: bool,
 }
@@ -631,18 +633,20 @@ impl File {
             inner: None,
             host_path,
             volume: None,
-            regular: None,
-            seek_result: None,
+            regular: OnceLock::new(),
+            cursor: Cursor::Host,
             appends: append,
         }
     }
 
     /// Whether the file is a regular file. The answer is asked of the system once.
-    fn is_regular(&mut self) -> bool {
-        let file = &self.inner_std;
-        *self
-            .regular
-            .get_or_insert_with(|| file.metadata().map(|m| m.is_file()).unwrap_or(false))
+    fn is_regular(&self) -> bool {
+        *self.regular.get_or_init(|| {
+            self.inner_std
+                .metadata()
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        })
     }
 
     /// The file for the calls that may wait.
@@ -657,6 +661,13 @@ impl File {
         // FIXME: no unwrap!
         self.inner_std.metadata().unwrap()
     }
+}
+
+/// A time of a host file, or 0 where the host has none.
+fn unix_nanos(time: io::Result<SystemTime>) -> u64 {
+    time.ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_nanos() as u64)
 }
 
 /// Whether the file system of `file` writes the dirty pages of a file back to its disk, and takes a
@@ -683,30 +694,28 @@ fn writes_pages_back(file: &fs::File) -> bool {
 #[async_trait::async_trait]
 impl VirtualFile for File {
     fn last_accessed(&self) -> u64 {
-        self.metadata()
-            .accessed()
-            .ok()
-            .and_then(|ct| ct.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|ct| ct.as_nanos() as u64)
-            .unwrap_or(0)
+        unix_nanos(self.metadata().accessed())
     }
 
     fn last_modified(&self) -> u64 {
-        self.metadata()
-            .modified()
-            .ok()
-            .and_then(|ct| ct.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|ct| ct.as_nanos() as u64)
-            .unwrap_or(0)
+        unix_nanos(self.metadata().modified())
     }
 
     fn created_time(&self) -> u64 {
-        self.metadata()
-            .created()
-            .ok()
-            .and_then(|ct| ct.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map(|ct| ct.as_nanos() as u64)
-            .unwrap_or(0)
+        unix_nanos(self.metadata().created())
+    }
+
+    fn stat(&self) -> Result<OpenFileStat> {
+        let meta = self.inner_std.metadata()?;
+        self.regular.get_or_init(|| meta.is_file());
+        Ok(OpenFileStat {
+            size: meta.len(),
+            accessed: unix_nanos(meta.accessed()),
+            modified: unix_nanos(meta.modified()),
+            created: unix_nanos(meta.created()),
+            key: host_lock_key(&meta),
+            links: cfg!(unix).then(|| link_count(&meta)),
+        })
     }
 
     fn set_times(&mut self, atime: Option<u64>, mtime: Option<u64>) -> crate::Result<()> {
@@ -823,6 +832,11 @@ impl VirtualFile for File {
     }
 
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        if self.is_regular() {
+            let end = self.inner_std.metadata()?.len();
+            let remaining = end.saturating_sub(self.cursor.position(&self.inner_std)?);
+            return Poll::Ready(Ok(remaining as usize));
+        }
         let cursor = match self.inner_std.stream_position() {
             Ok(a) => a,
             Err(err) => return Poll::Ready(Err(err)),
@@ -842,16 +856,6 @@ impl VirtualFile for File {
     }
 }
 
-/// Runs `op` again while it is interrupted by a signal.
-fn retry_interrupted<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    loop {
-        match op() {
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            other => return other,
-        }
-    }
-}
-
 impl AsyncRead for File {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -859,8 +863,10 @@ impl AsyncRead for File {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         if self.is_regular() {
-            let dst = buf.initialize_unfilled();
-            let read = retry_interrupted(|| (&self.inner_std).read(&mut *dst));
+            let Self {
+                cursor, inner_std, ..
+            } = &mut *self;
+            let read = cursor.read(inner_std, buf.initialize_unfilled());
             return Poll::Ready(read.map(|n| buf.advance(n)));
         }
         let handle = self.handle.clone();
@@ -876,7 +882,13 @@ impl AsyncWrite for File {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if self.is_regular() {
-            return Poll::Ready(retry_interrupted(|| (&self.inner_std).write(buf)));
+            let Self {
+                cursor,
+                inner_std,
+                appends,
+                ..
+            } = &mut *self;
+            return Poll::Ready(cursor.write(inner_std, buf, *appends));
         }
         let handle = self.handle.clone();
         let _guard = Handle::try_current().map_err(|_| handle.enter());
@@ -909,7 +921,13 @@ impl AsyncWrite for File {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         if self.is_regular() {
-            return Poll::Ready(retry_interrupted(|| (&self.inner_std).write_vectored(bufs)));
+            let Self {
+                cursor,
+                inner_std,
+                appends,
+                ..
+            } = &mut *self;
+            return Poll::Ready(cursor.write_vectored(inner_std, bufs, *appends));
         }
         let handle = self.handle.clone();
         let _guard = Handle::try_current().map_err(|_| handle.enter());
@@ -924,9 +942,10 @@ impl AsyncWrite for File {
 impl AsyncSeek for File {
     fn start_seek(mut self: Pin<&mut Self>, position: io::SeekFrom) -> io::Result<()> {
         if self.is_regular() {
-            let result = (&self.inner_std).seek(position);
-            self.seek_result = Some(result);
-            return Ok(());
+            let Self {
+                cursor, inner_std, ..
+            } = &mut *self;
+            return cursor.seek(inner_std, position);
         }
         let handle = self.handle.clone();
         let _guard = Handle::try_current().map_err(|_| handle.enter());
@@ -934,11 +953,8 @@ impl AsyncSeek for File {
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        if let Some(result) = self.seek_result.take() {
-            return Poll::Ready(result);
-        }
-        if self.regular == Some(true) {
-            return Poll::Ready((&self.inner_std).stream_position());
+        if self.is_regular() {
+            return Poll::Ready(self.cursor.position(&self.inner_std));
         }
         let handle = self.handle.clone();
         let _guard = Handle::try_current().map_err(|_| handle.enter());

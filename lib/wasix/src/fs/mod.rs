@@ -3428,22 +3428,22 @@ impl WasiFs {
         let md = match kind {
             Kind::File { handle, path, .. } => match handle {
                 Some(wf) => {
-                    let wf = wf.read().unwrap();
+                    let file = wf.read().unwrap().stat().map_err(fs_error_into_wasi_err)?;
                     let stat = Filestat {
                         st_filetype: Filetype::RegularFile,
                         // as `Metadata::file_id`: a file of a package has no number
-                        st_ino: wf
-                            .lock_key()
+                        st_ino: file
+                            .key
                             .filter(|key| !matches!(key, FileKey::Volume { .. }))
                             .map_or(0, |key| key.number()),
-                        st_size: wf.size(),
-                        st_atim: wf.last_accessed(),
-                        st_mtim: wf.last_modified(),
-                        st_ctim: wf.created_time(),
+                        st_size: file.size,
+                        st_atim: file.accessed,
+                        st_mtim: file.modified,
+                        st_ctim: file.created,
 
                         ..Filestat::default()
                     };
-                    return Ok((stat, wf.links()));
+                    return Ok((stat, file.links));
                 }
                 None => self
                     .root_fs
