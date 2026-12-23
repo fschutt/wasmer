@@ -88,6 +88,20 @@ where
     pub fn is_empty(&self) -> bool {
         self.buf.as_ref().is_empty()
     }
+
+    /// Ends the access: the first `len` elements are in the memory when this
+    /// returns `Ok`. Where the access works on a copy, a drop writes all of it
+    /// back and cannot tell that the memory refused (a page that faults).
+    pub fn commit(mut self, len: usize) -> Result<(), MemoryAccessError> {
+        match &mut self.buf {
+            SliceCow::Borrowed(_) => Ok(()),
+            SliceCow::Owned(buf, modified) => {
+                *modified = false;
+                let done = buf.get(..len).ok_or(MemoryAccessError::Overflow)?;
+                self.slice.subslice(0..len as u64).write_slice(done)
+            }
+        }
+    }
 }
 
 impl WasmSliceAccess<'_, u8> {

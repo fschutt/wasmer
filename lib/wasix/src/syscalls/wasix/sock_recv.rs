@@ -155,8 +155,10 @@ pub(super) fn sock_recv_internal<M: MemorySize>(
                     Err(_) if total_read > 0 => break,
                     Err(err) => return Err(err),
                 };
+                let full = local_read == buf.len();
+                buf.commit(local_read).map_err(mem_error_to_wasi)?;
                 total_read = total_read.checked_add(local_read).ok_or(Errno::Overflow)?;
-                if local_read != buf.len() {
+                if !full {
                     break;
                 }
             }
