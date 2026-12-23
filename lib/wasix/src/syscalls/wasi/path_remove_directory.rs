@@ -1,7 +1,7 @@
 use std::fs;
 
 use super::*;
-use crate::syscalls::*;
+use crate::{fs::NoEntryName, syscalls::*};
 
 /// Returns Errno::Notemtpy if directory is not empty
 #[instrument(level = "trace", skip_all, fields(%fd, path = field::Empty), ret)]
@@ -51,14 +51,25 @@ pub(crate) fn path_remove_directory_internal(
     let (parent_inode, owner, dir_name) =
         state
             .fs
-            .get_owned_parent_inode_at_path(inodes, fd, Path::new(path), true)?;
+            .get_owned_parent_of_entry(inodes, fd, path, true, |no_name| match no_name {
+                NoEntryName::Root => Errno::Busy,
+                NoEntryName::Dot => Errno::Inval,
+                NoEntryName::DotDot => Errno::Notempty,
+            })?;
     state
         .fs
         .check_path_right(&base_dir, &owner, Rights::PATH_REMOVE_DIRECTORY)?;
 
     // The look at the path puts a folder that no program of this engine has named yet
     // into its parent, and what somebody else took out of it since keeps it no longer.
-    let child_inode = state.fs.get_inode_at_path(inodes, fd, path, false)?;
+    // Without the slash at the end: a link is not a folder, and `link/` must not take
+    // away the folder that it leads to.
+    let entry_path = path.trim_end_matches('/');
+    let child_inode = state.fs.get_inode_at_path(inodes, fd, entry_path, false)?;
+    if std::ptr::eq::<crate::fs::InodeVal>(&*child_inode, &*parent_inode) {
+        // Both are locked below, and a lock that is taken twice waits for itself.
+        return Err(Errno::Inval);
+    }
     if let Kind::Dir { entries, .. } = child_inode.write().deref_mut() {
         entries.retain(|_, entry| !state.fs.is_deleted_outside(entry));
     }

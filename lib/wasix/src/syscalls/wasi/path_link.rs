@@ -1,5 +1,5 @@
 use super::*;
-use crate::syscalls::*;
+use crate::{fs::NoEntryName, syscalls::*};
 
 /// ### `path_link()`
 /// Create a hard link
@@ -92,10 +92,15 @@ pub(crate) fn path_link_internal(
         old_path,
         old_flags & __WASI_LOOKUP_SYMLINK_FOLLOW != 0,
     )?;
-    let target_path_arg = std::path::PathBuf::from(new_path);
-    let (target_parent_inode, target_owner, new_entry_name) = state
-        .fs
-        .get_owned_parent_inode_at_path(inodes, new_fd, &target_path_arg, true)?;
+    let (target_parent_inode, target_owner, new_entry_name) = state.fs.get_owned_parent_of_entry(
+        inodes,
+        new_fd,
+        new_path,
+        true,
+        |no_name| match no_name {
+            NoEntryName::Root | NoEntryName::Dot | NoEntryName::DotDot => Errno::Exist,
+        },
+    )?;
     state
         .fs
         .check_path_right(&source_fd, &source_owner, Rights::PATH_LINK_SOURCE)?;
@@ -103,6 +108,15 @@ pub(crate) fn path_link_internal(
         .fs
         .check_path_right(&target_fd, &target_owner, Rights::PATH_LINK_TARGET)?;
     state.fs.check_cross_preopen(&source_owner, &target_owner)?;
+
+    // A folder has one name. A second one could lie in the folder itself, and every walk
+    // through the tree would go round for ever.
+    if matches!(
+        source_inode.read().deref(),
+        Kind::Dir { .. } | Kind::Root { .. }
+    ) {
+        return Err(Errno::Perm);
+    }
 
     if source_inode.stat.write().unwrap().st_nlink == Linkcount::MAX {
         return Err(Errno::Mlink);

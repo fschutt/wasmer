@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::syscalls::*;
+use crate::{fs::NoEntryName, syscalls::*};
 
 /// ### `path_rename()`
 /// Rename a file or directory
@@ -72,15 +72,18 @@ pub fn path_rename_internal(
         source_path,
         true
     ));
+    let refused = |no_name| match no_name {
+        NoEntryName::Root | NoEntryName::Dot | NoEntryName::DotDot => Errno::Busy,
+    };
     let (source_parent_inode, source_owner, source_entry_name) = wasi_try_ok!(
         state
             .fs
-            .get_owned_parent_inode_at_path(inodes, source_fd, Path::new(source_path), true)
+            .get_owned_parent_of_entry(inodes, source_fd, source_path, true, refused)
     );
     let (target_parent_inode, target_owner, target_entry_name) = wasi_try_ok!(
         state
             .fs
-            .get_owned_parent_inode_at_path(inodes, target_fd, Path::new(target_path), true)
+            .get_owned_parent_of_entry(inodes, target_fd, target_path, true, refused)
     );
     {
         let source_fd = wasi_try_ok!(state.fs.get_dir_fd(source_fd));
