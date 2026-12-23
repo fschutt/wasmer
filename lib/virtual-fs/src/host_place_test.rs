@@ -70,6 +70,58 @@ async fn no_call_follows_a_link_out_of_the_volume() {
     );
 }
 
+/// The short way to the metadata says what the place of the path says.
+#[tokio::test]
+async fn metadata_is_that_of_the_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (top, _fs) = beside_a_secret();
+    let volume = crate::host_place::Volume::new(&top.path().join("volume").canonicalize().unwrap());
+    let same = |a: std::io::Result<std::fs::Metadata>, b: std::io::Result<std::fs::Metadata>| {
+        let what = |md: std::fs::Metadata| {
+            let times = (md.mtime(), md.mtime_nsec(), md.created().ok());
+            (md.dev(), md.ino(), md.mode(), md.len(), md.nlink(), times)
+        };
+        assert_eq!(
+            a.map(what).map_err(|e| e.kind()),
+            b.map(what).map_err(|e| e.kind())
+        );
+    };
+    std::os::unix::fs::symlink("round", top.path().join("volume/round")).unwrap();
+    for path in [
+        "",
+        "folder",
+        "folder/file",
+        "in",
+        "in/file",
+        "in/in",
+        "folder/host",
+        "folder/host/file",
+        "out",
+        "out/file",
+        "absolute",
+        "absolute/file",
+        "dangling",
+        "dangling/file",
+        "round",
+        "round/file",
+        "gone",
+        "gone/file",
+        "folder/gone",
+        "folder/file/below",
+    ] {
+        let path = Path::new(path);
+        same(
+            volume.metadata(path),
+            volume.target(path).and_then(std::fs::metadata),
+        );
+        same(
+            volume.symlink_metadata(path),
+            volume.entry(path).and_then(std::fs::symlink_metadata),
+        );
+    }
+}
+
 #[tokio::test]
 async fn links_that_stay_inside_work_and_their_targets_are_those_of_the_guest() {
     let (_top, fs) = beside_a_secret();

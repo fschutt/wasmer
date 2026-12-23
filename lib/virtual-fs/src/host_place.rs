@@ -123,6 +123,24 @@ impl Volume {
         Ok(Place::plain(self.root.join(path)))
     }
 
+    /// What `path` leads to, over links that stay in the volume.
+    pub(crate) fn metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        #[cfg(target_os = "linux")]
+        if let (Some(folder), Some(_)) = (&self.folder, path.file_name()) {
+            return kernel::metadata(folder, path, 0);
+        }
+        fs::metadata(self.target(path)?)
+    }
+
+    /// What has the last name of `path`, itself when it is a link.
+    pub(crate) fn symlink_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        #[cfg(target_os = "linux")]
+        if let (Some(folder), Some(_)) = (&self.folder, path.file_name()) {
+            return kernel::metadata(folder, path, libc::O_NOFOLLOW);
+        }
+        fs::symlink_metadata(self.entry(path)?)
+    }
+
     /// Opens the file at `path`. `flags` say the same as `options`, for `openat2`.
     pub(crate) fn open(
         &self,
@@ -190,6 +208,12 @@ mod linux {
     /// whatever has its path by now.
     pub(super) fn path_of(open: &OwnedFd) -> io::Result<PathBuf> {
         Ok(format!("/proc/self/fd/{}", open.as_raw_fd()).into())
+    }
+
+    /// The kernel looks for `path` once, and what it found answers: nothing is asked
+    /// by a name in `/proc`, and where nothing is, the first call says so.
+    pub(super) fn metadata(folder: &OwnedFd, path: &Path, flags: i32) -> io::Result<fs::Metadata> {
+        fs::File::from(open_below(folder, path, libc::O_PATH | flags, 0)?).metadata()
     }
 
     pub(super) fn target(folder: &OwnedFd, path: &Path) -> io::Result<Place> {

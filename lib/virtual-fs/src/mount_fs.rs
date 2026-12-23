@@ -2,12 +2,12 @@
 //! its not as simple as TmpFs. not currently used but was used by
 //! the previously implementation of Deploy - now using TmpFs
 
-use crate::*;
+use crate::{plain_path::plain, *};
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -59,7 +59,8 @@ impl ExactNode {
 
 #[derive(Debug, Clone)]
 struct ResolvedMount {
-    mount_path: PathBuf,
+    /// How many names of the path lead to the mount
+    depth: usize,
     delegated_path: PathBuf,
     fs: DynFileSystem,
 }
@@ -149,7 +150,8 @@ impl MountFileSystem {
         &self,
         path: impl AsRef<Path>,
     ) -> Option<Arc<dyn FileSystem + Send + Sync>> {
-        self.exact_node(path.as_ref()).and_then(|node| node.fs)
+        let path = self.prepare_path(path.as_ref()).ok()?;
+        self.exact_node(&path).and_then(|node| node.fs)
     }
 
     pub fn clear(&mut self) {
@@ -195,7 +197,11 @@ impl MountFileSystem {
         }
     }
 
-    fn prepare_path(&self, path: &Path) -> Result<PathBuf> {
+    /// `path` as the names from the root on
+    fn prepare_path<'p>(&self, path: &'p Path) -> Result<Cow<'p, Path>> {
+        if let Some(path) = plain(path) {
+            return Ok(Cow::Borrowed(path));
+        }
         let mut normalized = PathBuf::new();
 
         for component in path.components() {
@@ -211,7 +217,7 @@ impl MountFileSystem {
             }
         }
 
-        Ok(normalized)
+        Ok(Cow::Owned(normalized))
     }
 
     fn path_components(path: &Path) -> Vec<OsString> {
@@ -288,24 +294,19 @@ impl MountFileSystem {
         }
     }
 
-    fn find_node<'a>(node: &'a MountNode, components: &[OsString]) -> Option<&'a MountNode> {
-        let mut node = node;
-        for component in components {
-            node = node.children.get(component)?;
-        }
-        Some(node)
+    /// The names of a prepared path, which may begin with `/`.
+    fn names(path: &Path) -> impl Iterator<Item = &OsStr> {
+        path.strip_prefix("/").unwrap_or(path).iter()
     }
 
+    /// The node at `path`, a prepared path.
     fn exact_node(&self, path: &Path) -> Option<ExactNode> {
-        let path = self.prepare_path(path).ok()?;
-        let components = Self::path_components(&path);
-        let visible_path = Path::new("/").join(&path);
         let root = self.root.read().unwrap();
-        let node = Self::find_node(&root, &components)?;
+        let node = Self::names(path).try_fold(&*root, |node, name| node.children.get(name))?;
         let mounted = Self::mounted(node);
 
         Some(ExactNode {
-            path: visible_path.clone(),
+            path: Path::new("/").join(path),
             fs: mounted.as_ref().map(|mount| mount.fs.clone()),
             created_at: node.created_at,
             source_path: mounted
@@ -315,41 +316,49 @@ impl MountFileSystem {
         })
     }
 
+    /// The mount nearest above `path`, a prepared path, and the way on from there. Every
+    /// question about a file comes through here, so it makes nothing but its answer.
     fn resolve_mount(&self, path: impl AsRef<Path>) -> Option<ResolvedMount> {
-        let path = self.prepare_path(path.as_ref()).ok()?;
-        let components = Self::path_components(&path);
+        let path = path.as_ref();
+        let path = path.strip_prefix("/").unwrap_or(path);
         let root = self.root.read().unwrap();
         let mut node = &*root;
-        let mut best = Self::mounted(node).map(|mount| ResolvedMount {
-            mount_path: PathBuf::from("/"),
-            delegated_path: mount.source_path.join(
-                Self::absolute_path(&components)
-                    .strip_prefix("/")
-                    .unwrap_or(Path::new("")),
-            ),
-            fs: mount.fs,
-        });
+        let mut best = node.mount.as_ref().map(|mount| (mount, 0, path));
 
-        for (index, component) in components.iter().enumerate() {
-            let Some(child) = node.children.get(component) else {
-                break;
-            };
+        let mut way = path.components();
+        let mut depth = 0;
+        while let Some(child) = way
+            .next()
+            .and_then(|name| node.children.get(name.as_os_str()))
+        {
             node = child;
-
-            if let Some(mount) = Self::mounted(node) {
-                best = Some(ResolvedMount {
-                    mount_path: Self::absolute_path(&components[..=index]),
-                    delegated_path: mount.source_path.join(
-                        Self::absolute_path(&components[index + 1..])
-                            .strip_prefix("/")
-                            .unwrap_or(Path::new("")),
-                    ),
-                    fs: mount.fs,
-                });
+            depth += 1;
+            if let Some(mount) = &node.mount {
+                best = Some((mount, depth, way.as_path()));
             }
         }
 
-        best
+        let (mount, depth, below) = best?;
+        let length = mount.source_path.as_os_str().len() + 1 + below.as_os_str().len();
+        let mut delegated_path = PathBuf::with_capacity(length);
+        delegated_path.push(&mount.source_path);
+        delegated_path.push(below);
+        Some(ResolvedMount {
+            depth,
+            delegated_path,
+            fs: mount.fs.clone(),
+        })
+    }
+
+    /// Whether two prepared paths, resolved to `a` and `b`, lie in the same mount.
+    fn is_same_mount(
+        (path_a, a): (&Path, &ResolvedMount),
+        (path_b, b): (&Path, &ResolvedMount),
+    ) -> bool {
+        a.depth == b.depth
+            && Self::names(path_a)
+                .take(a.depth)
+                .eq(Self::names(path_b).take(b.depth))
     }
 
     /// Creates, in the nearest enclosing mount, the directories that are only
@@ -637,7 +646,7 @@ impl FileSystem for MountFileSystem {
             return self.read_dir_from_exact_node(&node);
         }
 
-        match self.resolve_mount(path.clone()) {
+        match self.resolve_mount(&path) {
             Some(resolved) => {
                 let mut entries = resolved.fs.read_dir(&resolved.delegated_path)?;
                 Self::rebase_entries(
@@ -724,9 +733,9 @@ impl FileSystem for MountFileSystem {
             return Err(FsError::AlreadyExists);
         }
 
-        match (self.resolve_mount(source), self.resolve_mount(target)) {
+        match (self.resolve_mount(&source), self.resolve_mount(&target)) {
             (Some(source_mount), Some(target_mount))
-                if source_mount.mount_path == target_mount.mount_path =>
+                if Self::is_same_mount((&source, &source_mount), (&target, &target_mount)) =>
             {
                 source_mount
                     .fs
@@ -779,9 +788,9 @@ impl FileSystem for MountFileSystem {
                 return Err(FsError::PermissionDenied);
             }
 
-            match (self.resolve_mount(from), self.resolve_mount(to)) {
+            match (self.resolve_mount(&from), self.resolve_mount(&to)) {
                 (Some(from_mount), Some(to_mount))
-                    if from_mount.mount_path == to_mount.mount_path =>
+                    if Self::is_same_mount((&from, &from_mount), (&to, &to_mount)) =>
                 {
                     from_mount
                         .fs
