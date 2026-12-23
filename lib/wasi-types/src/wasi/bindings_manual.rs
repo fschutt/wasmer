@@ -372,7 +372,6 @@ impl From<std::io::Error> for Errno {
             ErrorKind::InvalidData => Errno::Io,
             ErrorKind::TimedOut => Errno::Timedout,
             ErrorKind::WriteZero => Errno::Io,
-            ErrorKind::StorageFull => Errno::Nospc,
             ErrorKind::Interrupted => Errno::Intr,
             ErrorKind::Other => Errno::Io,
             ErrorKind::UnexpectedEof => Errno::Io,
