@@ -1893,12 +1893,28 @@ impl InodeSocketProtected {
     /// epoll took the socket over.
     pub fn remove_epoll_handler(&mut self, key: usize) {
         if self.epoll == Some(key) {
-            self.epoll = None;
             self.remove_handler();
         }
     }
 
+    /// What the socket is ready for now. `None` when it cannot tell, or when its
+    /// handler is not the one of the epoll subscription `key` any more: a
+    /// `recv` that waited has taken its place.
+    pub fn epoll_readiness(&mut self, key: usize) -> Option<virtual_net::Readiness> {
+        if self.epoll != Some(key) {
+            return None;
+        }
+        match &mut self.kind {
+            InodeSocketKind::TcpListener { socket, .. } => socket.readiness(),
+            InodeSocketKind::TcpStream { socket, .. } => socket.readiness(),
+            // one that is connected leaves out what others sent
+            InodeSocketKind::UdpSocket { socket, peer: None } => socket.readiness(),
+            _ => None,
+        }
+    }
+
     pub fn remove_handler(&mut self) {
+        self.epoll = None;
         match &mut self.kind {
             InodeSocketKind::TcpListener { socket, .. } => socket.remove_handler(),
             InodeSocketKind::TcpStream { socket, .. } => socket.remove_handler(),
@@ -1978,6 +1994,7 @@ impl InodeSocketProtected {
         &mut self,
         handler: Box<dyn InterestHandler + Send + Sync>,
     ) -> virtual_net::Result<()> {
+        self.epoll = None;
         match &mut self.kind {
             InodeSocketKind::TcpListener { socket, .. } => socket.set_handler(handler),
             InodeSocketKind::TcpStream { socket, .. } => socket.set_handler(handler),

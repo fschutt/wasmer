@@ -35,8 +35,8 @@ use virtual_mio::{
 };
 
 use crate::{
-    NetworkError, Result, SocketStatus, VirtualConnectedSocket, VirtualIoSource, VirtualSocket,
-    VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket, host::poll_now,
+    NetworkError, Readiness, Result, SocketStatus, VirtualConnectedSocket, VirtualIoSource, VirtualSocket,
+    VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket, host::{poll_now, ready_with},
     io_err_into_net_error,
 };
 
@@ -385,6 +385,10 @@ impl VirtualTcpListener for JobListener {
 }
 
 impl VirtualIoSource for JobListener {
+    fn readiness(&mut self) -> Option<Readiness> {
+        ready_with(&self.guard, self.listener.as_raw_fd(), !self.waiting.is_empty())
+    }
+
     fn remove_handler(&mut self) {
         forget(&mut self.guard, &mut self.listener);
     }
@@ -563,6 +567,10 @@ impl VirtualSocket for JobStream {
 }
 
 impl VirtualIoSource for JobStream {
+    fn readiness(&mut self) -> Option<Readiness> {
+        ready_with(&self.guard, self.stream.as_raw_fd(), !self.read.is_empty())
+    }
+
     fn remove_handler(&mut self) {
         forget(&mut self.guard, &mut self.stream);
     }

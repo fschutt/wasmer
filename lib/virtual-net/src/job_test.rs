@@ -79,6 +79,49 @@ async fn two_guests_talk_and_a_large_text_arrives_whole() {
     assert_eq!(client.connect(at("127.0.0.1:5432")).unwrap_err(), NetworkError::ConnectionRefused);
 }
 
+/// The present state is asked of the socket, and the handler stays in its place.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_watched_socket_says_what_it_is_ready_for() {
+    #[derive(Debug)]
+    struct Told(mpsc::Sender<InterestType>);
+    impl InterestHandler for Told {
+        fn push_interest(&mut self, interest: InterestType) {
+            let _ = self.0.send(interest);
+        }
+        fn pop_interest(&mut self, _: InterestType) -> bool {
+            false
+        }
+        fn has_interest(&self, _: InterestType) -> bool {
+            false
+        }
+    }
+    let folder = Folder::new("ready");
+    let (server, client) = (folder.guest(), folder.guest());
+    let mut listener = server.bind(at("127.0.0.1:81")).unwrap().listen().unwrap();
+    let mut far = client.connect(at("127.0.0.1:81")).unwrap();
+    let (mut near, _) = listener.accept().await.unwrap();
+    assert_eq!(near.readiness(), None, "nobody watches it");
+    let (tell, told) = mpsc::channel();
+    near.set_handler(Box::new(Told(tell))).unwrap();
+    let idle = Readiness { writable: true, ..Readiness::default() };
+    assert_eq!(near.readiness(), Some(idle));
+    for _ in 0..3 {
+        while told.try_recv().is_ok() {}
+        give(&mut far, b"ab").await;
+        while told.recv_timeout(Duration::from_secs(5)).unwrap() != InterestType::Readable {}
+        assert_eq!(near.readiness(), Some(Readiness { readable: true, ..idle }));
+        let mut two = [MaybeUninit::new(0u8); 2];
+        assert_eq!(near.try_recv(&mut two, false).unwrap(), 2);
+        assert_eq!(near.readiness(), Some(idle));
+    }
+    drop(far);
+    let end = near.readiness().unwrap();
+    assert!(end.readable && end.closed, "{end:?}");
+    near.remove_handler();
+    assert_eq!(near.readiness(), None);
+}
+
 #[tokio::test]
 async fn a_port_belongs_to_one_guest_until_it_ends() {
     let folder = Folder::new("port");
