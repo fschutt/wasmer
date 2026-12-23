@@ -62,6 +62,10 @@ impl VirtualFile for DualWriteFile {
         self.inner.lock_key()
     }
 
+    fn host_lock_file(&self) -> io::Result<Option<std::sync::Arc<crate::HostLockFile>>> {
+        self.inner.host_lock_file()
+    }
+
     fn poll_read_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         Pin::new(self.inner.as_mut()).poll_read_ready(cx)
     }

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs as tfs;
@@ -586,6 +586,8 @@ pub struct File {
     seek_result: Option<io::Result<u64>>,
     /// Whether the host has the file open with `O_APPEND`.
     appends: bool,
+    /// What carries the locks of this file, made at the first lock.
+    locks: OnceLock<Arc<crate::HostLockFile>>,
 }
 
 impl File {
@@ -625,6 +627,7 @@ impl File {
             regular: None,
             seek_result: None,
             appends: append,
+            locks: OnceLock::new(),
         }
     }
 
@@ -790,6 +793,14 @@ impl VirtualFile for File {
     /// file that is still open keeps its key.
     fn lock_key(&self) -> Option<FileKey> {
         host_lock_key(&self.inner_std.metadata().ok()?)
+    }
+
+    fn host_lock_file(&self) -> io::Result<Option<Arc<crate::HostLockFile>>> {
+        if let Some(locks) = self.locks.get() {
+            return Ok(Some(locks.clone()));
+        }
+        Ok(crate::HostLockFile::of(&self.inner_std)?
+            .map(|locks| self.locks.get_or_init(|| Arc::new(locks)).clone()))
     }
 
     fn sync(&mut self, data_only: bool) -> Result<()> {

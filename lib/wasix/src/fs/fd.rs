@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak, atomic::AtomicU64},
 };
 
-use virtual_fs::{FileKey, Pipe, PipeRx, PipeTx, VirtualFile};
+use virtual_fs::{FileKey, HostLockFile, Pipe, PipeRx, PipeTx, VirtualFile};
 use wasmer_wasix_types::wasi::{Fdflags, Fdflagsext, Filestat, Rights};
 
 use crate::net::socket::InodeSocket;
@@ -54,6 +54,16 @@ pub struct FdInner {
 #[derive(Debug, Default)]
 pub struct OpenFileDescription {
     flock: Mutex<Option<OfdFlock>>,
+}
+
+/// What an advisory lock on an fd is a lock on.
+#[derive(Debug)]
+pub(crate) struct LockTarget {
+    pub key: FileKey,
+    /// The size of the file, for a range that is counted from its end.
+    pub size: u64,
+    /// What carries the lock on the host, for a file that others there can use.
+    pub host: Option<Arc<HostLockFile>>,
 }
 
 /// Where this description's flock lock lives: the table, the file, and the

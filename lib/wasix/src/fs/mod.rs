@@ -53,7 +53,7 @@ use wasmer_wasix_types::{
     },
 };
 
-pub(crate) use self::fd::VirtualFileLock;
+pub(crate) use self::fd::{LockTarget, VirtualFileLock};
 pub use self::fd::{Fd, FdInner, InodeVal, Kind, OpenFileDescription, SymlinkKind};
 pub(crate) use self::fd_list::FdList;
 pub(crate) use self::inode_guard::{
@@ -3763,10 +3763,10 @@ impl WasiFs {
             .release_ranges_on_close(owner.pid, key, closed.inode.ino().as_u64());
     }
 
-    /// The lock key of the file behind `fd` and the file's size (for
-    /// whence END). EBADF for a closed handle, EINVAL for an fd with no key:
-    /// pipes, sockets, stdio and files of a filesystem without identities.
-    pub(crate) fn lock_target(&self, fd: &Fd) -> Result<(FileKey, u64), Errno> {
+    /// What an advisory lock on `fd` is a lock on. EBADF for a closed handle,
+    /// EINVAL for an fd with no key: pipes, sockets, stdio and files of a
+    /// filesystem without identities.
+    pub(crate) fn lock_target(&self, fd: &Fd) -> Result<LockTarget, Errno> {
         enum Target {
             File(VirtualFileLock),
             Dir(PathBuf),
@@ -3790,12 +3790,24 @@ impl WasiFs {
             Target::File(handle) => {
                 let file = handle.read().unwrap_or_else(|p| p.into_inner());
                 let key = file.lock_key().ok_or(Errno::Inval)?;
-                Ok((key, file.size()))
+                let host = file.host_lock_file().map_err(|err| {
+                    debug!(?err, "nothing on the host can carry the locks of this file");
+                    Errno::Nolck
+                })?;
+                Ok(LockTarget {
+                    key,
+                    size: file.size(),
+                    host,
+                })
             }
             Target::Dir(path) => {
                 let key = self.root_fs.lock_key_at(&path).ok_or(Errno::Inval)?;
                 let size = self.root_fs.metadata(&path).map(|m| m.len).unwrap_or(0);
-                Ok((key, size))
+                Ok(LockTarget {
+                    key,
+                    size,
+                    host: None,
+                })
             }
         }
     }
