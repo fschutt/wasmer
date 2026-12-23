@@ -27,7 +27,8 @@ fn program(section: &str, copy_memory: bool) -> String {
             {section}
             (import "wasix_32v1" "proc_fork" (func $fork (param i32 i32) (result i32)))
             (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-            (memory (export "memory") 1)
+            (import "env" "memory" (memory $memory 2 2 shared))
+            (export "memory" (memory $memory))
             (global $sp (export "__stack_pointer") (mut i32) (i32.const 65536))
             (func (export "_start") (local $errno i32)
                 (local.set $errno (call $fork (i32.const {copy_memory}) (i32.const 64)))
