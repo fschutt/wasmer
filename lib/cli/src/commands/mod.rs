@@ -82,7 +82,7 @@ pub(crate) trait AsyncCliCommand: Send + Sync {
 
                         // POSIX compliant OSs: 128 + SIGINT (2)
                         #[cfg(not(target_os = "windows"))]
-                        std::process::exit(130);
+                        crate::leave::leave(130);
                     }
                 }
 
