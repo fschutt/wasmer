@@ -7,6 +7,8 @@ use shared_buffer::OwnedBuffer;
 use tokio::io::AsyncRead;
 use tokio::io::{AsyncSeek, AsyncWrite};
 
+#[cfg(all(unix, feature = "host-fs"))]
+use self::host_bytes::HostBytes;
 use self::offloaded_file::OffloadWrite;
 
 use super::*;
@@ -251,8 +253,7 @@ impl VirtualFile for FileHandle {
         let inode = fs.storage.get_mut(self.inode);
         match inode {
             Some(Node::File(FileNode { file, metadata, .. })) => {
-                file.buffer
-                    .resize(new_size.try_into().map_err(|_| FsError::UnknownError)?, 0)?;
+                file.set_len(new_size.try_into().map_err(|_| FsError::UnknownError)?)?;
                 metadata.len = new_size;
             }
             Some(Node::OffloadedFile(OffloadedFileNode { file, metadata, .. })) => {
@@ -461,7 +462,6 @@ impl VirtualFile for FileHandle {
             Some(Node::File(node)) => {
                 let remaining = node
                     .file
-                    .buffer
                     .len()
                     .saturating_sub(usize::try_from(self.cursor).unwrap_or(usize::MAX));
                 Poll::Ready(Ok(remaining))
@@ -583,6 +583,23 @@ impl VirtualFile for FileHandle {
         }
         self.cursor = cursor;
         Ok(())
+    }
+
+    #[cfg(all(unix, feature = "host-fs"))]
+    fn host_file(&mut self) -> Option<crate::HostFile> {
+        let mut fs = self.filesystem.inner.write().ok()?;
+        match fs.storage.get_mut(self.inode)? {
+            Node::File(node) => Some(crate::HostFile {
+                fd: node.file.descriptor().ok()?,
+                writable: self.writable,
+            }),
+            Node::CustomFile(node) => node.file.lock().ok()?.host_file(),
+            Node::ArcFile(_) => {
+                drop(fs);
+                self.lazy_load_arc_file_mut().ok()?.host_file()
+            }
+            _ => None,
+        }
     }
 
     fn as_owned_buffer(&self) -> Option<OwnedBuffer> {
@@ -1313,7 +1330,7 @@ impl AsyncWrite for FileHandle {
                         .find(|b| !b.is_empty())
                         .map_or(&[][..], |b| &**b);
                     let bytes_written = node.file.write(buf, &mut cursor)?;
-                    node.metadata.len = node.file.buffer.len() as u64;
+                    node.metadata.len = node.file.len() as u64;
                     Poll::Ready(Ok(bytes_written))
                 }
                 Some(Node::OffloadedFile(node)) => {
@@ -1901,22 +1918,65 @@ impl Drop for FileHandle {
 /// represents a read/write position in the buffer.
 #[derive(Debug)]
 pub(super) struct File {
-    buffer: TrackedVec,
+    bytes: FileBytes,
+}
+
+/// Where the bytes of a file are.
+#[derive(Debug)]
+enum FileBytes {
+    /// In a buffer of the engine: every file starts so.
+    Buffer(TrackedVec),
+    /// In an object of the host, since a program mapped the file.
+    #[cfg(all(unix, feature = "host-fs"))]
+    Host(HostBytes),
 }
 
 impl File {
     pub(super) fn new(limiter: Option<crate::limiter::DynFsMemoryLimiter>) -> Self {
         Self {
-            buffer: TrackedVec::new(limiter),
+            bytes: FileBytes::Buffer(TrackedVec::new(limiter)),
         }
     }
 
-    pub(super) fn truncate(&mut self) {
-        self.buffer.clear();
+    pub(super) fn truncate(&mut self) -> Result<()> {
+        match &mut self.bytes {
+            FileBytes::Buffer(buffer) => {
+                buffer.clear();
+                Ok(())
+            }
+            #[cfg(all(unix, feature = "host-fs"))]
+            FileBytes::Host(host) => Ok(host.set_len(0)?),
+        }
     }
 
     pub(super) fn len(&self) -> usize {
-        self.buffer.len()
+        match &self.bytes {
+            FileBytes::Buffer(buffer) => buffer.len(),
+            #[cfg(all(unix, feature = "host-fs"))]
+            FileBytes::Host(host) => host.len(),
+        }
+    }
+
+    pub(super) fn set_len(&mut self, len: usize) -> Result<()> {
+        match &mut self.bytes {
+            FileBytes::Buffer(buffer) => buffer.resize(len, 0),
+            #[cfg(all(unix, feature = "host-fs"))]
+            FileBytes::Host(host) => Ok(host.set_len(len)?),
+        }
+    }
+
+    /// Move the bytes into an object of the host, once, and hand out a
+    /// descriptor of it. Reads, writes and mappings meet there from now on.
+    #[cfg(all(unix, feature = "host-fs"))]
+    pub(super) fn descriptor(&mut self) -> io::Result<std::os::fd::OwnedFd> {
+        if let FileBytes::Buffer(buffer) = &self.bytes {
+            let host = HostBytes::new(buffer, buffer.limiter().cloned())?;
+            self.bytes = FileBytes::Host(host);
+        }
+        match &self.bytes {
+            FileBytes::Host(host) => host.descriptor(),
+            FileBytes::Buffer(_) => unreachable!("the bytes moved to the host just now"),
+        }
     }
 }
 
@@ -1925,12 +1985,21 @@ impl File {
         let cur_pos = *cursor as usize;
 
         // POSIX regular files return EOF, not an error, when reading at or beyond EOF.
-        if cur_pos >= self.buffer.len() {
+        if cur_pos >= self.len() {
             return Ok(0);
         }
 
-        let max_to_read = cmp::min(self.buffer.len() - cur_pos, buf.len());
-        let data_to_copy = &self.buffer[cur_pos..][..max_to_read];
+        let buffer = match &self.bytes {
+            FileBytes::Buffer(buffer) => buffer,
+            #[cfg(all(unix, feature = "host-fs"))]
+            FileBytes::Host(host) => {
+                let read = host.read_at(buf, cur_pos)?;
+                *cursor += read as u64;
+                return Ok(read);
+            }
+        };
+        let max_to_read = cmp::min(buffer.len() - cur_pos, buf.len());
+        let data_to_copy = &buffer[cur_pos..][..max_to_read];
 
         // SAFETY: `buf[..max_to_read]` and `data_to_copy` have the same size, due to
         // how `max_to_read` is computed.
@@ -1952,7 +2021,7 @@ impl File {
             io::SeekFrom::Start(offset) => offset.try_into().map_err(to_err)?,
 
             // Calculate from the end, so `buffer.len() + offset`.
-            io::SeekFrom::End(offset) => TryInto::<i64>::try_into(self.buffer.len())
+            io::SeekFrom::End(offset) => TryInto::<i64>::try_into(self.len())
                 .map_err(to_err)?
                 .checked_add(offset)
                 .ok_or(io::ErrorKind::InvalidInput)?,
@@ -1987,19 +2056,28 @@ impl File {
             .checked_add(buf.len())
             .ok_or(io::ErrorKind::InvalidInput)?;
 
-        if position > self.buffer.len() {
+        let buffer = match &mut self.bytes {
+            FileBytes::Buffer(buffer) => buffer,
+            #[cfg(all(unix, feature = "host-fs"))]
+            FileBytes::Host(host) => {
+                host.write_at(buf, position)?;
+                *cursor += buf.len() as u64;
+                return Ok(buf.len());
+            }
+        };
+        if position > buffer.len() {
             // Materialize the sparse gap with zeroes in this contiguous in-memory buffer.
-            self.buffer.resize(position, 0)?;
+            buffer.resize(position, 0)?;
         }
 
-        if end > self.buffer.len() {
+        if end > buffer.len() {
             // Writing past the end of the current buffer, must reallocate
-            let len_after_end = end - self.buffer.len();
+            let len_after_end = end - buffer.len();
             let let_to_end = buf.len() - len_after_end;
-            self.buffer[position..end - len_after_end].copy_from_slice(&buf[0..let_to_end]);
-            self.buffer.extend_from_slice(&buf[let_to_end..buf.len()])?;
+            buffer[position..end - len_after_end].copy_from_slice(&buf[0..let_to_end]);
+            buffer.extend_from_slice(&buf[let_to_end..buf.len()])?;
         } else {
-            self.buffer[position..end].copy_from_slice(buf);
+            buffer[position..end].copy_from_slice(buf);
         }
 
         *cursor += buf.len() as u64;

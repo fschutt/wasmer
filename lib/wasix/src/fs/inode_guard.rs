@@ -568,8 +568,8 @@ impl VirtualFile for WasiStateFileGuard {
     }
 
     #[cfg(unix)]
-    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
-        self.lock_read().as_ref().and_then(|file| file.host_fd())
+    fn host_file(&mut self) -> Option<virtual_fs::HostFile> {
+        self.lock_write().as_mut().and_then(|file| file.host_file())
     }
 
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<usize>> {

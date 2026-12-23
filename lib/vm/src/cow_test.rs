@@ -1,4 +1,5 @@
 use super::*;
+use crate::mmap::is_zero;
 
 #[test]
 fn own_pages_are_present_or_swapped_and_not_file() {

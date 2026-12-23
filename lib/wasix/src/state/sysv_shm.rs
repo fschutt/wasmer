@@ -48,12 +48,26 @@ impl Default for ShmLimits {
     fn default() -> Self {
         Self {
             max_segments: 1 << SLOT_BITS,
-            // A segment has to fit a 64-bit guest's memory; objects are
-            // sparse, so only the bytes written cost host memory.
-            max_segment_bytes: 1 << 40,
-            max_total_bytes: 1 << 42,
+            max_segment_bytes: half_of_memory(),
+            max_total_bytes: half_of_memory(),
         }
     }
+}
+
+/// Half of the machine's memory, as much as a tmpfs of Linux takes at most:
+/// segments stay after the program that made them, until `IPC_RMID` or the
+/// end of the run. (4 GiB where the host does not say how much it has.)
+fn half_of_memory() -> u64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf` only reads.
+        let (pages, page) =
+            unsafe { (libc::sysconf(libc::_SC_PHYS_PAGES), libc::sysconf(libc::_SC_PAGESIZE)) };
+        if pages > 0 && page > 0 {
+            return (pages as u64).saturating_mul(page as u64) / 2;
+        }
+    }
+    4 << 30
 }
 
 /// What `IPC_STAT` reports and `IPC_SET` changes.

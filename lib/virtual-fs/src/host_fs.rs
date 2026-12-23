@@ -784,8 +784,12 @@ impl VirtualFile for File {
     }
 
     #[cfg(unix)]
-    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
-        self.inner_std.try_clone().ok().map(Into::into)
+    fn host_file(&mut self) -> Option<crate::HostFile> {
+        // What the descriptor was opened for, the kernel holds it to.
+        Some(crate::HostFile {
+            fd: self.inner_std.try_clone().ok()?.into(),
+            writable: true,
+        })
     }
 
     fn poll_read_ready(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<usize>> {

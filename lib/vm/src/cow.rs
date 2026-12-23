@@ -142,19 +142,13 @@ pub(crate) fn nonzero_runs(
         let mut at = start;
         while at < start + len {
             let end = (at + page).min(start + len);
-            if !is_zero(&mem[at..end]) {
+            if !crate::mmap::is_zero(&mem[at..end]) {
                 push_page(&mut runs, at, end - at);
             }
             at = end;
         }
     }
     runs
-}
-
-fn is_zero(bytes: &[u8]) -> bool {
-    // SAFETY: any bit pattern is a valid u128.
-    let (head, mid, tail) = unsafe { bytes.align_to::<u128>() };
-    head.iter().all(|&b| b == 0) && mid.iter().all(|&w| w == 0) && tail.iter().all(|&b| b == 0)
 }
 
 fn push_page(runs: &mut Vec<(usize, usize)>, start: usize, len: usize) {

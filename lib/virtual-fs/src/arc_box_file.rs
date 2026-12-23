@@ -144,8 +144,8 @@ impl VirtualFile for ArcBoxFile {
         inner.get_special_fd()
     }
     #[cfg(unix)]
-    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
-        self.inner.lock().unwrap().host_fd()
+    fn host_file(&mut self) -> Option<crate::HostFile> {
+        self.inner.lock().unwrap().host_file()
     }
     fn poll_read_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let mut inner = self.inner.lock().unwrap();

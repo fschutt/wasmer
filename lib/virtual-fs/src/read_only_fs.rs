@@ -155,6 +155,14 @@ impl VirtualFile for ReadOnlyFile {
         self.0.settle_host_file()
     }
 
+    #[cfg(unix)]
+    fn host_file(&mut self) -> Option<crate::HostFile> {
+        Some(crate::HostFile {
+            writable: false,
+            ..self.0.host_file()?
+        })
+    }
+
     fn set_len(&mut self, _new_size: u64) -> Result<()> {
         Err(FsError::PermissionDenied)
     }

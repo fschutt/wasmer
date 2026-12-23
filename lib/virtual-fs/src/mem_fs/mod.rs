@@ -1,6 +1,8 @@
 mod file;
 mod file_opener;
 mod filesystem;
+#[cfg(all(unix, feature = "host-fs"))]
+mod host_bytes;
 mod offloaded_file;
 mod stdio;
 

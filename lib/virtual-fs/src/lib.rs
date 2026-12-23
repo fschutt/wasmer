@@ -502,6 +502,15 @@ pub struct HostFileIdentity {
     pub changed_ns: i128,
 }
 
+/// The bytes of a file as the host holds them ([`VirtualFile::host_file`]).
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct HostFile {
+    pub fd: std::os::fd::OwnedFd,
+    /// Whether this handle may change the file, whatever `fd` can do.
+    pub writable: bool,
+}
+
 /// This trait relies on your file closing when it goes out of scope via `Drop`
 pub trait VirtualFile:
     fmt::Debug + AsyncRead + AsyncWrite + AsyncSeek + Unpin + Upcastable + Send
@@ -600,11 +609,12 @@ pub trait VirtualFile:
         None
     }
 
-    /// A new host descriptor of the file when it is a host file, so that the
-    /// engine can map it into a memory (`mmap` of a file). `None` for files
-    /// that live only in the engine (memory, packages, overlays).
+    /// A descriptor of the host for the bytes of this file, so that the
+    /// engine can map them into the memory of a program (`mmap`). A file in
+    /// memory moves its bytes into an object of the host at the first call.
+    /// `None` for files whose bytes the host cannot hold (packages, layers).
     #[cfg(unix)]
-    fn host_fd(&self) -> Option<std::os::fd::OwnedFd> {
+    fn host_file(&mut self) -> Option<HostFile> {
         None
     }
 

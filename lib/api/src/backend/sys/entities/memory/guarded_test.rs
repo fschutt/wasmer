@@ -15,7 +15,7 @@ fn accesses_past_the_end_of_a_truncated_file_fail() {
     let memory = Memory::new(&mut store, MemoryType::new(4, None, false)).unwrap();
     let mut file = tempfile::tempfile().unwrap();
     std::io::Write::write_all(&mut file, &vec![0x5a; 2 * PAGE as usize]).unwrap();
-    let object = MemoryObject::from_fd(OwnedFd::from(file.try_clone().unwrap())).unwrap();
+    let object = MemoryObject::from_fd(OwnedFd::from(file.try_clone().unwrap()), true).unwrap();
     assert!(object.may_shrink());
     memory
         .map_object(
