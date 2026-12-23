@@ -187,7 +187,7 @@ pub(crate) fn proc_spawn3_impl<M: MemorySize>(
     // and associate a new context but otherwise shares things like the
     // file system interface. The handle to the forked process is stored
     // in the parent process context
-    let (mut child_env, mut child_handle) = match ctx.data().fork() {
+    let (child_env, child_handle) = match ctx.data().fork() {
         Ok(p) => p,
         Err(err) => {
             debug!("could not fork process: {err}");
@@ -201,36 +201,73 @@ pub(crate) fn proc_spawn3_impl<M: MemorySize>(
         inner.children.push(child_env.process.clone());
     }
 
-    // Setup some properties in the child environment
     let pid = child_env.pid();
-    let tid = child_env.tid();
-    let child_finished = child_env.process.finished.clone();
-    let tasks = child_env.tasks().clone();
-    wasi_try_mem_ok!(ret.write(&memory, pid.raw()));
     Span::current()
         .record("pid", pid.raw())
-        .record("tid", tid.raw());
+        .record("tid", child_env.tid().raw());
 
     if let Some(attrs) = &attrs {
         apply_spawn_attrs(&child_env, attrs);
     }
-    _prepare_wasi(&mut child_env, Some(args), envs, signals);
+    let started = ret
+        .write(&memory, pid.raw())
+        .map_err(mem_error_to_wasi)
+        .and_then(|()| {
+            start_child(
+                &ctx,
+                child_env,
+                name.clone(),
+                invoked_as,
+                args,
+                envs,
+                signals,
+                &fd_ops,
+            )
+        });
 
+    match started {
+        Ok(()) => {
+            ctx.data_mut().owned_handles.push(child_handle);
+            trace!(child_pid = %pid, "spawned sub-process");
+            Ok(Errno::Success)
+        }
+        Err(errno) => {
+            // A child that never ran is none: a wait must not find it.
+            let mut inner = ctx.data().process.lock();
+            inner.children.retain(|child| child.pid() != pid);
+            debug!(child_pid = %pid, "could not start the process (err={errno})");
+            Ok(errno)
+        }
+    }
+}
+
+/// Gives the child its arguments, environment, signals and descriptors, and starts it.
+#[allow(clippy::too_many_arguments)]
+fn start_child<M: MemorySize>(
+    ctx: &FunctionEnvMut<'_, WasiEnv>,
+    mut child_env: WasiEnv,
+    name: String,
+    invoked_as: Option<String>,
+    args: Vec<Vec<u8>>,
+    envs: Option<Vec<(String, String)>>,
+    signals: Option<Vec<SignalDisposition>>,
+    fd_ops: &[ProcSpawnFdOp<M>],
+) -> Result<(), Errno> {
+    let memory = unsafe { ctx.data().memory_view(ctx) };
+    let child_finished = child_env.process.finished.clone();
+    let tasks = child_env.tasks().clone();
+
+    _prepare_wasi(&mut child_env, Some(args), envs, signals);
     for fd_op in fd_ops {
-        wasi_try_ok!(apply_fd_op(&mut child_env, &memory, &fd_op));
+        apply_fd_op(&mut child_env, &memory, fd_op)?;
     }
 
     // Create the process and drop the context
     let bin_factory = Box::new(child_env.bin_factory.clone());
-
     let mut builder = Some(child_env);
-
-    let process = match bin_factory.try_built_in(name.clone(), Some(&ctx), &mut builder) {
+    match bin_factory.try_built_in(name.clone(), Some(ctx), &mut builder) {
         Ok(task) => {
-            if let Err(err) = propagate_virtual_task_completion(&tasks, task, child_finished) {
-                return Ok(err.into());
-            }
-            Ok(())
+            propagate_virtual_task_completion(&tasks, task, child_finished).map_err(Errno::from)
         }
         Err(err) => {
             if !err.is_not_found() {
@@ -240,22 +277,9 @@ pub(crate) fn proc_spawn3_impl<M: MemorySize>(
             let env = builder.take().unwrap();
 
             // Spawn a new process with this current execution environment
-            block_on(bin_factory.spawn(name.clone(), invoked_as.clone(), env)).map(|_| ())
-        }
-    };
-
-    match process {
-        Ok(_) => {
-            ctx.data_mut().owned_handles.push(child_handle);
-            trace!(child_pid = %pid, "spawned sub-process");
-            Ok(Errno::Success)
-        }
-        Err(err) => {
-            let err_exit_code = conv_spawn_err_to_exit_code(&err);
-
-            debug!(child_pid = %pid, "process failed with (err={})", err_exit_code);
-
-            Ok(Errno::Noexec)
+            block_on(bin_factory.spawn(name, invoked_as, env))
+                .map(|_| ())
+                .map_err(|err| conv_spawn_err_to_errno(&err))
         }
     }
 }
@@ -316,18 +340,7 @@ pub(crate) fn apply_fd_op<M: MemorySize>(
             path = env.state.fs.relative_path_to_absolute(path.to_owned());
             chdir_internal(env, &path)
         }
-        ProcSpawnFdOpName::Fchdir => {
-            let fd = env.state.fs.get_fd(op.fd)?;
-            let inode_kind = fd.inode.read();
-            match inode_kind.deref() {
-                Kind::Dir { path, .. } => {
-                    let path = path.to_str().ok_or(Errno::Notsup)?;
-                    env.state.fs.set_current_dir(path);
-                    Ok(())
-                }
-                _ => Err(Errno::Notdir),
-            }
-        }
+        ProcSpawnFdOpName::Fchdir => fd_chdir_internal(env, op.fd).map(|_| ()),
         _ => Err(Errno::Inval),
     }
 }
