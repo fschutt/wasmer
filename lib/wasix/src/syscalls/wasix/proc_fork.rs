@@ -94,7 +94,7 @@ pub fn proc_fork<M: MemorySize>(
         .is_some_and(|handles| engine_unwinds_through(&handles.module_clone(), "proc_fork"));
     if !engine_unwinds && static_module_asyncify(ctx.data()).is_none() {
         warn!(
-            "fork: this program was built without asyncify and does not ask the engine for fork. Add the custom section {ENGINE_FORK_SECTION} to its wasm file, or run it with --engine-fork=all"
+            "fork: this program has neither asyncify nor code of the engine for fork. Cranelift adds that code to a program with the custom section {ENGINE_FORK_SECTION}, and with --engine-fork=all to every one"
         );
         return Ok(Errno::Nosys);
     }
