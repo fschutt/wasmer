@@ -47,9 +47,10 @@ struct WasmMmap {
     /// Whether pagemap finds the written pages on this host: probed at the
     /// first fork that wants it, then kept (and inherited by copies).
     scan: Option<bool>,
-    /// An object that may shrink was mapped into this memory once (a host
-    /// file): its pages can fault, so the engine copies this memory's
-    /// bytes with `guarded_copy`. Kept for good, and by copies.
+    /// An object whose pages can fault was mapped into this memory once: one
+    /// that may shrink (a host file), or one that is read-only. So the engine
+    /// copies this memory's bytes with `guarded_copy`. Kept for good, and by
+    /// copies.
     may_fault: bool,
 }
 
@@ -466,8 +467,11 @@ impl WasmMmap {
                 "this memory would hold more than {MAX_SEGMENTS} segments"
             )));
         }
-        // A page behind the end of the object faults, now or when it shrinks.
-        let may_fault = object.may_shrink() || object_offset.saturating_add(len) > object.len();
+        // A page behind the end of the object faults, now or when it shrinks, and
+        // one of a read-only object at a write.
+        let may_fault = object.may_shrink()
+            || object_offset.saturating_add(len) > object.len()
+            || (sharing == Sharing::Shared && object.read_only());
         if may_fault && !crate::guarded_copy::SUPPORTED {
             return Err(MemoryError::UnsupportedOperation {
                 message: "mapping a file needs a guarded copy, which this host lacks".to_string(),

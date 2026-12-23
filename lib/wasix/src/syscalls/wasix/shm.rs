@@ -153,6 +153,9 @@ pub fn shm_at<M: MemorySize>(
     };
     let seg = attachment.segment().clone();
     let len = seg.mapped_len();
+    if fixed.is_some_and(|at| at.checked_add(len).is_none()) {
+        return Ok(Errno::Inval);
+    }
     let memory = unsafe { env.memory() };
     let mut table = env.state.mmaps.lock().unwrap();
     if let Some(at) = fixed

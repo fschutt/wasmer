@@ -65,6 +65,36 @@ fn accesses_past_the_end_of_a_truncated_file_fail() {
     assert_eq!(b, [1, 0x5a, 0x5a, 0x5a]);
 }
 
+/// A file of the engine never shrinks, and still its pages fault where it is
+/// mapped without the right to write.
+#[test]
+fn a_write_into_a_read_only_object_fails() {
+    let mut store = Store::default();
+    let memory = Memory::new(&mut store, MemoryType::new(2, None, false)).unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    std::io::Write::write_all(&mut file, &vec![0x5a; PAGE as usize]).unwrap();
+    let object = MemoryObject::from_fd(OwnedFd::from(file), false).unwrap();
+    object.set_may_shrink(false);
+    memory
+        .map_object(
+            &mut store,
+            PAGE,
+            PAGE,
+            &object,
+            0,
+            ObjectSharing::Shared,
+        )
+        .unwrap();
+    let view = memory.view(&store);
+    assert!(matches!(
+        view.write(PAGE, &[1]),
+        Err(MemoryAccessError::Fault)
+    ));
+    let mut b = [0u8; 1];
+    view.read(PAGE, &mut b).unwrap();
+    assert_eq!(b, [0x5a]);
+}
+
 #[test]
 fn a_memory_without_file_mappings_is_not_guarded() {
     let mut store = Store::default();
