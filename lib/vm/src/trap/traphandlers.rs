@@ -1073,7 +1073,8 @@ impl TrapHandlerContext {
     }
 }
 
-/// The trap handler context of a Wasm call that runs on a coroutine.
+/// The trap handler context and the stack bounds of a Wasm call that runs on a
+/// coroutine.
 ///
 /// `TrapHandlerContext::install` puts the previous context back when its call
 /// ends, which is enough as long as calls end in the reverse order of their
@@ -1083,6 +1084,8 @@ impl TrapHandlerContext {
 pub struct CoroutineTrapContext {
     // Of the coroutine while it is suspended, of the thread while it runs.
     other: *mut TrapHandlerContext,
+    other_stack: (usize, usize),
+    other_stack_top: usize,
 }
 
 impl CoroutineTrapContext {
@@ -1090,6 +1093,8 @@ impl CoroutineTrapContext {
     pub const fn new() -> Self {
         Self {
             other: ptr::null_mut(),
+            other_stack: (0, 0),
+            other_stack_top: 0,
         }
     }
 
@@ -1110,6 +1115,8 @@ impl CoroutineTrapContext {
             current
         });
         compiler_fence(Ordering::Acquire);
+        self.other_stack = WASM_STACK.replace(self.other_stack);
+        self.other_stack_top = WASM_STACK_TOP.replace(self.other_stack_top);
     }
 }
 
