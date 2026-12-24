@@ -151,19 +151,6 @@ pub(crate) fn proc_exec4_impl<M: MemorySize>(
     // Convert the preopen directories
     let preopen = ctx.data().state.preopen.clone();
 
-    // Get the current working directory
-    let (_, cur_dir) = {
-        let (memory, state, inodes) =
-            unsafe { ctx.data().get_memory_and_wasi_state_and_inodes(&ctx, 0) };
-        match state.fs.get_current_dir(inodes, crate::VIRTUAL_ROOT_FD) {
-            Ok(a) => a,
-            Err(err) => {
-                warn!("failed to create subprocess for fork - {}", err);
-                return Err(WasiError::Exit(err.into()));
-            }
-        }
-    };
-
     let new_store = ctx.data().runtime.new_store();
 
     // If we are in a vfork we need to first spawn a subprocess of this type
