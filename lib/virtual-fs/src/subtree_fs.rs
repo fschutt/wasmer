@@ -59,6 +59,10 @@ impl FileSystem for SubtreeFileSystem {
         self.fs.read_dir(&self.inner(path)?)
     }
 
+    fn check_list_dir(&self, path: &Path) -> Result<()> {
+        self.fs.check_list_dir(&self.inner(path)?)
+    }
+
     fn create_dir(&self, path: &Path) -> Result<()> {
         self.fs.create_dir(&self.inner(path)?)
     }

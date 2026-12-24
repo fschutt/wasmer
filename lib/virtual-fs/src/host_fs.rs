@@ -1486,15 +1486,25 @@ mod tests {
             std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap()
         };
 
+        // the ways a folder of the host gets under a package: a view of a part of it, and a stack
+        let host: std::sync::Arc<dyn crate::FileSystem + Send + Sync> = std::sync::Arc::new(host);
+        let part = crate::SubtreeFileSystem::new(host.clone(), "/closed");
+        let stack =
+            crate::OverlayFileSystem::new(crate::mem_fs::FileSystem::default(), [host.clone()]);
+
         mode(0o300);
         if std::fs::read_dir(&closed).is_err() {
             let denied = Err(FsError::PermissionDenied);
             assert_eq!(host.check_list_dir(Path::new("/closed")), denied);
             assert_eq!(mounts.check_list_dir(Path::new("/host/closed")), denied);
+            assert_eq!(part.check_list_dir(Path::new("/")), denied);
+            assert_eq!(stack.check_list_dir(Path::new("/closed")), denied);
         }
         assert_eq!(mounts.check_list_dir(Path::new("/host")), Ok(()));
         assert_eq!(mounts.check_list_dir(Path::new("/")), Ok(()));
+        assert_eq!(stack.check_list_dir(Path::new("/")), Ok(()));
         mode(0o700);
+        assert_eq!(stack.check_list_dir(Path::new("/closed")), Ok(()));
         assert_eq!(mounts.check_list_dir(Path::new("/host/closed")), Ok(()));
     }
 

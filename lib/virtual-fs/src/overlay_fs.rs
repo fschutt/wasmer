@@ -373,6 +373,15 @@ where
         Err(FsError::EntryNotFound)
     }
 
+    fn check_list_dir(&self, path: &Path) -> Result<(), FsError> {
+        // as read_dir: a layer without the folder is passed over, one that refuses ends it
+        std::iter::once(&self.primary as &(dyn FileSystem + Send))
+            .chain(self.secondaries().filesystems())
+            .map(|fs| fs.check_list_dir(path))
+            .find(|asked| matches!(asked, Err(e) if !should_continue(*e)))
+            .unwrap_or(Ok(()))
+    }
+
     fn read_dir(&self, path: &Path) -> Result<ReadDir, FsError> {
         let mut entries = Vec::new();
         let mut had_at_least_one_success = false;
