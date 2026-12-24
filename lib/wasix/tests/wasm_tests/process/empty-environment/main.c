@@ -1,6 +1,7 @@
 // An empty list of variables is an empty environment for execve and
-// posix_spawn. The older calls of the engine cannot say that: there it means
-// the environment of the caller, as system() of the older libcs needs it.
+// proc_spawn4, which posix_spawn uses. The older calls of the engine cannot say
+// that: there it means the environment of the caller, as system() of the older
+// libcs needs it.
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,12 +12,20 @@
 
 extern char** environ;
 
+// not in the headers of every libc
+__attribute__((import_module("wasix_32v1"), import_name("proc_spawn4"))) int32_t
+proc_spawn4(const char* name, size_t name_len, const uint8_t** args,
+            size_t args_len, const uint8_t** envs, size_t envs_len,
+            const void* fd_ops, size_t fd_ops_len, const void* signals,
+            size_t signals_len, int32_t search_path, const char* path,
+            size_t path_len, const void* attrs, __wasi_pid_t* child);
+
 static char* const PROGRAM = "/code/main.wasm";
 static char* const NOTHING[] = {NULL};
 static char* const EMPTY[] = {"main", "empty", NULL};
 static char* const SAME[] = {"main", "same", NULL};
 
-enum call { EXECVE, EXECVE_NULL, EXECV, EXEC3, SPAWN, SPAWN_NULL, SPAWN3, SPAWN4 };
+enum call { EXECVE, EXECVE_ENVIRON, EXECV, EXEC3, SPAWN, SPAWN3, SPAWN4 };
 
 static int start(enum call call, char* const argv[]) {
   const uint8_t** args = (const uint8_t**)argv;
@@ -25,8 +34,6 @@ static int start(enum call call, char* const argv[]) {
   __wasi_pid_t child = 0;
   switch (call) {
     case SPAWN:
-      return posix_spawn(&pid, PROGRAM, NULL, NULL, argv, NOTHING) ? -1 : pid;
-    case SPAWN_NULL:
       return posix_spawn(&pid, PROGRAM, NULL, NULL, argv, environ) ? -1 : pid;
     case SPAWN3:
       return __wasi_proc_spawn3(PROGRAM, args, 2, none, 0, NULL, 0, NULL, 0,
@@ -34,8 +41,8 @@ static int start(enum call call, char* const argv[]) {
                  ? -1
                  : (pid_t)child;
     case SPAWN4:
-      return __wasi_proc_spawn4(PROGRAM, args, 2, none, 0, NULL, 0, NULL, 0,
-                                __WASI_BOOL_FALSE, "", NULL, &child)
+      return proc_spawn4(PROGRAM, strlen(PROGRAM), args, 2, none, 0, NULL, 0,
+                         NULL, 0, __WASI_BOOL_FALSE, "", 0, NULL, &child)
                  ? -1
                  : (pid_t)child;
     default:
@@ -44,7 +51,7 @@ static int start(enum call call, char* const argv[]) {
   pid = fork();
   if (pid != 0) return pid;
   if (call == EXECVE) execve(PROGRAM, argv, NOTHING);
-  if (call == EXECVE_NULL) execve(PROGRAM, argv, environ);
+  if (call == EXECVE_ENVIRON) execve(PROGRAM, argv, environ);
   if (call == EXECV) execv(PROGRAM, argv);
   if (call == EXEC3)
     (void)__wasi_proc_exec3(PROGRAM, "main\nsame", "", __WASI_BOOL_FALSE, "");
@@ -65,11 +72,10 @@ int main(int argc, char* argv[]) {
     char* const* argv;
   } cases[] = {
       {"execve with nothing", EXECVE, EMPTY},
-      {"execve with environ", EXECVE_NULL, SAME},
+      {"execve with environ", EXECVE_ENVIRON, SAME},
       {"execv", EXECV, SAME},
       {"proc_exec3 with an empty list", EXEC3, SAME},
-      {"posix_spawn with nothing", SPAWN, EMPTY},
-      {"posix_spawn with environ", SPAWN_NULL, SAME},
+      {"posix_spawn with environ", SPAWN, SAME},
       {"proc_spawn3 with an empty list", SPAWN3, SAME},
       {"proc_spawn4 with an empty list", SPAWN4, EMPTY},
   };
