@@ -116,3 +116,49 @@ fn the_bytes_of_the_mark_behind_a_finished_file_are_a_custom_section() {
     assert_eq!(module.custom_sections(ENGINE_FORK_SECTION).count(), 1);
     assert!(!module.info().unwind_imports.is_empty());
 }
+
+/// A cached module that another compiler made is only good when it can do what the engine
+/// would give it. One that can do more is.
+#[tokio::test]
+async fn a_cached_module_without_the_code_for_fork_is_compiled_again() {
+    use std::borrow::Cow;
+    use wasmer_wasix::runtime::{
+        ModuleInput, load_module,
+        module_cache::{HashedModuleData, ModuleCache, SharedCache},
+    };
+
+    let mark = format!(r#"(@custom "{ENGINE_FORK_SECTION}" "")"#);
+    let here = engine(EngineFork::Marked);
+    for (section, elsewhere, forks) in [
+        // it asks for fork, and the other compiler added nothing
+        (mark.as_str(), EngineFork::Never, true),
+        // it asks for nothing: the cached one is taken as it is
+        ("", EngineFork::Never, false),
+        ("", EngineFork::All, true),
+    ] {
+        let wasm = wasmer::wat2wasm(program(section, true).as_bytes())
+            .unwrap()
+            .into_owned();
+        let data = HashedModuleData::new(wasm.clone());
+        let other = Module::new(&engine(elsewhere), &wasm).unwrap();
+        let cache = SharedCache::default();
+        cache.save(*data.hash(), &here, &other).await.unwrap();
+
+        let loaded = load_module(
+            &here,
+            &cache,
+            ModuleInput::Hashed(Cow::Borrowed(&data)),
+            None,
+        )
+        .await
+        .unwrap();
+        let cached = cache.load(*data.hash(), &here).await.unwrap();
+        for module in [loaded, cached] {
+            assert_eq!(
+                !module.info().unwind_imports.is_empty(),
+                forks,
+                "{elsewhere:?} {section}"
+            );
+        }
+    }
+}

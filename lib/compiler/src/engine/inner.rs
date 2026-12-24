@@ -127,6 +127,25 @@ impl Engine {
         self.name.to_string()
     }
 
+    /// Whether `module`, compiled by this or by another engine, can unwind the
+    /// wasm stack from every import from which the code of this engine could.
+    ///
+    /// An engine without a compiler has no other code to offer: then it is true.
+    pub fn unwinds_as_if_compiled_here(&self, module: &wasmer_types::ModuleInfo) -> bool {
+        #[cfg(feature = "compiler")]
+        {
+            if let Some(compiler) = &self.inner().compiler {
+                return compiler
+                    .unwind_imports(module)
+                    .iter()
+                    .all(|import| module.unwind_imports.contains(import));
+            }
+        }
+
+        #[allow(unreachable_code)]
+        true
+    }
+
     /// Create a headless `Engine`
     ///
     /// A headless engine is an engine without any compiler attached.

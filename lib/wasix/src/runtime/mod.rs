@@ -606,6 +606,15 @@ where
 
 pub type DynRuntime = dyn Runtime + Send + Sync;
 
+/// Whether `module` can `fork` if it could after `engine` compiled it.
+fn forks_as_if_compiled(engine: &Engine, module: &Module) -> bool {
+    #[cfg(feature = "sys")]
+    if engine.is_sys() {
+        return engine.as_sys().unwinds_as_if_compiled_here(module.info());
+    }
+    true
+}
+
 /// Load a Webassembly module, trying to use a pre-compiled version if possible.
 ///
 // This function exists to provide a reusable baseline implementation for
@@ -628,7 +637,10 @@ pub async fn load_module(
     };
 
     match result {
-        Ok(module) => return Ok(module),
+        Ok(module) if forks_as_if_compiled(engine, &module) => return Ok(module),
+        // Another compiler made it, and the program asks for `fork`. It is
+        // compiled again, and that takes its place in the cache.
+        Ok(_) => tracing::info!(%wasm_hash, "The cached module has no code of the engine for fork"),
         Err(CacheError::NotFound) => {}
         Err(other) => {
             tracing::warn!(
