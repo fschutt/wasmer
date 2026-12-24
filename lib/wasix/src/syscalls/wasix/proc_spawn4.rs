@@ -6,7 +6,8 @@ use crate::syscalls::*;
 /// ### `proc_spawn4()`
 /// `proc_spawn3`, plus `attrs`: what posix_spawn's attributes ask of the
 /// child before its first instruction, so the parent need not race it.
-/// `attrs` may be null (as `proc_spawn3`).
+/// `attrs` may be null (as `proc_spawn3`). A null `envs` inherits the
+/// environment, and an empty list is an empty environment.
 ///
 /// - `SETPGROUP`: the child joins process group `pgroup` (0: a new group
 ///   with the child's pid); an existing group must be in the caller's
@@ -61,7 +62,7 @@ pub fn proc_spawn4<M: MemorySize>(
         search_path,
         path,
         path_len,
-        attrs,
+        SpawnCall::Spawn4(attrs),
         ret,
     )
 }

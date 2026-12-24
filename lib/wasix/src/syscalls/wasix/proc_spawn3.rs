@@ -8,7 +8,7 @@ use crate::{VIRTUAL_ROOT_FD, WasiFs, syscalls::*};
 ///
 /// Successor to `proc_spawn2`. `args` and `envs` are pointer arrays of null-terminated
 /// strings with `args_len` / `envs_len` as element counts. A null `envs` pointer inherits
-/// the current environment.
+/// the current environment, and so does an empty list.
 #[instrument(
     level = "trace",
     skip_all,
@@ -46,12 +46,20 @@ pub fn proc_spawn3<M: MemorySize>(
         search_path,
         path,
         path_len,
-        None,
+        SpawnCall::Spawn3,
         ret,
     )
 }
 
-/// `proc_spawn3`, and `proc_spawn4` with its attributes.
+/// Which call it is, with what only that call can say.
+pub(crate) enum SpawnCall {
+    /// `proc_spawn3`: an empty list of variables means the ones of the caller.
+    Spawn3,
+    /// `proc_spawn4`: an empty list is an empty environment.
+    Spawn4(Option<wasmer_wasix_types::wasi::ProcSpawnAttrs>),
+}
+
+/// `proc_spawn3` and `proc_spawn4`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn proc_spawn_syscall<M: MemorySize>(
     mut ctx: FunctionEnvMut<'_, WasiEnv>,
@@ -68,7 +76,7 @@ pub(crate) fn proc_spawn_syscall<M: MemorySize>(
     search_path: Bool,
     path: WasmPtr<u8, M>,
     path_len: M::Offset,
-    attrs: Option<wasmer_wasix_types::wasi::ProcSpawnAttrs>,
+    call: SpawnCall,
     ret: WasmPtr<Pid, M>,
 ) -> Result<Errno, WasiError> {
     WasiEnv::do_pending_operations(&mut ctx)?;
@@ -84,6 +92,10 @@ pub(crate) fn proc_spawn_syscall<M: MemorySize>(
         Some(wasi_try_ok!(read_bytes_array(&memory, envs, envs_len)))
     } else {
         None
+    };
+    let (envs, attrs) = match call {
+        SpawnCall::Spawn3 => (empty_is_inherited(envs), None),
+        SpawnCall::Spawn4(attrs) => (envs, attrs),
     };
 
     let signals = if !signal_actions.is_null() {

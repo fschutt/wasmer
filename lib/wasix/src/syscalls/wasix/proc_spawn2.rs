@@ -89,7 +89,7 @@ pub fn proc_spawn2<M: MemorySize>(
         ctx,
         &mut name,
         args,
-        envs,
+        empty_is_inherited(envs),
         fd_ops,
         signals,
         search_path,

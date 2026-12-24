@@ -80,5 +80,6 @@ pub fn proc_exec3<M: MemorySize>(
         })?)
     };
 
+    let envs = empty_is_inherited(envs);
     proc_exec4_impl::<M>(ctx, &mut name, args, envs, search_path, path.as_deref())
 }

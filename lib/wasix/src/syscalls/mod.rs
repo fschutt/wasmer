@@ -1126,6 +1126,15 @@ pub(crate) fn read_bytes_array<M: MemorySize>(
     Ok(result)
 }
 
+/// The list of an older call, which cannot say that the environment is empty:
+/// system() of the wasix-libc releases up to 2026-10-02 gives `proc_spawn3` an
+/// empty list and means "the same as mine". Their execve and ours use
+/// `proc_exec4`, and `proc_spawn4` is younger than that system(): there an empty
+/// list is what it says.
+pub(crate) fn empty_is_inherited(envs: Option<Vec<Vec<u8>>>) -> Option<Vec<Vec<u8>>> {
+    envs.filter(|envs| !envs.is_empty())
+}
+
 pub(crate) fn parse_delimited_string_list(s: &str) -> Vec<String> {
     s.split(&['\n', '\r'])
         .map(|a| a.to_string())
@@ -1817,10 +1826,9 @@ pub(crate) fn _prepare_wasi(
     wasi_env.process.lock().has_execd = true;
 
     // The list is the whole environment of the program, as execve and posix_spawn
-    // define it: a variable that the caller unset stays unset. An empty list keeps
-    // the environment, because system() and execv() of the wasix-libc releases up
-    // to 2026-10-02 pass one and mean "the same as mine".
-    if let Some(envs) = envs.filter(|envs| !envs.is_empty()) {
+    // define it: a variable that the caller unset stays unset, and an empty list
+    // is an empty environment. No list keeps the one of the caller.
+    if let Some(envs) = envs {
         *wasi_env.state.envs.lock().unwrap() = envs;
     }
 
