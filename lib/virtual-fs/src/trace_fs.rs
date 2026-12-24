@@ -77,6 +77,11 @@ where
     }
 
     #[tracing::instrument(level = "trace", skip(self), err)]
+    fn check_list_dir(&self, path: &std::path::Path) -> crate::Result<()> {
+        self.0.check_list_dir(path)
+    }
+
+    #[tracing::instrument(level = "trace", skip(self), err)]
     fn create_dir(&self, path: &std::path::Path) -> crate::Result<()> {
         self.0.create_dir(path)
     }

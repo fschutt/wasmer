@@ -630,6 +630,25 @@ impl FileSystem for MountFileSystem {
         }
     }
 
+    fn check_list_dir(&self, path: &Path) -> Result<()> {
+        let path = self.prepare_path(path)?;
+
+        // A folder with mounts below it can be listed for those alone.
+        match self.exact_node(&path) {
+            Some(node) if node.has_children() => return Ok(()),
+            Some(ExactNode {
+                fs: Some(fs),
+                source_path,
+                ..
+            }) => return fs.check_list_dir(&source_path),
+            Some(_) | None => {}
+        }
+        match self.resolve_mount(path) {
+            Some(resolved) => resolved.fs.check_list_dir(&resolved.delegated_path),
+            None => Err(FsError::EntryNotFound),
+        }
+    }
+
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
         let path = self.prepare_path(path)?;
 

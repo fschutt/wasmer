@@ -39,6 +39,10 @@ impl FileSystem for ReadOnlyFileSystem {
         self.fs.list_dir(path)
     }
 
+    fn check_list_dir(&self, path: &Path) -> Result<()> {
+        self.fs.check_list_dir(path)
+    }
+
     fn set_mode(&self, _path: &Path, _mode: u32) -> Result<()> {
         Err(FsError::PermissionDenied)
     }

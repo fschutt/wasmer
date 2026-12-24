@@ -157,6 +157,11 @@ pub trait FileSystem: fmt::Debug + Send + Sync + 'static + Upcastable {
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
         listed(self.read_dir(path)?)
     }
+    /// Whether the caller may read the entries of a folder; an open for reading asks this.
+    /// The default is for a file system in which every folder can be listed.
+    fn check_list_dir(&self, _path: &Path) -> Result<()> {
+        Ok(())
+    }
     fn create_dir(&self, path: &Path) -> Result<()>;
     fn create_symlink(&self, _source: &Path, _target: &Path) -> Result<()> {
         Err(FsError::Unsupported)
@@ -229,6 +234,10 @@ where
 
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
         (**self).list_dir(path)
+    }
+
+    fn check_list_dir(&self, path: &Path) -> Result<()> {
+        (**self).check_list_dir(path)
     }
 
     fn readlink(&self, path: &Path) -> Result<PathBuf> {

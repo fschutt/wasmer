@@ -298,6 +298,12 @@ impl crate::FileSystem for FileSystem {
         Ok(ReadDir::new(data))
     }
 
+    fn check_list_dir(&self, path: &Path) -> Result<()> {
+        // opens the folder, and that is what needs the permission
+        fs::read_dir(self.target(path)?)?;
+        Ok(())
+    }
+
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
         let place = self.target(path)?;
 
@@ -1460,6 +1466,36 @@ mod tests {
             fs.list_dir(Path::new("/a.txt")).unwrap_err(),
             fs.read_dir(Path::new("/a.txt")).unwrap_err()
         );
+    }
+
+    /// A folder that may not be read cannot be listed, also not through a mount; the tests of a
+    /// user that may read everything skip that part.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_without_read_permission_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let closed = temp.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        let host = FileSystem::new(Handle::current(), temp.path()).expect("get filesystem");
+        let mounts = crate::MountFileSystem::new();
+        mounts
+            .mount(Path::new("/host"), std::sync::Arc::new(host.clone()))
+            .unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+
+        mode(0o300);
+        if std::fs::read_dir(&closed).is_err() {
+            let denied = Err(FsError::PermissionDenied);
+            assert_eq!(host.check_list_dir(Path::new("/closed")), denied);
+            assert_eq!(mounts.check_list_dir(Path::new("/host/closed")), denied);
+        }
+        assert_eq!(mounts.check_list_dir(Path::new("/host")), Ok(()));
+        assert_eq!(mounts.check_list_dir(Path::new("/")), Ok(()));
+        mode(0o700);
+        assert_eq!(mounts.check_list_dir(Path::new("/host/closed")), Ok(()));
     }
 
     #[tokio::test]

@@ -53,6 +53,10 @@ impl FileSystem for PassthruFileSystem {
         self.fs.list_dir(path)
     }
 
+    fn check_list_dir(&self, path: &Path) -> Result<()> {
+        self.fs.check_list_dir(path)
+    }
+
     fn create_dir(&self, path: &Path) -> Result<()> {
         self.fs.create_dir(path)
     }

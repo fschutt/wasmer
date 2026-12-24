@@ -705,6 +705,13 @@ impl FileSystem for WasiFsRoot {
         self.root.list_dir(path)
     }
 
+    fn check_list_dir(&self, path: &Path) -> virtual_fs::Result<()> {
+        if self.lists_proc(path) || self.proc_path(path).is_some() {
+            return Ok(());
+        }
+        self.root.check_list_dir(path)
+    }
+
     fn create_dir(&self, path: &Path) -> virtual_fs::Result<()> {
         self.refuse_in_proc(path)?;
         self.root.create_dir(path)

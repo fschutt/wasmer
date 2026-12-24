@@ -653,13 +653,20 @@ fn path_open_internal_with_symlink_depth(
                     with_fd,
                 ))
             }
-            Kind::Dir { .. } => {
+            Kind::Dir { path, .. } => {
                 // As on Linux: a directory cannot be opened for writing, nor
                 // with O_CREAT unless O_DIRECTORY says a directory is meant.
                 if fs_rights_base.contains(Rights::FD_WRITE)
                     || (o_flags.contains(Oflags::CREATE) && !o_flags.contains(Oflags::DIRECTORY))
                 {
                     return Ok(Err(Errno::Isdir));
+                }
+                // To open one for reading needs the permission to read it. O_SEARCH
+                // asks for neither right and gets a descriptor to look names up in.
+                if fs_rights_base.intersects(Rights::FD_READ | Rights::FD_READDIR)
+                    && state.fs.root_fs.check_list_dir(path) == Err(FsError::PermissionDenied)
+                {
+                    return Ok(Err(Errno::Access));
                 }
                 drop(guard);
                 wasi_try_ok_ok!(insert_fd_locked(
