@@ -52,7 +52,7 @@ tempfile.workspace = true
 tracing-test.workspace = true
 tokio = { workspace = true, features = [
   "io-util",
-  "rt",
+  "rt-multi-thread",
 ], default-features = false }
 
 [features]
