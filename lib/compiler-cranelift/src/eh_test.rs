@@ -1,16 +1,21 @@
 use super::*;
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, Signature, UserFuncName, types::I64};
+use cranelift_codegen::ir::{
+    AbiParam, Function, InstBuilder, Signature, UserFuncName,
+    types::{F64, I64},
+};
 use cranelift_codegen::isa::unwind::{UnwindInfo, UnwindInfoKind};
 use cranelift_codegen::isa::{self, CallConv};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use target_lexicon::triple;
 
-/// The encoding of a function that keeps `kept` values over a call, or makes
-/// no call at all.
-fn encoding(kept: Option<usize>) -> u32 {
+/// The encoding of a function that keeps `kept` whole numbers and as many
+/// floating point numbers as `floats` over a call, or makes no call at all.
+/// With it the pairs of registers that its machine code really saves, as bits
+/// of the encoding.
+fn encoding(kept: Option<usize>, floats: usize) -> (u32, u32) {
     let mut flags = settings::builder();
     // as the compiler has it for macOS: registers are saved in pairs
     flags.enable("enable_compact_unwind_abi").unwrap();
@@ -34,10 +39,21 @@ fn encoding(kept: Option<usize>) -> u32 {
             let values: Vec<_> = (0..kept)
                 .map(|value| builder.ins().imul_imm(param, value as i64 + 3))
                 .collect();
+            let number = builder.ins().fcvt_from_sint(F64, param);
+            let float_values: Vec<_> = (0..floats)
+                .map(|value| {
+                    let factor = builder.ins().f64const(value as f64 + 3.0);
+                    builder.ins().fmul(number, factor)
+                })
+                .collect();
             let signature = builder.import_signature(signature);
             let call = builder.ins().call_indirect(signature, param, &[param]);
             let mut sum = builder.inst_results(call)[0];
             for value in values {
+                sum = builder.ins().iadd(sum, value);
+            }
+            for value in float_values {
+                let value = builder.ins().fcvt_to_sint_sat(I64, value);
                 sum = builder.ins().iadd(sum, value);
             }
             sum
@@ -57,27 +73,71 @@ fn encoding(kept: Option<usize>) -> u32 {
     else {
         panic!("no description of the prologue");
     };
-    compact_unwind_encoding_aarch64(&prologue, isa.create_systemv_cie().unwrap()).unwrap()
+    let encoding =
+        compact_unwind_encoding_aarch64(&prologue, isa.create_systemv_cie().unwrap()).unwrap();
+    (encoding, saved_pairs(code.code_buffer()))
 }
+
+/// The bits for the registers that `stp a, b, [sp, #-16]!` saves in `code`.
+fn saved_pairs(code: &[u8]) -> u32 {
+    code.chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .map(|word| {
+            let pair = (word & 0x1f, (word >> 10) & 0x1f);
+            match (word & 0xffff_83e0, pair) {
+                (0xa9bf_03e0, (29, 30)) => 0,
+                (0xa9bf_03e0, (19, 20)) => UNWIND_ARM64_FRAME_X19_X20_PAIR,
+                (0xa9bf_03e0, (21, 22)) => UNWIND_ARM64_FRAME_X21_X22_PAIR,
+                (0xa9bf_03e0, (23, 24)) => UNWIND_ARM64_FRAME_X23_X24_PAIR,
+                (0xa9bf_03e0, (25, 26)) => UNWIND_ARM64_FRAME_X25_X26_PAIR,
+                (0xa9bf_03e0, (27, 28)) => UNWIND_ARM64_FRAME_X27_X28_PAIR,
+                (0x6dbf_03e0, (8, 9)) => UNWIND_ARM64_FRAME_D8_D9_PAIR,
+                (0x6dbf_03e0, (10, 11)) => UNWIND_ARM64_FRAME_D10_D11_PAIR,
+                (0x6dbf_03e0, (12, 13)) => UNWIND_ARM64_FRAME_D12_D13_PAIR,
+                (0x6dbf_03e0, (14, 15)) => UNWIND_ARM64_FRAME_D14_D15_PAIR,
+                (0xa9bf_03e0 | 0x6dbf_03e0, pair) => panic!("an unknown pair {pair:?}"),
+                _ => 0,
+            }
+        })
+        .fold(0, |all, bit| all | bit)
+}
+
+const INT_PAIRS: u32 = UNWIND_ARM64_FRAME_X19_X20_PAIR
+    | UNWIND_ARM64_FRAME_X21_X22_PAIR
+    | UNWIND_ARM64_FRAME_X23_X24_PAIR
+    | UNWIND_ARM64_FRAME_X25_X26_PAIR
+    | UNWIND_ARM64_FRAME_X27_X28_PAIR;
+const FLOAT_PAIRS: u32 = UNWIND_ARM64_FRAME_D8_D9_PAIR
+    | UNWIND_ARM64_FRAME_D10_D11_PAIR
+    | UNWIND_ARM64_FRAME_D12_D13_PAIR
+    | UNWIND_ARM64_FRAME_D14_D15_PAIR;
 
 #[test]
 fn a_leaf_function_has_no_frame() {
-    assert_eq!(encoding(None), UNWIND_ARM64_MODE_FRAMELESS);
+    assert_eq!(encoding(None, 0), (UNWIND_ARM64_MODE_FRAMELESS, 0));
 }
 
 #[test]
 fn a_function_that_calls_has_a_frame() {
-    assert_eq!(encoding(Some(0)), UNWIND_ARM64_MODE_FRAME);
+    assert_eq!(encoding(Some(0), 0), (UNWIND_ARM64_MODE_FRAME, 0));
 }
 
+/// How many registers are saved is the choice of the register allocator; the
+/// encoding has to name exactly those that the code saves.
 #[test]
 fn the_saved_registers_are_in_the_encoding() {
-    assert_eq!(
-        encoding(Some(2)),
-        UNWIND_ARM64_MODE_FRAME | UNWIND_ARM64_FRAME_X19_X20_PAIR
-    );
-    assert_eq!(
-        encoding(Some(4)),
-        UNWIND_ARM64_MODE_FRAME | UNWIND_ARM64_FRAME_X19_X20_PAIR | UNWIND_ARM64_FRAME_X21_X22_PAIR
-    );
+    let mut seen = 0;
+    for kept in 1..=12 {
+        for floats in [0, 1, 4, 10] {
+            let (encoding, saved) = encoding(Some(kept), floats);
+            assert_eq!(
+                encoding,
+                UNWIND_ARM64_MODE_FRAME | saved,
+                "{kept} whole numbers, {floats} floating point numbers"
+            );
+            assert_ne!(saved & INT_PAIRS, 0, "{kept} whole numbers are kept");
+            seen |= saved;
+        }
+    }
+    assert_eq!(seen, INT_PAIRS | FLOAT_PAIRS, "every pair was tried");
 }
