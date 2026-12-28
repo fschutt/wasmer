@@ -78,7 +78,9 @@ fn encoding(kept: Option<usize>, floats: usize) -> (u32, u32) {
     (encoding, saved_pairs(code.code_buffer()))
 }
 
-/// The bits for the registers that `stp a, b, [sp, #-16]!` saves in `code`.
+/// The bits for the registers that `stp b, a, [sp, #-16]!` saves in `code`. The
+/// unwinder of macOS reads them down from the frame: a before b in each pair,
+/// and the pairs in the order of their bits.
 fn saved_pairs(code: &[u8]) -> u32 {
     code.chunks_exact(4)
         .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
@@ -86,20 +88,24 @@ fn saved_pairs(code: &[u8]) -> u32 {
             let pair = (word & 0x1f, (word >> 10) & 0x1f);
             match (word & 0xffff_83e0, pair) {
                 (0xa9bf_03e0, (29, 30)) => 0,
-                (0xa9bf_03e0, (19, 20)) => UNWIND_ARM64_FRAME_X19_X20_PAIR,
-                (0xa9bf_03e0, (21, 22)) => UNWIND_ARM64_FRAME_X21_X22_PAIR,
-                (0xa9bf_03e0, (23, 24)) => UNWIND_ARM64_FRAME_X23_X24_PAIR,
-                (0xa9bf_03e0, (25, 26)) => UNWIND_ARM64_FRAME_X25_X26_PAIR,
-                (0xa9bf_03e0, (27, 28)) => UNWIND_ARM64_FRAME_X27_X28_PAIR,
-                (0x6dbf_03e0, (8, 9)) => UNWIND_ARM64_FRAME_D8_D9_PAIR,
-                (0x6dbf_03e0, (10, 11)) => UNWIND_ARM64_FRAME_D10_D11_PAIR,
-                (0x6dbf_03e0, (12, 13)) => UNWIND_ARM64_FRAME_D12_D13_PAIR,
-                (0x6dbf_03e0, (14, 15)) => UNWIND_ARM64_FRAME_D14_D15_PAIR,
+                (0xa9bf_03e0, (20, 19)) => UNWIND_ARM64_FRAME_X19_X20_PAIR,
+                (0xa9bf_03e0, (22, 21)) => UNWIND_ARM64_FRAME_X21_X22_PAIR,
+                (0xa9bf_03e0, (24, 23)) => UNWIND_ARM64_FRAME_X23_X24_PAIR,
+                (0xa9bf_03e0, (26, 25)) => UNWIND_ARM64_FRAME_X25_X26_PAIR,
+                (0xa9bf_03e0, (28, 27)) => UNWIND_ARM64_FRAME_X27_X28_PAIR,
+                (0x6dbf_03e0, (9, 8)) => UNWIND_ARM64_FRAME_D8_D9_PAIR,
+                (0x6dbf_03e0, (11, 10)) => UNWIND_ARM64_FRAME_D10_D11_PAIR,
+                (0x6dbf_03e0, (13, 12)) => UNWIND_ARM64_FRAME_D12_D13_PAIR,
+                (0x6dbf_03e0, (15, 14)) => UNWIND_ARM64_FRAME_D14_D15_PAIR,
                 (0xa9bf_03e0 | 0x6dbf_03e0, pair) => panic!("an unknown pair {pair:?}"),
                 _ => 0,
             }
         })
-        .fold(0, |all, bit| all | bit)
+        .filter(|bit| *bit != 0)
+        .fold(0, |all, bit| {
+            assert!(all < bit, "{bit:#x} is saved after {all:#x}");
+            all | bit
+        })
 }
 
 const INT_PAIRS: u32 = UNWIND_ARM64_FRAME_X19_X20_PAIR
