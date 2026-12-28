@@ -654,6 +654,8 @@ impl Instance {
             return Err(Trap::lib(TrapCode::TableAccessOutOfBounds));
         }
 
+        let len = guard_len(src as usize, len as usize, elem.len());
+        let len = guard_len(dst as usize, len, table.size() as usize) as u32;
         for (dst, src) in (dst..dst + len).zip(src..src + len) {
             let element = match table.ty().ty {
                 wasmer_types::Type::FuncRef => TableElement::FuncRef(elem[src as usize]),
@@ -700,6 +702,7 @@ impl Instance {
             return Err(Trap::lib(TrapCode::TableAccessOutOfBounds));
         }
 
+        let len = guard_len(start_index as usize, len as usize, table_size) as u32;
         for i in start_index..(start_index + len) {
             table
                 .set(i, item.clone())

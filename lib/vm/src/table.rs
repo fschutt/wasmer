@@ -10,7 +10,7 @@ use crate::VMCallerCheckedAnyfunc;
 use crate::VMExternRef;
 use crate::VMFuncRef;
 use crate::store::MaybeInstanceOwned;
-use crate::vmcontext::VMTableDefinition;
+use crate::vmcontext::{VMTableDefinition, guard_len};
 use std::cell::UnsafeCell;
 use std::convert::TryFrom;
 use std::fmt;
@@ -347,6 +347,8 @@ impl VMTable {
             return Err(Trap::lib(TrapCode::TableAccessOutOfBounds));
         }
 
+        let len = guard_len(src_index as usize, len as usize, src_table.size() as usize);
+        let len = guard_len(dst_index as usize, len, self.size() as usize) as u32;
         let srcs = src_index..src_index + len;
         let dsts = dst_index..dst_index + len;
 
@@ -396,6 +398,8 @@ impl VMTable {
             return Err(Trap::lib(TrapCode::TableAccessOutOfBounds));
         }
 
+        let len = guard_len(src_index as usize, len as usize, self.size() as usize);
+        let len = guard_len(dst_index as usize, len, self.size() as usize) as u32;
         let srcs = src_index..src_index + len;
         let dsts = dst_index..dst_index + len;
 
