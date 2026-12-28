@@ -198,9 +198,12 @@ impl ViaNetworking {
     }
 
     fn greeting(&self, target: &str) -> String {
-        let auth = self.auth.as_ref().map_or(String::new(), |Auth(value)| {
-            format!("Proxy-Authorization: {value}\r\n")
-        });
+        let auth = self
+            .auth
+            .as_ref()
+            .map_or(String::new(), |Auth(value)| {
+                format!("Proxy-Authorization: {value}\r\n")
+            });
         format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n")
     }
 
@@ -212,10 +215,7 @@ impl ViaNetworking {
     ) -> Result<()> {
         // made inside of the task: a thread of a guest is not in the context of the runtime
         let wait = self.wait;
-        let mut limit = Limit(
-            self.handle
-                .spawn(async move { tokio::time::sleep(wait).await }),
-        );
+        let mut limit = Limit(self.handle.spawn(async move { tokio::time::sleep(wait).await }));
         let greeting = self.greeting(target);
         let mut rest = greeting.as_bytes();
         while !rest.is_empty() {
@@ -493,16 +493,9 @@ mod tests {
         let net = via(at);
         let ip = first(&net, "API.example.com.").await;
         assert_eq!(ip.to_string(), "198.18.0.1");
-        assert_eq!(
-            first(&net, "api.example.com").await,
-            ip,
-            "one name, one address"
-        );
+        assert_eq!(first(&net, "api.example.com").await, ip, "one name, one address");
         assert_eq!(first(&net, "other.example").await.to_string(), "198.18.0.2");
-        let mut socket = net
-            .connect_tcp(ANY, SocketAddr::new(ip, 443))
-            .await
-            .unwrap();
+        let mut socket = net.connect_tcp(ANY, SocketAddr::new(ip, 443)).await.unwrap();
         assert_eq!(
             told.recv().unwrap(),
             "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Bearer run-secret\r\n\r\n"
@@ -569,42 +562,17 @@ mod tests {
             assert_eq!(told.recv().unwrap().lines().next(), Some(says));
         }
         first(&net, "a.example").await;
-        net.connect_tcp(ANY, "[::ffff:198.18.0.1]:1".parse().unwrap())
-            .await
-            .unwrap();
+        net.connect_tcp(ANY, "[::ffff:198.18.0.1]:1".parse().unwrap()).await.unwrap();
         assert!(told.recv().unwrap().starts_with("CONNECT a.example:1 "));
         let door = at.to_string();
-        for peer in [
-            door.as_str(),
-            "127.0.0.1:22",
-            "[::1]:22",
-            "[::ffff:127.0.0.1]:22",
-            "0.0.0.0:22",
-            "224.0.0.1:5353",
-            "198.18.0.2:443",
-            "198.19.255.255:443",
-            "198.18.0.0:443",
-            "192.0.2.7:0",
-        ] {
-            let refused = net
-                .connect_tcp(ANY, peer.parse().unwrap())
-                .await
-                .unwrap_err();
+        for peer in [door.as_str(), "127.0.0.1:22", "[::1]:22", "[::ffff:127.0.0.1]:22", "0.0.0.0:22", "224.0.0.1:5353", "198.18.0.2:443", "198.19.255.255:443", "198.18.0.0:443", "192.0.2.7:0"] {
+            let refused = net.connect_tcp(ANY, peer.parse().unwrap()).await.unwrap_err();
             assert_eq!(refused, NetworkError::ConnectionRefused, "{peer}");
         }
-        assert!(
-            told.recv_timeout(Duration::from_millis(50)).is_err(),
-            "the door was not asked"
-        );
-        assert_eq!(
-            first(&net, "localhost").await,
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        );
+        assert!(told.recv_timeout(Duration::from_millis(50)).is_err(), "the door was not asked");
+        assert_eq!(first(&net, "localhost").await, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(first(&net, "192.0.2.7").await.to_string(), "192.0.2.7");
-        assert_eq!(
-            first(&net, "[2001:db8::7]").await.to_string(),
-            "2001:db8::7"
-        );
+        assert_eq!(first(&net, "[2001:db8::7]").await.to_string(), "2001:db8::7");
     }
 
     #[tokio::test]
@@ -613,34 +581,11 @@ mod tests {
         let net = via(at);
         let label = "a".repeat(64);
         let long = format!("{}com", "abcdefg.".repeat(32));
-        for bad in [
-            "",
-            ".",
-            "a..b",
-            "a b",
-            "a\r\nX: y",
-            "a\nb",
-            "a\0b",
-            "a:443",
-            "a/b",
-            "a@b",
-            "ä.example",
-            label.as_str(),
-            long.as_str(),
-        ] {
-            assert_eq!(
-                net.resolve(bad, None, None).await.unwrap_err(),
-                NetworkError::InvalidInput,
-                "{bad:?}"
-            );
+        for bad in ["", ".", "a..b", "a b", "a\r\nX: y", "a\nb", "a\0b", "a:443", "a/b", "a@b", "ä.example", label.as_str(), long.as_str()] {
+            assert_eq!(net.resolve(bad, None, None).await.unwrap_err(), NetworkError::InvalidInput, "{bad:?}");
         }
         assert!(net.names.lock().unwrap().in_order.is_empty());
-        for good in [
-            "a",
-            "xn--bcher-kva.example",
-            "_dns.example",
-            "a".repeat(63).as_str(),
-        ] {
+        for good in ["a", "xn--bcher-kva.example", "_dns.example", "a".repeat(63).as_str()] {
             net.resolve(good, None, None).await.unwrap();
         }
     }
@@ -650,18 +595,10 @@ mod tests {
         let (at, _told) = door(OK);
         let net = via(at);
         for n in 0..MOST_NAMES {
-            net.resolve(&format!("n{n}.example"), None, None)
-                .await
-                .unwrap();
+            net.resolve(&format!("n{n}.example"), None, None).await.unwrap();
         }
-        assert_eq!(
-            net.resolve("more.example", None, None).await.unwrap_err(),
-            NetworkError::InsufficientMemory
-        );
-        assert_eq!(
-            first(&net, "n4095.example").await,
-            IpAddr::V4(Ipv4Addr::from(FIRST + 4095))
-        );
+        assert_eq!(net.resolve("more.example", None, None).await.unwrap_err(), NetworkError::InsufficientMemory);
+        assert_eq!(first(&net, "n4095.example").await, IpAddr::V4(Ipv4Addr::from(FIRST + 4095)));
         let last = net.target_of(SocketAddr::new(first(&net, "n4095.example").await, 443));
         assert_eq!(last.as_deref(), Some("n4095.example:443"));
     }
@@ -678,28 +615,14 @@ mod tests {
             let (at, _told) = door(answer);
             let net = via(at);
             let ip = first(&net, "a.example").await;
-            let refused = net
-                .connect_tcp(ANY, SocketAddr::new(ip, 443))
-                .await
-                .unwrap_err();
-            assert_eq!(
-                refused,
-                NetworkError::ConnectionRefused,
-                "{:?}",
-                String::from_utf8_lossy(answer)
-            );
+            let refused = net.connect_tcp(ANY, SocketAddr::new(ip, 443)).await.unwrap_err();
+            assert_eq!(refused, NetworkError::ConnectionRefused, "{:?}", String::from_utf8_lossy(answer));
         }
         // nobody is at the door
-        let gone = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let net = via(gone);
         let ip = first(&net, "a.example").await;
-        let refused = net
-            .connect_tcp(ANY, SocketAddr::new(ip, 443))
-            .await
-            .unwrap_err();
+        let refused = net.connect_tcp(ANY, SocketAddr::new(ip, 443)).await.unwrap_err();
         assert_eq!(refused, NetworkError::ConnectionRefused);
     }
 
@@ -709,22 +632,12 @@ mod tests {
         let at = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                std::thread::spawn(move || {
-                    while stream
-                        .as_ref()
-                        .unwrap()
-                        .write_all(b"HTTP/1.1 200 OK\r\nX: y")
-                        .is_ok()
-                    {}
-                });
+                std::thread::spawn(move || while stream.as_ref().unwrap().write_all(b"HTTP/1.1 200 OK\r\nX: y").is_ok() {});
             }
         });
         let net = via(at);
         let ip = first(&net, "a.example").await;
-        let refused = net
-            .connect_tcp(ANY, SocketAddr::new(ip, 443))
-            .await
-            .unwrap_err();
+        let refused = net.connect_tcp(ANY, SocketAddr::new(ip, 443)).await.unwrap_err();
         assert_eq!(refused, NetworkError::ConnectionRefused);
         // one that says the first half and nothing more
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -741,15 +654,9 @@ mod tests {
         net.wait = Duration::from_millis(200);
         let ip = first(&net, "a.example").await;
         let began = std::time::Instant::now();
-        let refused = net
-            .connect_tcp(ANY, SocketAddr::new(ip, 443))
-            .await
-            .unwrap_err();
+        let refused = net.connect_tcp(ANY, SocketAddr::new(ip, 443)).await.unwrap_err();
         assert_eq!(refused, NetworkError::TimedOut);
-        assert!(
-            began.elapsed() >= Duration::from_millis(200)
-                && began.elapsed() < Duration::from_secs(10)
-        );
+        assert!(began.elapsed() >= Duration::from_millis(200) && began.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]
@@ -758,42 +665,18 @@ mod tests {
         let net = via(at);
         for addr in ["127.0.0.1:0", "0.0.0.0:8080", "[::1]:0"] {
             let addr = addr.parse().unwrap();
-            assert_eq!(
-                net.listen_tcp(addr, false, false, false).await.unwrap_err(),
-                NetworkError::PermissionDenied
-            );
-            assert_eq!(
-                net.bind_tcp(addr, false, false, false).await.unwrap_err(),
-                NetworkError::PermissionDenied
-            );
-            assert_eq!(
-                net.bind_udp(addr, false, false).await.unwrap_err(),
-                NetworkError::PermissionDenied
-            );
+            assert_eq!(net.listen_tcp(addr, false, false, false).await.unwrap_err(), NetworkError::PermissionDenied);
+            assert_eq!(net.bind_tcp(addr, false, false, false).await.unwrap_err(), NetworkError::PermissionDenied);
+            assert_eq!(net.bind_udp(addr, false, false).await.unwrap_err(), NetworkError::PermissionDenied);
         }
-        assert_eq!(
-            net.bind_icmp(Ipv4Addr::LOCALHOST.into()).await.unwrap_err(),
-            NetworkError::PermissionDenied
-        );
-        assert_eq!(
-            net.bind_raw().await.unwrap_err(),
-            NetworkError::PermissionDenied
-        );
+        assert_eq!(net.bind_icmp(Ipv4Addr::LOCALHOST.into()).await.unwrap_err(), NetworkError::PermissionDenied);
+        assert_eq!(net.bind_raw().await.unwrap_err(), NetworkError::PermissionDenied);
     }
 
     #[tokio::test]
     async fn the_door_is_on_this_machine_and_the_secret_is_shown_nowhere() {
-        for bad in [
-            "192.0.2.1:80",
-            "0.0.0.0:80",
-            "127.0.0.1:0",
-            "[2001:db8::1]:80",
-        ] {
-            assert_eq!(
-                ViaNetworking::new(bad.parse().unwrap(), None).unwrap_err(),
-                NetworkError::InvalidInput,
-                "{bad}"
-            );
+        for bad in ["192.0.2.1:80", "0.0.0.0:80", "127.0.0.1:0", "[2001:db8::1]:80"] {
+            assert_eq!(ViaNetworking::new(bad.parse().unwrap(), None).unwrap_err(), NetworkError::InvalidInput, "{bad}");
         }
         assert!(ViaNetworking::new("[::1]:80".parse().unwrap(), None).is_ok());
         for bad in ["", "a\r\nX: y", "a\n", "ä", "a\0"] {
@@ -803,11 +686,6 @@ mod tests {
         let net = via("127.0.0.1:9".parse().unwrap());
         assert!(!format!("{net:?}").contains("run-secret"));
         assert!(net.greeting("a:1").contains("run-secret"));
-        assert!(
-            !ViaNetworking::new("127.0.0.1:9".parse().unwrap(), None)
-                .unwrap()
-                .greeting("a:1")
-                .contains("Proxy")
-        );
+        assert!(!ViaNetworking::new("127.0.0.1:9".parse().unwrap(), None).unwrap().greeting("a:1").contains("Proxy"));
     }
 }

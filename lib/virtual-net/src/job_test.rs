@@ -125,6 +125,7 @@ async fn a_watched_socket_says_what_it_is_ready_for() {
     assert_eq!(near.readiness(), None);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_port_belongs_to_one_guest_until_it_ends() {
     let folder = Folder::new("port");
@@ -155,6 +156,7 @@ async fn a_port_belongs_to_one_guest_until_it_ends() {
     assert_eq!(one.bind(at("192.0.2.1:80")).unwrap_err(), NetworkError::AddressNotAvailable);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_leads_to_a_server_of_another_folder_and_nobody_takes_its_port() {
     let (job, service) = (Folder::new("job"), Folder::new("service"));
@@ -168,6 +170,7 @@ async fn a_link_leads_to_a_server_of_another_folder_and_nobody_takes_its_port() 
     assert_eq!(guest.connect(at("127.0.0.1:5432")).unwrap_err(), NetworkError::ConnectionRefused);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_folder_that_others_see_is_refused() {
     let folder = Folder::new("mode");
