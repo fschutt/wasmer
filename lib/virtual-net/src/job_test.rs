@@ -1,4 +1,6 @@
-use std::{os::unix::fs::PermissionsExt, sync::mpsc};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::sync::mpsc;
 
 use super::*;
 use crate::{VirtualConnectedSocketExt, VirtualNetworking, VirtualTcpListenerExt, via::ViaNetworking};
@@ -9,6 +11,7 @@ impl Folder {
     fn new(name: &str) -> Folder {
         let path = std::env::temp_dir().join(format!("vn-job-{name}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         Folder(path.canonicalize().unwrap())
     }
@@ -222,6 +225,11 @@ async fn the_loopback_stays_in_the_job_and_names_go_to_the_door() {
     let name = client.resolve("postgres", None, None).await.unwrap()[0];
     client.connect_tcp(any, SocketAddr::new(name, 5432)).await.unwrap();
     assert!(told.recv().unwrap().starts_with("CONNECT postgres:5432 "));
+    // without a door the loopback is all there is
+    let alone = ViaNetworking::of_job(folder.guest()).unwrap();
+    assert_eq!(alone.connect_tcp(any, SocketAddr::new(name, 5432)).await.unwrap_err(), NetworkError::ConnectionRefused);
+    assert_eq!(alone.connect_tcp(any, door_at).await.unwrap_err(), NetworkError::ConnectionRefused);
+    alone.bind_tcp(at("127.0.0.1:0"), false, false, false).await.unwrap();
     let bound = client.bind_tcp(at("127.0.0.1:0"), false, false, false).await.unwrap();
     assert_ne!(bound.addr_local().unwrap().port(), 0);
 }

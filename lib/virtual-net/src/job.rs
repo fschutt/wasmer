@@ -15,10 +15,6 @@ use std::{
     io::{self, Read, Write},
     mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{FileTypeExt, MetadataExt},
-    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,16 +25,33 @@ use std::{
 };
 
 use bytes::{Buf, BytesMut};
-use mio::net::{UnixListener, UnixStream};
 use virtual_mio::{
     HandlerGuardState, InterestGuard, InterestHandler, InterestType, Selector, state_as_waker_map,
 };
 
 use crate::{
     NetworkError, Readiness, Result, SocketStatus, VirtualConnectedSocket, VirtualIoSource, VirtualSocket,
-    VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket, host::{poll_now, ready_with},
-    io_err_into_net_error,
+    VirtualTcpBoundSocket, VirtualTcpListener, VirtualTcpSocket, io_err_into_net_error,
 };
+
+#[cfg_attr(unix, path = "job/sys_unix.rs")]
+#[cfg_attr(windows, path = "job/sys_windows.rs")]
+mod sys;
+
+use sys::{Listener, Stream};
+
+/// Whether a stream takes bytes.
+// each system tells some of these
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Now {
+    Writable,
+    Full,
+    Closed,
+    /// The system does not say it: the last event holds until a write says
+    /// otherwise.
+    AsToldLast,
+}
 
 /// The longest path of a folder: a Unix socket has a name of 104 bytes on a Mac and of 108 on Linux, and `/65535.6` is behind it.
 const LONGEST_FOLDER: usize = 94;
@@ -69,12 +82,10 @@ impl JobLoopback {
     pub fn new(folder: &Path) -> io::Result<JobLoopback> {
         let wrong = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {why}", folder.display()));
         let meta = fs::symlink_metadata(folder)?;
-        // SAFETY: geteuid only reads the user of this process.
-        let me = unsafe { libc::geteuid() };
         if !folder.is_absolute() || !meta.is_dir() {
             return Err(wrong("it is no folder with its whole path"));
         }
-        if meta.uid() != me || meta.mode() & 0o077 != 0 {
+        if !sys::is_private(folder, &meta) {
             return Err(wrong("another user may look into it"));
         }
         if folder.as_os_str().len() > LONGEST_FOLDER {
@@ -175,10 +186,10 @@ fn unix_socket() -> io::Result<socket2::Socket> {
     Ok(socket)
 }
 
-fn connect_at(path: &Path) -> io::Result<UnixStream> {
+fn connect_at(path: &Path) -> io::Result<Stream> {
     let socket = unix_socket()?;
     socket.connect(&socket2::SockAddr::unix(path)?)?;
-    Ok(UnixStream::from_std(socket.into()))
+    Ok(sys::stream(socket))
 }
 
 /// The place of a socket in the folder, held by a lock on a file beside it for as long as its owner lives.
@@ -218,7 +229,7 @@ impl Kept {
         }
         // a link here leads to a server of another folder, and that port is taken
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_socket() => fs::remove_file(&path)?,
+            Ok(meta) if sys::is_socket(&meta) => fs::remove_file(&path)?,
             Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
             Err(_) => {}
         }
@@ -253,7 +264,7 @@ impl VirtualTcpBoundSocket for JobBound {
         let (socket, kept) = self.socket.take().ok_or(NetworkError::InvalidFd)?;
         socket.listen(BACKLOG).map_err(io_err_into_net_error)?;
         Ok(Box::new(JobListener {
-            listener: UnixListener::from_std(socket.into()),
+            listener: sys::listener(socket),
             _kept: kept,
             addr: self.addr,
             loopback: self.loopback.clone(),
@@ -286,7 +297,7 @@ impl VirtualTcpBoundSocket for JobBound {
 /// A port that listens.
 #[derive(Debug)]
 pub struct JobListener {
-    listener: UnixListener,
+    listener: Listener,
     _kept: Kept,
     addr: SocketAddr,
     loopback: JobLoopback,
@@ -325,8 +336,8 @@ fn watch(
 
 impl JobListener {
     fn take(&mut self) -> Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
-        match self.listener.accept() {
-            Ok((stream, _)) => {
+        match sys::accept(&self.listener) {
+            Ok(stream) => {
                 let peer = SocketAddr::new(local(self.addr.ip()), self.loopback.free_port());
                 let own = SocketAddr::new(local(self.addr.ip()), self.addr.port());
                 Ok((Box::new(JobStream::new(self.loopback.0.selector.clone(), stream, own, peer)), peer))
@@ -386,7 +397,7 @@ impl VirtualTcpListener for JobListener {
 
 impl VirtualIoSource for JobListener {
     fn readiness(&mut self) -> Option<Readiness> {
-        ready_with(&self.guard, self.listener.as_raw_fd(), !self.waiting.is_empty())
+        sys::readiness(&self.guard, &self.listener, !self.waiting.is_empty())
     }
 
     fn remove_handler(&mut self) {
@@ -405,7 +416,7 @@ impl VirtualIoSource for JobListener {
 /// A connection between two guests of the job.
 #[derive(Debug)]
 pub struct JobStream {
-    stream: UnixStream,
+    stream: Stream,
     own: SocketAddr,
     peer: SocketAddr,
     selector: Arc<Selector>,
@@ -427,7 +438,7 @@ struct Settings {
 }
 
 impl JobStream {
-    fn new(selector: Arc<Selector>, stream: UnixStream, own: SocketAddr, peer: SocketAddr) -> JobStream {
+    fn new(selector: Arc<Selector>, stream: Stream, own: SocketAddr, peer: SocketAddr) -> JobStream {
         let said = Settings { ttl: 64, nodelay: false, keepalive: false, dontroute: false, linger: None, sizes: (212_992, 212_992) };
         JobStream { stream, own, peer, selector, guard: HandlerGuardState::None, read: BytesMut::new(), said }
     }
@@ -568,7 +579,7 @@ impl VirtualSocket for JobStream {
 
 impl VirtualIoSource for JobStream {
     fn readiness(&mut self) -> Option<Readiness> {
-        ready_with(&self.guard, self.stream.as_raw_fd(), !self.read.is_empty())
+        sys::readiness(&self.guard, &self.stream, !self.read.is_empty())
     }
 
     fn remove_handler(&mut self) {
@@ -596,16 +607,19 @@ impl VirtualIoSource for JobStream {
 
     fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize>> {
         let map = state_as_waker_map(&mut self.guard, &self.selector, &mut self.stream).map_err(io_err_into_net_error)?;
-        map.pop(InterestType::Writable);
+        if cfg!(unix) {
+            map.pop(InterestType::Writable);
+        }
         map.add(InterestType::Writable, cx.waker());
         map.add(InterestType::Closed, cx.waker());
         if map.has_interest(InterestType::Closed) {
             return Poll::Ready(Ok(0));
         }
-        match poll_now(self.stream.as_raw_fd(), libc::POLLOUT | libc::POLLHUP) {
-            Some(now) if now & libc::POLLHUP != 0 => Poll::Ready(Ok(0)),
-            Some(now) if now & libc::POLLOUT != 0 => Poll::Ready(Ok(PIECE)),
-            _ => Poll::Pending,
+        match sys::now(&self.stream) {
+            Now::Closed => Poll::Ready(Ok(0)),
+            Now::Writable => Poll::Ready(Ok(PIECE)),
+            Now::AsToldLast if map.has_interest(InterestType::Writable) => Poll::Ready(Ok(PIECE)),
+            Now::Full | Now::AsToldLast => Poll::Pending,
         }
     }
 }

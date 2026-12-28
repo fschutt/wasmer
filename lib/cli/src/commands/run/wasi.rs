@@ -66,7 +66,6 @@ use super::{
 };
 
 /// Ends the guest when the folder of its job is gone: a server would wait for ever for a job that was killed.
-#[cfg(unix)]
 fn ends_with(folder: PathBuf) -> Result<()> {
     let watch = move || {
         while folder.is_dir() {
@@ -75,7 +74,10 @@ fn ends_with(folder: PathBuf) -> Result<()> {
         eprintln!("--net-loopback: the folder of the job is gone, so the guest ends");
         std::process::exit(1);
     };
-    std::thread::Builder::new().name("job-loopback".to_string()).spawn(watch).context("--net-loopback")?;
+    std::thread::Builder::new()
+        .name("job-loopback".to_string())
+        .spawn(watch)
+        .context("--net-loopback")?;
     Ok(())
 }
 
@@ -93,19 +95,19 @@ fn network_via(door: std::net::SocketAddr, job: Option<&Path>) -> Result<via::Vi
                 })?,
         ),
     };
-    let network = via::ViaNetworking::new(door, auth)
-        .with_context(|| format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)"))?;
+    let network = via::ViaNetworking::new(door, auth).with_context(|| {
+        format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)")
+    })?;
     let Some(folder) = job else {
         return Ok(network);
     };
-    #[cfg(unix)]
+    Ok(network.with_job(loopback_of(folder)?))
+}
+
+/// The loopback of `--net-loopback`. The guest ends with its folder.
+fn loopback_of(folder: &Path) -> Result<virtual_net::job::JobLoopback> {
     ends_with(folder.to_path_buf())?;
-    #[cfg(unix)]
-    return Ok(network.with_job(
-        virtual_net::job::JobLoopback::new(folder).context("--net-loopback")?,
-    ));
-    #[cfg(not(unix))]
-    bail!("--net-loopback={}: this system has no Unix sockets", folder.display());
+    virtual_net::job::JobLoopback::new(folder).context("--net-loopback")
 }
 
 #[derive(Debug, Parser, Clone, Default)]
@@ -231,13 +233,8 @@ pub struct Wasi {
     /// socket in it, and 127.0.0.1 and [::1] of the others lead there.
     ///
     /// The folder is there already, belongs to this user and is closed for every other one (mode 0700). Nothing of it is a
-    /// port of the machine. When it is removed the guest ends.
-    #[clap(
-        long = "net-loopback",
-        name = "FOLDER",
-        require_equals = true,
-        requires = "IP:PORT"
-    )]
+    /// port of the machine. When it is removed the guest ends. Without `--net-via` the guest reaches nothing else.
+    #[clap(long = "net-loopback", name = "FOLDER", require_equals = true)]
     pub net_loopback: Option<PathBuf>,
 
     /// Disables the TTY bridge
@@ -755,6 +752,10 @@ impl Wasi {
 
         if let Some(door) = self.net_via {
             rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?);
+        } else if let Some(folder) = &self.net_loopback {
+            rt.set_networking_implementation(
+                via::ViaNetworking::of_job(loopback_of(folder)?).context("--net-loopback")?,
+            );
         } else if has_networking {
             rt.set_networking_implementation(network);
         } else {
