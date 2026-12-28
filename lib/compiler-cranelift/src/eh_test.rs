@@ -1,20 +1,22 @@
 use super::*;
+use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{
-    AbiParam, Function, InstBuilder, Signature, UserFuncName, types::I64,
-};
+use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, Signature, UserFuncName, types::I64};
 use cranelift_codegen::isa::unwind::{UnwindInfo, UnwindInfoKind};
 use cranelift_codegen::isa::{self, CallConv};
-use cranelift_codegen::{Context, settings};
+use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use target_lexicon::triple;
 
 /// The encoding of a function that keeps `kept` values over a call, or makes
 /// no call at all.
 fn encoding(kept: Option<usize>) -> u32 {
+    let mut flags = settings::builder();
+    // as the compiler has it for macOS: registers are saved in pairs
+    flags.enable("enable_compact_unwind_abi").unwrap();
     let isa = isa::lookup(triple!("aarch64-apple-darwin"))
         .unwrap()
-        .finish(settings::Flags::new(settings::builder()))
+        .finish(settings::Flags::new(flags))
         .unwrap();
     let mut signature = Signature::new(CallConv::AppleAarch64);
     signature.params.push(AbiParam::new(I64));
@@ -76,8 +78,6 @@ fn the_saved_registers_are_in_the_encoding() {
     );
     assert_eq!(
         encoding(Some(4)),
-        UNWIND_ARM64_MODE_FRAME
-            | UNWIND_ARM64_FRAME_X19_X20_PAIR
-            | UNWIND_ARM64_FRAME_X21_X22_PAIR
+        UNWIND_ARM64_MODE_FRAME | UNWIND_ARM64_FRAME_X19_X20_PAIR | UNWIND_ARM64_FRAME_X21_X22_PAIR
     );
 }
