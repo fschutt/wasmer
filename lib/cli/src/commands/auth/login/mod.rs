@@ -12,6 +12,18 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{path::PathBuf, time::Duration};
 use wasmer_backend_api::{WasmerClient, types::Nonce};
 
+#[cfg(not(target_os = "windows"))]
+use opener::open_browser;
+
+/// Starts the default browser in a process of its own.
+#[cfg(target_os = "windows")]
+fn open_browser(url: &str) -> std::io::Result<()> {
+    std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .map(drop)
+}
+
 #[derive(Debug, Clone)]
 enum AuthorizationState {
     TokenSuccess(String),
@@ -105,7 +117,7 @@ impl Login {
             "{}: If browser driven login does not work, manually create a token at https://wasmer.io/settings/access-tokens and log in with `wasmer login <TOKEN>`",
             "NOTE".yellow().bold()
         );
-        opener::open_browser(&auth_url).unwrap_or_else(|_| {
+        open_browser(&auth_url).unwrap_or_else(|_| {
             println!(
                 "⚠️ Failed to open the browser.\n
             Please open the url: {auth_url}",

@@ -6,11 +6,19 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 static DEFAULT_MAN_DIR_PATH: LazyLock<PathBuf> = LazyLock::new(|| {
-    dirs::data_dir()
+    data_dir()
         .unwrap_or_default()
         .join("man")
         .join("man1")
 });
+
+#[cfg(not(target_os = "windows"))]
+use dirs::data_dir;
+
+#[cfg(target_os = "windows")]
+fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+}
 
 #[derive(Debug, Clone, clap::Parser)]
 pub struct CmdGenManPage {

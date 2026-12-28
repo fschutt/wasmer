@@ -235,7 +235,7 @@ impl WasmerConfig {
                 folder
             } else {
                 let home_dir =
-                    dirs::home_dir().ok_or_else(|| "cannot find home directory".to_string())?;
+                    std::env::home_dir().ok_or_else(|| "cannot find home directory".to_string())?;
                 let mut folder = home_dir;
                 folder.push(".wasmer");
                 std::fs::create_dir_all(folder.clone())
