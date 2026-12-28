@@ -17,8 +17,8 @@ use crate::vmcontext::{
     VMBuiltinFunctionsArray, VMCallerCheckedAnyfunc, VMContext, VMFunctionContext,
     VMFunctionImport, VMFunctionKind, VMGlobalDefinition, VMGlobalImport, VMMemoryDefinition,
     VMMemoryImport, VMSharedTagIndex, VMSignatureHash, VMTableDefinition, VMTableImport,
-    VMTrampoline, memory_copy, memory_fill, memory32_atomic_check_notify, memory32_atomic_check32,
-    memory32_atomic_check64,
+    VMTrampoline, guard_len, memory_copy, memory_fill, memory32_atomic_check_notify,
+    memory32_atomic_check32, memory32_atomic_check64,
 };
 use crate::{FunctionBodyPtr, MaybeInstanceOwned, TrapHandlerFn, VMTag, wasmer_call_trampoline};
 use crate::{VMConfig, VMFuncRef, VMFunction, VMGlobal, VMMemory, VMTable};
@@ -843,7 +843,9 @@ impl Instance {
         {
             return Err(Trap::lib(TrapCode::HeapAccessOutOfBounds));
         }
-        let src_slice = &data[src as usize..(src + len) as usize];
+        let len = guard_len(src as usize, len as usize, data.len());
+        let len = guard_len(dst as usize, len, current_length);
+        let src_slice = &data[src as usize..src as usize + len];
         unsafe { memory.initialize_with_data(dst as usize, src_slice) }
     }
 

@@ -339,15 +339,31 @@ pub(crate) unsafe fn memory_copy(
 
         let dst = usize::try_from(dst).unwrap();
         let src = usize::try_from(src).unwrap();
+        let len = guard_len(src, len as usize, src_mem.current_length);
+        let len = guard_len(dst, len, dst_mem.current_length);
 
         // Bounds and casts are checked above, by this point we know that
         // everything is safe.
         let dst = dst_mem.base.add(dst);
         let src = src_mem.base.add(src);
-        ptr::copy(src, dst, len as usize);
+        ptr::copy(src, dst, len);
 
         Ok(())
     }
+}
+
+/// The length of a bulk operation that was found in bounds, again as a value: `len` when
+/// `start + len` is within `bound`, else 0.
+///
+/// The bounds checks are branches, and a processor that mispredicts one runs the operation for a
+/// moment with the length of the guest (Spectre v1, RUSTSEC-2026-0639). Here the length depends on
+/// the check as data. `black_box` keeps the compiler from using what the branch has shown.
+#[inline(always)]
+pub(crate) fn guard_len(start: usize, len: usize, bound: usize) -> usize {
+    let (start, bound) = std::hint::black_box((start, bound));
+    let (end, wrapped) = start.overflowing_add(len);
+    let within = usize::from(end <= bound) & usize::from(!wrapped);
+    len & std::hint::black_box(within).wrapping_neg()
 }
 
 /// Perform the `memory.fill` operation for the memory in an unsynchronized,
@@ -374,13 +390,14 @@ pub(crate) unsafe fn memory_fill(
             return Err(Trap::lib(TrapCode::HeapAccessOutOfBounds));
         }
 
-        let dst = isize::try_from(dst).unwrap();
+        let dst = usize::try_from(dst).unwrap();
+        let len = guard_len(dst, len as usize, mem.current_length);
         let val = val as u8;
 
         // Bounds and casts are checked above, by this point we know that
         // everything is safe.
-        let dst = mem.base.offset(dst);
-        ptr::write_bytes(dst, val, len as usize);
+        let dst = mem.base.add(dst);
+        ptr::write_bytes(dst, val, len);
 
         Ok(())
     }
@@ -910,3 +927,7 @@ mod test_vmmemory_definition {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "guard_len_test.rs"]
+mod guard_len_test;
