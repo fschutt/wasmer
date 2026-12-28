@@ -160,7 +160,9 @@ termios.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
-  "Win32_System_SystemInformation",
+  "Win32_Foundation",
+  "Win32_System_Performance",
+  "Win32_System_Threading",
 ] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
