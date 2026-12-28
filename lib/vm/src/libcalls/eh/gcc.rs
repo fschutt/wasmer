@@ -37,23 +37,17 @@
 use std::ffi::c_void;
 
 use libunwind::{self as uw};
-use wasmer_types::TagIndex;
 
 use crate::{InternalStoreHandle, StoreHandle, StoreObjects, VMContext, VMExceptionRef};
 
 use super::dwarf::eh::{self, EHAction, EHContext};
+use super::{CurrentFrameInfo, matching_tag};
 
 // In case where multiple copies of std exist in a single process,
 // we use address of this static variable to distinguish an exception raised by
 // this copy and some other copy (which needs to be treated as foreign exception).
 static CANARY: u8 = 0;
 const WASMER_EXCEPTION_CLASS: uw::_Unwind_Exception_Class = u64::from_ne_bytes(*b"WMERWASM");
-
-const CATCH_ALL_TAG_VALUE: i32 = i32::MAX;
-// This constant is not reflected in the generated code, but the switch block
-// has a default action of rethrowing the exception, which this value should
-// trigger.
-const NO_MATCH_FOUND_TAG_VALUE: i32 = i32::MAX - 1;
 
 #[repr(C)]
 pub struct UwExceptionWrapper {
@@ -63,12 +57,6 @@ pub struct UwExceptionWrapper {
 
     // First stage -> second stage communication
     pub current_frame_info: Option<Box<CurrentFrameInfo>>,
-}
-
-#[repr(C)]
-pub struct CurrentFrameInfo {
-    pub catch_tags: Vec<u32>,
-    pub has_catch_all: bool,
 }
 
 impl UwExceptionWrapper {
@@ -214,30 +202,7 @@ pub unsafe extern "C" fn wasmer_eh_personality2(
             unreachable!("wasmer_eh_personality2 called without current_frame_info");
         };
 
-        log!(
-            "[wasmer][eh] stage2 catch_tags={:?} has_catch_all={}",
-            current_frame_info.catch_tags,
-            current_frame_info.has_catch_all
-        );
-
-        let instance = (*vmctx).instance();
-        let exn = super::exn_obj_from_exnref(vmctx, (*exception_object).exnref);
-
-        for tag in current_frame_info.catch_tags {
-            log!("[wasmer][eh] stage2 checking tag {}", tag);
-            let unique_tag = instance.shared_tag_ptr(TagIndex::from_u32(tag)).index();
-            if unique_tag == (*exn).tag_index() {
-                return tag as i32;
-            }
-        }
-
-        if current_frame_info.has_catch_all {
-            log!("[wasmer][eh] stage2 falling back to catch-all");
-            CATCH_ALL_TAG_VALUE
-        } else {
-            log!("[wasmer][eh] stage2 found no match");
-            NO_MATCH_FOUND_TAG_VALUE
-        }
+        matching_tag(vmctx, (*exception_object).exnref, current_frame_info)
     }
 }
 

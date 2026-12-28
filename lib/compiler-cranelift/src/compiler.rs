@@ -130,6 +130,16 @@ impl CraneliftCompiler {
         #[cfg(feature = "unwind")]
         let pointer_bytes = frontend_config.pointer_bytes();
         #[cfg(feature = "unwind")]
+        // The table goes behind the unwind record of its function there.
+        let table_in_unwind_info = matches!(
+            target.triple(),
+            target_lexicon::Triple {
+                operating_system: target_lexicon::OperatingSystem::Windows,
+                architecture: target_lexicon::Architecture::X86_64,
+                ..
+            }
+        );
+        #[cfg(feature = "unwind")]
         let emit_macho_compact_unwind = matches!(
             target.triple(),
             target_lexicon::Triple {
@@ -313,7 +323,8 @@ impl CraneliftCompiler {
                 .collect::<Vec<_>>();
 
             #[cfg(feature = "unwind")]
-            let emit_lsda = dwarf_frametable.is_some() || emit_macho_compact_unwind;
+            let emit_lsda =
+                dwarf_frametable.is_some() || emit_macho_compact_unwind || table_in_unwind_info;
 
             #[cfg(feature = "unwind")]
             let compact_unwind_encoding = if emit_macho_compact_unwind {
@@ -343,7 +354,7 @@ impl CraneliftCompiler {
                     result.buffer.call_sites(),
                     result.buffer.data().len(),
                     pointer_bytes,
-                    self.config.experimental_artifact,
+                    self.config.experimental_artifact || table_in_unwind_info,
                 )
             } else {
                 None
@@ -377,7 +388,7 @@ impl CraneliftCompiler {
                     }
                 }
                 #[cfg(feature = "unwind")]
-                other => (other.maybe_into_to_windows_unwind(), None),
+                other => (other.into_windows_unwind(function_lsda.as_ref()), None),
 
                 // This is a bit hacky, but necessary since gimli is not
                 // available when the "unwind" feature is disabled.

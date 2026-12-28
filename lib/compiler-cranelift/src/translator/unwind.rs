@@ -2,6 +2,8 @@
 //! module.
 
 #[cfg(feature = "unwind")]
+use crate::eh::{FunctionLsdaData, windows_x64_table};
+#[cfg(feature = "unwind")]
 use cranelift_codegen::isa::unwind::{UnwindInfo, systemv::UnwindInfo as DwarfFDE};
 #[cfg(feature = "unwind")]
 use cranelift_codegen::print_errors::pretty_error;
@@ -27,9 +29,22 @@ impl CraneliftUnwindInfo {
     /// We skip the DWARF as it is not needed for trampolines (which are the
     /// main users of this function)
     pub fn maybe_into_to_windows_unwind(self) -> Option<CompiledFunctionUnwindInfo> {
+        self.into_windows_unwind(
+            #[cfg(feature = "unwind")]
+            None,
+        )
+    }
+
+    /// As [`Self::maybe_into_to_windows_unwind`], with the table of the
+    /// exceptions that the function catches.
+    pub fn into_windows_unwind(
+        self,
+        #[cfg(feature = "unwind")] lsda: Option<&FunctionLsdaData>,
+    ) -> Option<CompiledFunctionUnwindInfo> {
         match self {
             #[cfg(feature = "unwind")]
-            Self::WindowsX64(unwind_info) => {
+            Self::WindowsX64(mut unwind_info) => {
+                unwind_info.extend_from_slice(&windows_x64_table(lsda));
                 Some(CompiledFunctionUnwindInfo::WindowsX64(unwind_info))
             }
             _ => None,

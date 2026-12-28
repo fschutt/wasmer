@@ -106,6 +106,7 @@ impl CodeMemory {
         // or data section are. Copy the functions. Collect the addresses of each and return them.
 
         let mut bytes = 0;
+        let base = self.mmap.as_ptr() as usize;
         let mut buf = self.mmap.as_mut_slice();
         for func in functions {
             let len = round_up(
@@ -116,7 +117,7 @@ impl CodeMemory {
             buf = next_buf;
             bytes += len;
 
-            let vmfunc = Self::copy_function(&mut self.unwind_registry, *func, func_buf);
+            let vmfunc = Self::copy_function(&mut self.unwind_registry, base, *func, func_buf);
             assert!((vmfunc.as_ptr() as usize).is_multiple_of(ARCH_FUNCTION_ALIGNMENT));
             function_result.push(vmfunc);
         }
@@ -191,6 +192,7 @@ impl CodeMemory {
     /// This will also add the function to the current function table.
     fn copy_function<'module, 'memory>(
         registry: &mut UnwindRegistry,
+        base: usize,
         func: &'module impl FunctionBodyLike<'module>,
         buf: &'memory mut [u8],
     ) -> &'memory mut [VMFunctionBody] {
@@ -215,8 +217,10 @@ impl CodeMemory {
         }
 
         if let Some(ref info) = unwind_info {
+            let start = u32::try_from(vmfunc.as_ptr() as usize - base)
+                .expect("the code of a module is smaller than 4 GiB");
             registry
-                .register(vmfunc.as_ptr() as usize, 0, func_len as u32, info)
+                .register(base, start, func_len as u32, info)
                 .expect("failed to register unwind information");
         }
 

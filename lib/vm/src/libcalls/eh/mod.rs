@@ -1,10 +1,15 @@
 // Part of the logic, here, is borrowed as-is from rust's stdlib.
 
 use crate::{InternalStoreHandle, VMContext, VMExceptionObj};
+use wasmer_types::TagIndex;
 
 mod dwarf;
 
 cfg_select! {
+    all(windows, target_arch = "x86_64") => {
+        mod windows;
+        pub use windows::*;
+    }
     any(target_env = "msvc", target_family = "wasm") => {
         /// The implementation of Wasmer's personality function.
         ///
@@ -46,10 +51,7 @@ cfg_select! {
             panic!()
         }
     }
-    any(
-        all(target_family = "windows", target_env = "gnu"),
-        target_family = "unix",
-    ) => {
+    target_family = "unix" => {
         // gcc-like eh-personality mechanisms.
         mod gcc;
         pub use gcc::*;
@@ -62,6 +64,45 @@ cfg_select! {
         // - os=hermit
         // - nvptx64-nvidia-cuda
         // - arch=avr
+    }
+}
+
+const CATCH_ALL_TAG_VALUE: i32 = i32::MAX;
+// This constant is not reflected in the generated code, but the switch block
+// has a default action of rethrowing the exception, which this value should
+// trigger.
+const NO_MATCH_FOUND_TAG_VALUE: i32 = i32::MAX - 1;
+
+/// What the first stage tells the second one of the frame that catches.
+#[repr(C)]
+pub struct CurrentFrameInfo {
+    pub catch_tags: Vec<u32>,
+    pub has_catch_all: bool,
+}
+
+/// The local tag of `frame` that the exception has.
+///
+/// # Safety
+///
+/// `vmctx` is the context of the frame, and `exnref` lives in its store.
+#[cfg_attr(any(target_env = "msvc", target_family = "wasm"), allow(dead_code))]
+unsafe fn matching_tag(vmctx: *mut VMContext, exnref: u32, frame: CurrentFrameInfo) -> i32 {
+    unsafe {
+        let instance = (*vmctx).instance();
+        let exn = exn_obj_from_exnref(vmctx, exnref);
+
+        for tag in frame.catch_tags {
+            let unique_tag = instance.shared_tag_ptr(TagIndex::from_u32(tag)).index();
+            if unique_tag == (*exn).tag_index() {
+                return tag as i32;
+            }
+        }
+
+        if frame.has_catch_all {
+            CATCH_ALL_TAG_VALUE
+        } else {
+            NO_MATCH_FOUND_TAG_VALUE
+        }
     }
 }
 

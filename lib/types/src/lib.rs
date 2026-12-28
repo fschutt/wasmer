@@ -84,7 +84,7 @@ pub use crate::unwind::{
     UNWIND_FRAME_MAX_PAYLOAD, UNWIND_FRAME_PAYLOAD_OFFSET, UNWIND_FRAME_PAYLOAD_SIZE_OFFSET,
     UNWIND_FRAME_SITE_OFFSET, UNWIND_STATE_NORMAL, UNWIND_STATE_REWINDING, UNWIND_STATE_UNWINDING,
     UNWIND_STATE_WORD_OFFSET, UnwindError, UnwindException, UnwindFrame, UnwindImport,
-    UnwindPhase, UnwindSnapshot, module_unwinds_through, resolve_unwind_imports,
+    UNWIND_TABLE_MARK, UnwindPhase, UnwindSnapshot, module_unwinds_through, resolve_unwind_imports,
     unwind_frame_ident,
 };
 pub use crate::utils::is_wasm;

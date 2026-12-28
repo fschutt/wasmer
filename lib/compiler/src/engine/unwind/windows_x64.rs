@@ -10,7 +10,8 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 
 /// Represents a registry of function unwind information for Windows x64 ABI.
 pub struct UnwindRegistry {
-    // A hashmap mapping the baseaddress with the registered runtime functions
+    // The functions of each block of code, by the address of the block. They are in
+    // the order of their addresses, as Windows wants them.
     functions: HashMap<usize, Vec<IMAGE_RUNTIME_FUNCTION_ENTRY>>,
     published: bool,
 }

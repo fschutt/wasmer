@@ -81,3 +81,25 @@ fn the_saved_registers_are_in_the_encoding() {
         UNWIND_ARM64_MODE_FRAME | UNWIND_ARM64_FRAME_X19_X20_PAIR | UNWIND_ARM64_FRAME_X21_X22_PAIR
     );
 }
+
+#[test]
+fn a_table_for_windows_points_at_its_tags_itself() {
+    let lsda = FunctionLsdaData {
+        bytes: vec![9, 0, 0, 0, 0, 0, 0, 0, 0],
+        relocations: vec![
+            TagRelocation { offset: 1, tag: 7 },
+            TagRelocation { offset: 5, tag: 300 },
+        ],
+    };
+    let bytes = windows_x64_table(Some(&lsda));
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    assert_eq!((word(0), word(4) as usize), (wasmer_types::UNWIND_TABLE_MARK, bytes.len() - 8));
+    let table = 8;
+    for reloc in &lsda.relocations {
+        let entry = table + reloc.offset as usize;
+        assert_eq!(word(entry + word(entry) as usize), reloc.tag);
+    }
+
+    let none = windows_x64_table(None);
+    assert_eq!((none.len(), &none[4..]), (8, &[0; 4][..]));
+}

@@ -349,3 +349,7 @@ impl UnwindSnapshot {
 #[cfg(test)]
 #[path = "unwind_test.rs"]
 mod tests;
+
+/// Stands behind the record that 64-bit Windows wants of every function, in
+/// front of the length and the bytes of the function's table of exceptions.
+pub const UNWIND_TABLE_MARK: u32 = u32::from_le_bytes(*b"wmEH");

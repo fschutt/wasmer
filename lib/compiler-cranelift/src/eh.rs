@@ -230,6 +230,28 @@ pub fn build_function_lsda<'a>(
     })
 }
 
+/// What stands behind the record that 64-bit Windows wants of every function:
+/// the mark, the length of the table of exceptions and the table, which was
+/// built with a type table relative to itself. The tags follow the table, so
+/// nothing is left to relocate.
+pub fn windows_x64_table(lsda: Option<&FunctionLsdaData>) -> Vec<u8> {
+    let mut table = Vec::new();
+    if let Some(lsda) = lsda {
+        table.extend_from_slice(&lsda.bytes);
+        for reloc in &lsda.relocations {
+            let entry = reloc.offset as usize;
+            let distance = u32::try_from(table.len() - entry).expect("a table of less than 4 GiB");
+            table[entry..entry + 4].copy_from_slice(&distance.to_le_bytes());
+            table.extend_from_slice(&reloc.tag.to_le_bytes());
+        }
+    }
+    let length = u32::try_from(table.len()).expect("a table of less than 4 GiB");
+    let mut bytes = wasmer_types::UNWIND_TABLE_MARK.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&length.to_le_bytes());
+    bytes.append(&mut table);
+    bytes
+}
+
 /// Build the global tag section and a tag->offset map.
 pub fn build_tag_section(
     lsda_data: &[Option<FunctionLsdaData>],
