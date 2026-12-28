@@ -32,5 +32,5 @@ fn a_function_that_keeps_many_values_is_compiled() {
 fn more_values_than_cranelift_can_count_are_an_error() {
     let error =
         compile(4300).expect_err("8.6 million places are more than the 2^23 that are allowed");
-    assert!(error.contains("mplementation limit"), "{error}");
+    assert!(error.contains("ImplLimitExceeded"), "{error}");
 }
