@@ -69,6 +69,7 @@ members = [
   "tests/lib/compiler-test-derive",
   "tests/lib/wast",
 ]
+exclude = ["patched/cranelift-codegen"]
 resolver = "2"
 
 [workspace.package]
@@ -616,3 +617,9 @@ required-features = ["cranelift"]
 name = "throw-exception"
 path = "examples/throw_exception.rs"
 required-features = ["llvm"]
+
+# The published cranelift-codegen 0.137.4 (crates.io, sha256
+# 3debb84e4a6d8799134b546cf2f6d7e23dad13e87cd590a8bd583c59bab9677f) with the
+# commits that follow it in this folder on top.
+[patch.crates-io]
+cranelift-codegen = { path = "patched/cranelift-codegen" }
