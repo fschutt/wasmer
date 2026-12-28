@@ -304,7 +304,10 @@ fn a_path_that_ends_with_no_name_gets_the_answer_of_the_kernel() {
     let mut tried = 0;
     for call in CALLS {
         for path in PATHS {
-            let (ours, theirs) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            // not in /tmp: where that is a file system of its own, the
+            // kernel answers for `/` that it is another device
+            let folder = || tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+            let (ours, theirs) = (folder(), folder());
             tree(ours.path());
             tree(theirs.path());
             let want = kernel(theirs.path(), call, path);
