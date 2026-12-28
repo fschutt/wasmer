@@ -11,10 +11,10 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use target_lexicon::triple;
 
-/// The encoding of a function that keeps `kept` whole numbers and as many
-/// floating point numbers as `floats` over a call, or makes no call at all.
-/// With it the pairs of registers that its machine code really saves, as bits
-/// of the encoding.
+/// The encoding of a function that keeps `kept` whole numbers over a call and
+/// then holds `floats` floating point numbers at the same time, or makes no
+/// call at all. With it the pairs of registers that its machine code really
+/// saves, as bits of the encoding.
 fn encoding(kept: Option<usize>, floats: usize) -> (u32, u32) {
     let mut flags = settings::builder();
     // as the compiler has it for macOS: registers are saved in pairs
@@ -39,6 +39,12 @@ fn encoding(kept: Option<usize>, floats: usize) -> (u32, u32) {
             let values: Vec<_> = (0..kept)
                 .map(|value| builder.ins().imul_imm(param, value as i64 + 3))
                 .collect();
+            let signature = builder.import_signature(signature);
+            let call = builder.ins().call_indirect(signature, param, &[param]);
+            let mut sum = builder.inst_results(call)[0];
+            for value in values {
+                sum = builder.ins().iadd(sum, value);
+            }
             let number = builder.ins().fcvt_from_sint(F64, param);
             let float_values: Vec<_> = (0..floats)
                 .map(|value| {
@@ -46,12 +52,6 @@ fn encoding(kept: Option<usize>, floats: usize) -> (u32, u32) {
                     builder.ins().fmul(number, factor)
                 })
                 .collect();
-            let signature = builder.import_signature(signature);
-            let call = builder.ins().call_indirect(signature, param, &[param]);
-            let mut sum = builder.inst_results(call)[0];
-            for value in values {
-                sum = builder.ins().iadd(sum, value);
-            }
             for value in float_values {
                 let value = builder.ins().fcvt_to_sint_sat(I64, value);
                 sum = builder.ins().iadd(sum, value);
@@ -134,7 +134,7 @@ fn a_function_that_calls_has_a_frame() {
 fn the_saved_registers_are_in_the_encoding() {
     let mut seen = 0;
     for kept in 1..=12 {
-        for floats in [0, 1, 4, 10] {
+        for floats in [0, 1, 26, 40] {
             let (encoding, saved) = encoding(Some(kept), floats);
             assert_eq!(
                 encoding,
