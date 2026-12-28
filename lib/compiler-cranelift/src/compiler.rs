@@ -25,9 +25,12 @@ use crate::{
     unwind_plan::UnwindPlan,
 };
 use cranelift_codegen::{
-    Context, FinalizedMachReloc, FinalizedRelocTarget, MachTrap,
+    Context, MachReloc, MachTrap, RelocTarget,
     ir::{self, ExternalName, UserFuncName},
 };
+
+#[cfg(feature = "unwind")]
+use cranelift_codegen::isa::unwind::{UnwindInfo as ClifUnwindInfo, UnwindInfoKind};
 
 #[cfg(feature = "unwind")]
 use cranelift_codegen::gimli::{
@@ -314,14 +317,22 @@ impl CraneliftCompiler {
 
             #[cfg(feature = "unwind")]
             let compact_unwind_encoding = if emit_macho_compact_unwind {
-                Some(
-                    compact_unwind_encoding_aarch64(&result.buffer.unwind_info).map_err(|error| {
-                        CompileError::Codegen(format!(
-                            "failed to encode aarch64 Mach-O compact unwind for function {}: {error}",
-                            i.index()
-                        ))
-                    })?,
-                )
+                let failed = |error: String| {
+                    CompileError::Codegen(format!(
+                        "failed to encode aarch64 Mach-O compact unwind for function {}: {error}",
+                        i.index()
+                    ))
+                };
+                let Some(ClifUnwindInfo::SystemV(prologue)) = result
+                    .create_unwind_info_of_kind(&*isa, UnwindInfoKind::SystemV)
+                    .map_err(|error| failed(error.to_string()))?
+                else {
+                    return Err(failed("no description of the prologue".to_owned()));
+                };
+                let cie = isa
+                    .create_systemv_cie()
+                    .ok_or_else(|| failed("no common information entry".to_owned()))?;
+                Some(compact_unwind_encoding_aarch64(&prologue, cie).map_err(failed)?)
             } else {
                 None
             };
@@ -821,17 +832,17 @@ impl Compiler for CraneliftCompiler {
 fn mach_reloc_to_reloc(
     module: &ModuleInfo,
     func_index_map: &cranelift_entity::PrimaryMap<ir::UserExternalNameRef, ir::UserExternalName>,
-    reloc: &FinalizedMachReloc,
+    reloc: &MachReloc,
 ) -> Relocation {
-    let FinalizedMachReloc {
+    let MachReloc {
         offset,
         kind,
         addend,
         target,
     } = &reloc;
     let name = match target {
-        FinalizedRelocTarget::ExternalName(external_name) => external_name,
-        FinalizedRelocTarget::Func(_) => {
+        RelocTarget::ExternalName(external_name) => external_name,
+        RelocTarget::Label(_) => {
             unimplemented!("relocations to offset in the same function are not yet supported")
         }
     };

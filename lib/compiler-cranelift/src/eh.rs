@@ -5,8 +5,13 @@
 //! the tables without any runtime changes.
 
 use cranelift_codegen::{
-    ExceptionContextLoc, FinalizedMachCallSite, FinalizedMachExceptionHandler,
-    isa::unwind::UnwindInst,
+    ExceptionContextLoc, MachCallSiteItem, MachExceptionHandler,
+    gimli::{
+        LittleEndian,
+        read::{self, BaseAddresses, CallFrameInstruction, CieOrFde, UnwindSection},
+        write::{Address, CommonInformationEntry, EhFrame, EndianVec, FrameTable},
+    },
+    isa::unwind::systemv,
 };
 use cranelift_entity::EntityRef;
 use itertools::Itertools;
@@ -41,7 +46,7 @@ pub struct FunctionLsdaData {
 /// Build the LSDA for a single function given the finalized Cranelift
 /// call-site metadata.
 pub fn build_function_lsda<'a>(
-    call_sites: impl Iterator<Item = FinalizedMachCallSite<'a>>,
+    call_sites: impl Iterator<Item = MachCallSiteItem<'a>>,
     function_length: usize,
     pointer_bytes: u8,
     pcrel_type_table: bool,
@@ -56,17 +61,17 @@ pub fn build_function_lsda<'a>(
         // we use the latest landing pad.
         for handler in site.exception_handlers {
             match handler {
-                FinalizedMachExceptionHandler::Tag(tag, offset) => {
-                    landing_pad = Some(landing_pad.unwrap_or(*offset));
+                MachExceptionHandler::Tag(tag, offset) => {
+                    landing_pad = Some(landing_pad.unwrap_or(offset.as_offset()));
                     catches.push(ExceptionType::Tag {
                         tag: u32::try_from(tag.index()).expect("tag index fits in u32"),
                     });
                 }
-                FinalizedMachExceptionHandler::Default(offset) => {
-                    landing_pad = Some(landing_pad.unwrap_or(*offset));
+                MachExceptionHandler::Default(offset) => {
+                    landing_pad = Some(landing_pad.unwrap_or(offset.as_offset()));
                     catches.push(ExceptionType::CatchAll);
                 }
-                FinalizedMachExceptionHandler::Context(context) => {
+                MachExceptionHandler::Context(context) => {
                     // Context records are used by Cranelift to thread VMContext
                     // information through the landing pad. We emit the LSDA
                     // regardless of whether we see them; nothing to do here.
@@ -403,7 +408,6 @@ pub fn build_compact_unwind_section(
 const UNWIND_ARM64_MODE_FRAMELESS: u32 = 0x02000000;
 const UNWIND_ARM64_MODE_FRAME: u32 = 0x04000000;
 
-const UNWIND_ARM64_FRAMELESS_STACK_SIZE_SHIFT: u32 = 12;
 const UNWIND_ARM64_FRAME_X19_X20_PAIR: u32 = 0x00000001;
 const UNWIND_ARM64_FRAME_X21_X22_PAIR: u32 = 0x00000002;
 const UNWIND_ARM64_FRAME_X23_X24_PAIR: u32 = 0x00000004;
@@ -414,41 +418,76 @@ const UNWIND_ARM64_FRAME_D10_D11_PAIR: u32 = 0x00000200;
 const UNWIND_ARM64_FRAME_D12_D13_PAIR: u32 = 0x00000400;
 const UNWIND_ARM64_FRAME_D14_D15_PAIR: u32 = 0x00000800;
 
-const STACK_SIZE_UNIT: u32 = 16;
+/// The frame pointer, x29, in DWARF's numbers.
+const DWARF_AARCH64_FP: u16 = 29;
+/// The link register, x30, in DWARF's numbers.
+const DWARF_AARCH64_LR: u16 = 30;
+/// The first vector register, v0, in DWARF's numbers.
+const DWARF_AARCH64_V0: u16 = 64;
 
-pub fn compact_unwind_encoding_aarch64(unwind_info: &[(u32, UnwindInst)]) -> Result<u32, String> {
+/// The compact unwind encoding of one function.
+///
+/// Cranelift hands out the prologue only as DWARF call frame instructions, so
+/// these are read back. They do not say how large a frame without a frame
+/// pointer is, and need not: on aarch64 Cranelift sets up a frame pointer for
+/// every function that takes stack space.
+pub fn compact_unwind_encoding_aarch64(
+    unwind_info: &systemv::UnwindInfo,
+    cie: CommonInformationEntry,
+) -> Result<u32, String> {
+    let mut table = FrameTable::default();
+    let cie = table.add_cie(cie);
+    table.add_fde(cie, unwind_info.to_fde(Address::Constant(0)));
+    let mut written = EhFrame(EndianVec::new(LittleEndian));
+    table
+        .write_eh_frame(&mut written)
+        .map_err(|error| error.to_string())?;
+
     let mut has_frame = false;
-    let mut stack_size = 0u32;
     let mut saved_int = HashSet::new();
     let mut saved_float = HashSet::new();
+    let mut save = |register: u16| match register {
+        DWARF_AARCH64_FP | DWARF_AARCH64_LR => {}
+        DWARF_AARCH64_V0.. => {
+            saved_float.insert(register - DWARF_AARCH64_V0);
+        }
+        _ => {
+            saved_int.insert(register);
+        }
+    };
 
-    for (_, inst) in unwind_info {
-        match inst {
-            UnwindInst::PushFrameRegs { .. } | UnwindInst::DefineNewFrame { .. } => {
-                has_frame = true;
-            }
-            UnwindInst::StackAlloc { size } => {
-                stack_size = stack_size
-                    .checked_add(*size)
-                    .ok_or_else(|| "aarch64 compact-unwind stack size overflow".to_string())?;
-            }
-            UnwindInst::SaveReg { reg, .. } => match reg.class() {
-                regalloc2::RegClass::Int => {
-                    saved_int.insert(reg.hw_enc());
+    let mut section = read::EhFrame::new(written.0.slice(), LittleEndian);
+    section.set_address_size(8);
+    let bases = BaseAddresses::default();
+    let mut entries = section.entries(&bases);
+    while let Some(entry) = entries.next().map_err(|error| error.to_string())? {
+        let CieOrFde::Fde(partial) = entry else {
+            continue;
+        };
+        let fde = partial
+            .parse(read::EhFrame::cie_from_offset)
+            .map_err(|error| error.to_string())?;
+        let mut instructions = fde.instructions(&section, &bases);
+        while let Some(instruction) = instructions.next().map_err(|error| error.to_string())? {
+            match instruction {
+                CallFrameInstruction::DefCfaRegister { register }
+                    if register.0 == DWARF_AARCH64_FP =>
+                {
+                    has_frame = true;
                 }
-                regalloc2::RegClass::Float => {
-                    saved_float.insert(reg.hw_enc());
+                CallFrameInstruction::Offset { register, .. }
+                | CallFrameInstruction::OffsetExtendedSf { register, .. } => save(register.0),
+                // The offset of the frame below the caller's, the place in the
+                // code and the signing state of the return address have no
+                // place in the encoding.
+                CallFrameInstruction::DefCfaOffset { .. }
+                | CallFrameInstruction::AdvanceLoc { .. }
+                | CallFrameInstruction::ValExpression { .. }
+                | CallFrameInstruction::Nop => {}
+                other => {
+                    return Err(format!("aarch64 compact-unwind cannot encode {other:?}"));
                 }
-                regalloc2::RegClass::Vector => {
-                    return Err(
-                        "aarch64 compact-unwind cannot encode vector register saves".to_owned()
-                    );
-                }
-            },
-            UnwindInst::RegStackOffset { .. } => {
-                return Err("aarch64 compact-unwind cannot encode RegStackOffset".to_owned());
             }
-            UnwindInst::Aarch64SetPointerAuth { .. } => {}
         }
     }
 
@@ -456,16 +495,7 @@ pub fn compact_unwind_encoding_aarch64(unwind_info: &[(u32, UnwindInst)]) -> Res
         if !saved_int.is_empty() || !saved_float.is_empty() {
             return Err("aarch64 frameless compact-unwind cannot encode saved registers".into());
         }
-        if !stack_size.is_multiple_of(STACK_SIZE_UNIT) {
-            return Err("aarch64 compact-unwind stack size must be 16-byte aligned".into());
-        }
-        let stack_units = stack_size / STACK_SIZE_UNIT;
-        if stack_units > 0x0fff {
-            return Err("aarch64 compact-unwind stack size is too large".into());
-        }
-        return Ok(
-            UNWIND_ARM64_MODE_FRAMELESS | (stack_units << UNWIND_ARM64_FRAMELESS_STACK_SIZE_SHIFT)
-        );
+        return Ok(UNWIND_ARM64_MODE_FRAMELESS);
     }
 
     let encode_saved_pair = |saved: &mut HashSet<_>, lo, hi, bit, class_name| match (
@@ -668,3 +698,7 @@ fn uleb128_len(value: u64) -> usize {
     let mut cursor = Cursor::new([0u8; 10]);
     leb128::write::unsigned(&mut cursor, value).unwrap()
 }
+
+#[cfg(test)]
+#[path = "eh_test.rs"]
+mod tests;

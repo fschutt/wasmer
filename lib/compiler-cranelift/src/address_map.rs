@@ -17,8 +17,15 @@ pub fn get_function_address_map(
     // tuples.
     let mcr = context.compiled_code().unwrap();
     for &MachSrcLoc { start, end, loc } in mcr.buffer.get_srclocs_sorted() {
+        // The base of the function is applied by the time the code is compiled,
+        // and Cranelift's value for "no location" is not ours.
+        let loc = loc.as_abs();
         instructions.push(InstructionAddressMap {
-            srcloc: SourceLoc::new(loc.bits()),
+            srcloc: if loc.is_default() {
+                SourceLoc::default()
+            } else {
+                SourceLoc::new(loc.bits())
+            },
             code_offset: start as usize,
             code_len: (end - start) as usize,
         });
