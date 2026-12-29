@@ -18,7 +18,7 @@ use virtual_fs::{
     ArcFileSystem, DeviceFile, FileSystem, MountFileSystem, OverlayFileSystem,
     RootFileSystemBuilder,
 };
-use virtual_net::{UnsupportedVirtualNetworking, host::LocalNetworking, ruleset::Ruleset, via};
+use virtual_net::{host::LocalNetworking, ruleset::Ruleset, via};
 use wasmer::{Engine, Function, Instance, Memory32, Memory64, Module, RuntimeError, Store, Value};
 use wasmer_config::package::PackageSource as PackageSpecifier;
 use wasmer_types::ModuleHash;
@@ -74,6 +74,23 @@ fn ends_with(folder: PathBuf) -> Result<()> {
     };
     std::thread::Builder::new().name("job-loopback".to_string()).spawn(watch).context("--net-loopback")?;
     Ok(())
+}
+
+/// The network of `--net-line`. When the line ends the guest ends too: whoever started it is gone.
+#[cfg(unix)]
+fn network_line(handle: std::os::fd::RawFd) -> Result<virtual_net::line::LineNetworking> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    // SAFETY: only reads the flags of a descriptor, and says so when there is none.
+    if handle <= 2 || unsafe { libc::fcntl(handle, libc::F_GETFD) } < 0 {
+        bail!("--net-line={handle}: this program was started without such a handle");
+    }
+    // SAFETY: the descriptor is open, and the option says that it is there for this line and nothing else.
+    let line = unsafe { OwnedFd::from_raw_fd(handle) };
+    virtual_net::line::LineNetworking::new(line, |end| {
+        eprintln!("--net-line: {end}, so the guest ends");
+        std::process::exit(1);
+    })
+    .with_context(|| format!("--net-line={handle}: one end of a pair of joined sockets"))
 }
 
 /// What `--net` opens for the guest. Without the option the guest has no network.
@@ -265,6 +282,20 @@ pub struct Wasi {
         requires = "IP:PORT"
     )]
     pub net_loopback: Option<PathBuf>,
+
+    /// Get every connection of the guest, out and in, from the program that starts this one.
+    ///
+    /// HANDLE is the number of an open handle: one end of a pair of joined stream sockets, whose other end that program
+    /// keeps. It is asked for each connection and each port, and sends finished connections back. So this program opens no
+    /// socket itself. When the other end is closed the guest ends.
+    #[cfg(unix)]
+    #[clap(
+        long = "net-line",
+        name = "HANDLE",
+        require_equals = true,
+        conflicts_with_all = ["networking", "IP:PORT"]
+    )]
+    pub net_line: Option<std::os::fd::RawFd>,
 
     /// Disables the TTY bridge
     #[clap(long = "no-tty")]
@@ -760,13 +791,18 @@ impl Wasi {
         let tokio_task_manager = Arc::new(TokioTaskManager::new(rt_or_handle.into()));
         let mut rt = PluggableRuntime::new(tokio_task_manager.clone());
 
+        #[cfg(unix)]
+        if let Some(handle) = self.net_line {
+            rt.set_networking_implementation(network_line(handle)?);
+        }
         match (self.net_via, &self.networking) {
             (Some(door), _) => rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?),
             (None, Some(Net::Host)) => rt.set_networking_implementation(LocalNetworking::default()),
             (None, Some(Net::Rules(rules))) => {
                 rt.set_networking_implementation(LocalNetworking::with_ruleset(rules.clone()))
             }
-            (None, None) => rt.set_networking_implementation(UnsupportedVirtualNetworking::default()),
+            // `PluggableRuntime::new` has none
+            (None, None) => &mut rt,
         };
 
         #[cfg(feature = "journal")]
@@ -1004,7 +1040,11 @@ mod tests {
             assert!(why.contains("--net=RULES") && why.contains("--net=host"), "{words:?}: {why}");
         }
         assert!(net(&["--net=everything"]).is_err(), "a word that is no rule");
-        assert!(net(&["--net=host", "--net-via=127.0.0.1:9"]).is_err(), "one network, not two");
+        for other in ["--net-via=127.0.0.1:9", "--net-line=3"] {
+            assert!(net(&["--net=host", other]).is_err(), "one network, not two");
+        }
+        assert!(net(&["--net-via=127.0.0.1:9", "--net-line=3"]).is_err());
+        assert!(net(&["--net-line=3"]).is_ok());
     }
 
     #[test]
