@@ -5,16 +5,22 @@
 //! gets the same call on a copy of the same tree: the error and what is left have to be
 //! the same. Each call has a time limit, because `rmdir("folder/.")` once waited for
 //! itself, and then every program that came to that folder waited too.
+//!
+//! The second test is about `..` on the way up: from the root, and from inside a folder of
+//! the host that is mapped into the guest. It ends at `/` of the guest, as `/..` is `/` in
+//! Linux, and never in the folder of the host above the mapped one.
 
-use std::{ffi::CString, fs, path::Path, sync::mpsc, time::Duration};
+use std::{collections::BTreeSet, ffi::CString, fs, path::Path, sync::mpsc, time::Duration};
 
+use virtual_fs::AsyncReadExt;
+use virtual_mio::block_on;
 use wasmer::Module;
 use wasmer_types::ModuleHash;
 use wasmer_wasix::runners::{
     MappedDirectory,
     wasi::{RuntimeOrEngine, WasiRunner},
 };
-use wasmer_wasix::{WasiError, WasiRuntimeError};
+use wasmer_wasix::{Pipe, WasiError, WasiRuntimeError};
 
 const LIMIT: Duration = Duration::from_secs(20);
 
@@ -330,6 +336,247 @@ fn a_path_that_ends_with_no_name_gets_the_answer_of_the_kernel() {
     assert!(
         wrong.is_empty(),
         "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The file that lies in the host folder above every mapped folder. No path of the guest
+/// may lead to it.
+const ABOVE: &str = "lies-above";
+
+/// A guest that opens the folder `from`, and from there makes three calls on `path`: stat,
+/// open and one listing, whose names it writes to stdout, one per line behind an `E`. Then
+/// it tries stat and open on the file `ABOVE` in that same folder, and both have to say
+/// that there is no such file. The code at the end tells which step was wrong: 39 `from`
+/// did not open, 40 stat, 41 not a folder, 42 open, 43 listing, 50 and 51 the file from
+/// above answered to stat or to open.
+fn climbing_program(from: &str, path: &str) -> String {
+    let above = format!("{path}/{ABOVE}");
+    let (from_len, path_len, above_len) = (from.len(), path.len(), above.len());
+    format!(
+        r#"
+        (module
+            (import "wasi_snapshot_preview1" "path_filestat_get"
+                (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "path_open"
+                (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_readdir"
+                (func $readdir (param i32 i32 i32 i64 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "fd_write"
+                (func $write (param i32 i32 i32 i32) (result i32)))
+            (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 16) "E\n")
+            (data (i32.const 1000) "{from}")
+            (data (i32.const 1200) "{path}")
+            (data (i32.const 1400) "{above}")
+            (func $put (param $at i32) (param $len i32)
+                (i32.store (i32.const 0) (local.get $at))
+                (i32.store (i32.const 4) (local.get $len))
+                (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8))))
+            (func (export "_start")
+                (local $base i32) (local $at i32) (local $end i32) (local $len i32)
+                (if (call $open (i32.const 3) (i32.const 1) (i32.const 1000) (i32.const {from_len})
+                                (i32.const 2) (i64.const 0x1fbffebe) (i64.const 0x1fbffebe)
+                                (i32.const 0) (i32.const 12))
+                    (then (call $exit (i32.const 39))))
+                (local.set $base (i32.load (i32.const 12)))
+                ;; the answer of stat has to start at a multiple of 8; its byte 16 is the
+                ;; kind of the entry, and 3 is a folder
+                (if (call $stat (local.get $base) (i32.const 1)
+                                (i32.const 1200) (i32.const {path_len}) (i32.const 104))
+                    (then (call $exit (i32.const 40))))
+                (if (i32.ne (i32.load8_u (i32.const 120)) (i32.const 3))
+                    (then (call $exit (i32.const 41))))
+                (if (call $open (local.get $base) (i32.const 1) (i32.const 1200) (i32.const {path_len})
+                                (i32.const 2) (i64.const 0x1fbffebe) (i64.const 0x1fbffebe)
+                                (i32.const 0) (i32.const 12))
+                    (then (call $exit (i32.const 42))))
+                (if (call $readdir (i32.load (i32.const 12)) (i32.const 2048) (i32.const 60000)
+                                   (i64.const 0) (i32.const 24))
+                    (then (call $exit (i32.const 43))))
+                ;; each entry is 24 bytes, with the length of the name at byte 16, and the name
+                (local.set $at (i32.const 2048))
+                (local.set $end (i32.add (i32.const 2048) (i32.load (i32.const 24))))
+                (block $done (loop $next
+                    (br_if $done (i32.ge_u (local.get $at) (local.get $end)))
+                    (local.set $len (i32.load (i32.add (local.get $at) (i32.const 16))))
+                    (call $put (i32.const 16) (i32.const 1))
+                    (call $put (i32.add (local.get $at) (i32.const 24)) (local.get $len))
+                    (call $put (i32.const 17) (i32.const 1))
+                    (local.set $at (i32.add (i32.add (local.get $at) (i32.const 24))
+                                            (local.get $len)))
+                    (br $next)))
+                ;; 44 is "no such file"
+                (if (i32.ne (i32.const 44)
+                        (call $stat (local.get $base) (i32.const 1)
+                                    (i32.const 1400) (i32.const {above_len}) (i32.const 104)))
+                    (then (call $exit (i32.const 50))))
+                (if (i32.ne (i32.const 44)
+                        (call $open (local.get $base) (i32.const 1)
+                                    (i32.const 1400) (i32.const {above_len}) (i32.const 0)
+                                    (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 12)))
+                    (then (call $exit (i32.const 51))))))
+        "#
+    )
+}
+
+/// What the guest listed for `path`, started from the folder `from`, or what went wrong.
+fn guest_lists(
+    engine: &wasmer::Engine,
+    mapped: &[MappedDirectory],
+    from: &str,
+    path: &str,
+) -> Result<BTreeSet<String>, String> {
+    let module = Module::new(engine, climbing_program(from, path)).unwrap();
+    let (engine, mapped, from) = (engine.clone(), mapped.to_vec(), from.to_string());
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let (stdout, mut written) = Pipe::channel();
+        // the runner is gone after this block: its end of the pipe is closed, and the
+        // reading below comes to an end
+        let result = {
+            let mut runner = WasiRunner::new();
+            runner
+                .with_mapped_directories(mapped)
+                .with_current_dir(from)
+                .with_stdout(Box::new(stdout));
+            runner.run_wasm(
+                RuntimeOrEngine::Engine(engine),
+                "climbing",
+                module,
+                ModuleHash::random(),
+            )
+        };
+        let mut lines = String::new();
+        block_on(written.read_to_string(&mut lines)).unwrap();
+        let _ = tell.send(match result {
+            Ok(()) => Ok(lines
+                .lines()
+                .filter_map(|line| line.strip_prefix('E'))
+                .filter(|name| !matches!(*name, "." | ".."))
+                .map(str::to_string)
+                .collect()),
+            Err(error) => Err(format!("{error:#}")),
+        });
+    });
+    told.recv_timeout(LIMIT)
+        .unwrap_or_else(|_| Err(format!("no answer in {} s", LIMIT.as_secs())))
+}
+
+/// The ways a folder of the host comes into the tree of the guest: a name for the message,
+/// and the places in the guest with the folder of the host for each. The host folders are
+/// made below a new folder per row, and `ABOVE` lies next to each of them.
+const MAPPINGS: [(&str, &[(&str, &str)]); 4] = [
+    ("/data", &[("/data", "one/data")]),
+    (
+        "/data and /data/inner",
+        &[("/data", "one/data"), ("/data/inner", "two/inner")],
+    ),
+    ("/", &[("/", "one/root")]),
+    (".", &[(".", "one/here")]),
+];
+
+/// `(folder the guest starts in, path)`. Each one ends at `/`, or would go beyond it.
+const CLIMBS_FROM_DATA: [(&str, &str); 10] = [
+    ("/", "/.."),
+    ("/", "/../.."),
+    ("/", "/data/.."),
+    ("/", "/data/../.."),
+    ("/", "/data/sub/../../.."),
+    ("/", ".."),
+    ("/data", ".."),
+    ("/data", "../../.."),
+    ("/data/sub", "../.."),
+    ("/data/sub", "../../.."),
+];
+
+/// The same where the mapped folder is the root itself; `sub` lies directly in it.
+const CLIMBS_FROM_ROOT: [(&str, &str); 6] = [
+    ("/", "/.."),
+    ("/", "/../.."),
+    ("/", "/sub/../.."),
+    ("/", ".."),
+    ("/sub", ".."),
+    ("/sub", "../../.."),
+];
+
+fn names_in(folder: &Path) -> BTreeSet<String> {
+    fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect()
+}
+
+#[test]
+fn climbing_out_of_a_mapped_folder_ends_at_the_root_of_the_guest() {
+    // what the kernel does with its own root: there is no folder above it
+    for path in ["/..", "/../.."] {
+        assert_eq!(fs::canonicalize(path).unwrap(), Path::new("/"));
+    }
+
+    let engine = wasmer::Engine::default();
+    let mut wrong = Vec::new();
+    for (case, mounts) in MAPPINGS {
+        let base = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let mut mapped = Vec::new();
+        for (guest, host) in mounts {
+            let host = base.path().join(host);
+            fs::create_dir_all(host.join("sub")).unwrap();
+            fs::write(host.join("inside"), "inside").unwrap();
+            fs::write(host.parent().unwrap().join(ABOVE), "above").unwrap();
+            // the kernel does go there from the host folder, so the file can be reached by
+            // an engine that hands `..` on to the host
+            assert!(names_in(&host.join("..")).contains(ABOVE));
+            mapped.push(MappedDirectory {
+                guest: guest.to_string(),
+                host,
+            });
+        }
+
+        let root = guest_lists(&engine, &mapped, "/", "/").unwrap();
+        let below_data = mounts.iter().any(|(guest, _)| *guest == "/data");
+        // what was mapped is really there, in the place it was mapped to
+        let (place, mut there) = if below_data {
+            assert!(root.contains("data"), "{case}: {root:?}");
+            ("/data", names_in(&mapped[0].host))
+        } else {
+            ("/", names_in(&mapped[0].host))
+        };
+        if mounts.len() > 1 {
+            there.insert("inner".to_string());
+        }
+        let seen = guest_lists(&engine, &mapped, "/", place).unwrap();
+        assert!(
+            if below_data {
+                seen == there
+            } else {
+                seen.is_superset(&there)
+            },
+            "{case}: {place} lists {seen:?}, the folder of the host {there:?}"
+        );
+
+        let climbs: &[(&str, &str)] = if below_data {
+            &CLIMBS_FROM_DATA
+        } else {
+            &CLIMBS_FROM_ROOT
+        };
+        for (from, path) in climbs {
+            let seen = guest_lists(&engine, &mapped, from, path);
+            if seen.as_ref() != Ok(&root) {
+                wrong.push(format!("mapped to {case}, {path} from {from}: {seen:?}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} paths do not list what / lists:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
