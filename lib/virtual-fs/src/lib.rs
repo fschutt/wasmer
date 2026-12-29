@@ -40,6 +40,8 @@ pub mod fs_stats;
 #[cfg(feature = "host-fs")]
 pub mod host_fs;
 #[cfg(feature = "host-fs")]
+mod host_notes;
+#[cfg(feature = "host-fs")]
 mod host_place;
 #[cfg(feature = "host-fs")]
 pub mod host_statfs;

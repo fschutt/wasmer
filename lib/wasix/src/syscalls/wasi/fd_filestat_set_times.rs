@@ -104,6 +104,8 @@ pub(crate) fn set_inode_times(
                 Err(FsError::EntryNotFound) if state.fs.ephemeral_symlink_at(&path).is_some() => {
                     Ok(())
                 }
+                // GNU tar and cp go on without the times of links on a system that says ENOSYS
+                Err(FsError::Unsupported) => return Err(Errno::Nosys),
                 other => other,
             }
         }

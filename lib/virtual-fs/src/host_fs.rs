@@ -1,3 +1,6 @@
+#[cfg(unix)]
+use crate::host_notes::OWNER_READS;
+use crate::host_notes::{Notes, names_of};
 use crate::host_place::{Place, Volume};
 use crate::{
     DirEntry, FileKey, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig,
@@ -6,13 +9,12 @@ use crate::{
 use bytes::{Buf, Bytes};
 use filetime::FileTime;
 use futures::future::BoxFuture;
-use std::collections::HashMap;
 use std::convert::TryInto;
 use std::fs;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::fs as tfs;
@@ -23,10 +25,8 @@ use tokio::runtime::Handle;
 pub struct FileSystem {
     handle: Handle,
     volume: Arc<Volume>,
-    /// Owners the guest recorded with `set_owner`, by host device and inode:
-    /// an engine without privileges cannot chown, and the key follows the file
-    /// through renames and hard links. Clones share the table.
-    owners: Arc<RwLock<HashMap<(u64, u64), (u32, u32)>>>,
+    /// What the guest set and the host does not hold. Clones share it.
+    notes: Arc<Notes>,
 }
 
 #[allow(dead_code)]
@@ -108,7 +108,7 @@ impl FileSystem {
         Ok(FileSystem {
             handle,
             volume: Arc::new(Volume::new(&root)),
-            owners: Default::default(),
+            notes: Default::default(),
         })
     }
 
@@ -147,53 +147,48 @@ impl FileSystem {
         Ok(self.volume.target(&self.relative(path)?)?)
     }
 
-    /// `md` (made from `host`) with the owner the guest recorded, if any.
-    fn with_recorded_owner(&self, host: &fs::Metadata, mut md: Metadata) -> Metadata {
-        if let Some(key) = file_key(host)
-            && let Some(&(uid, gid)) = self.owners.read().unwrap().get(&key)
-        {
-            md.owner = Some(Owner::Guest { uid, gid });
+    /// Opens the file or folder at `path` for a change of its mode or its times. The change then goes to what was opened,
+    /// whatever has the path by now.
+    #[cfg(unix)]
+    fn open_to_change(&self, path: &Path) -> Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // a FIFO is opened at once, and a terminal does not become the one of the engine
+        const AT_ONCE: i32 = libc::O_NONBLOCK | libc::O_NOCTTY;
+
+        let path = self.relative(path)?;
+        let mut options = fs::OpenOptions::new();
+        options.custom_flags(AT_ONCE);
+        let read = self.volume.open(
+            &path,
+            options.clone().read(true),
+            libc::O_RDONLY | AT_ONCE,
+            0,
+        );
+        match read {
+            // a file from outside with a mode like 0200
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => self
+                .volume
+                .open(&path, options.write(true), libc::O_WRONLY | AT_ONCE, 0)
+                .map_err(|_| error.into()),
+            opened => Ok(opened?),
         }
-        md
+    }
+
+    /// Refuses a file or folder that the guest has closed for reading.
+    fn check_readable(&self, place: &Path) -> Result<()> {
+        if !self.notes.is_empty()
+            && let Ok(host) = fs::metadata(place)
+            && !self.notes.may_read(&host)
+        {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(())
     }
 
     fn host_metadata(&self, host: fs::Metadata) -> Result<Metadata> {
         let md = host.clone().try_into()?;
-        Ok(self.with_recorded_owner(&host, md))
+        Ok(self.notes.shown(&host, md))
     }
-
-    /// Forgets the owner recorded for `host` once its last link goes, so a
-    /// reused inode does not inherit it.
-    fn forget_owner_if_last_link(&self, host: &fs::Metadata) {
-        if link_count(host) <= 1
-            && let Some(key) = file_key(host)
-        {
-            self.owners.write().unwrap().remove(&key);
-        }
-    }
-}
-
-/// The host's (device, inode) of a file, where the host has them.
-#[cfg(unix)]
-fn file_key(meta: &fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((meta.dev(), meta.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_key(_meta: &fs::Metadata) -> Option<(u64, u64)> {
-    None
-}
-
-#[cfg(unix)]
-fn link_count(meta: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.nlink()
-}
-
-#[cfg(not(unix))]
-fn link_count(_meta: &fs::Metadata) -> u64 {
-    1
 }
 
 /// `(st_dev, st_ino)` of a host file. Other hosts have no stable pair in
@@ -236,22 +231,31 @@ impl crate::FileSystem for FileSystem {
 
     #[cfg(unix)]
     fn set_mode(&self, path: &Path, mode: u32) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            self.target(path)?,
-            fs::Permissions::from_mode(mode & 0o1777),
-        )?;
+        self.notes.set_mode(&self.open_to_change(path)?, mode)?;
         Ok(())
     }
 
     #[cfg(unix)]
     fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
-        let key =
-            file_key(&fs::symlink_metadata(self.entry(path)?)?).ok_or(FsError::Unsupported)?;
-        self.owners.write().unwrap().insert(key, (uid, gid));
+        let host = fs::symlink_metadata(self.entry(path)?)?;
+        if !self.notes.set_owner(&host, uid, gid) {
+            return Err(FsError::Unsupported);
+        }
         Ok(())
     }
 
+    /// The times of a link are [`FsError::Unsupported`]: opening it opens what it leads to.
+    #[cfg(unix)]
+    fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
+        if fs::symlink_metadata(self.entry(path)?)?.is_symlink() {
+            return Err(FsError::Unsupported);
+        }
+        let file = self.open_to_change(path)?;
+        filetime::set_file_handle_times(&file, atime.map(file_time), mtime.map(file_time))?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
     fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
         let place = self.entry(path)?;
         let old = fs::symlink_metadata(&place)?;
@@ -265,20 +269,17 @@ impl crate::FileSystem for FileSystem {
 
     #[cfg(unix)]
     fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let place = self.entry(path)?;
-        // The host's umask can only take bits away, so the directory never
-        // shows more than `mode`; the chmod then gives it exactly `mode`.
-        fs::DirBuilder::new().mode(mode & 0o777).create(&place)?;
-        fs::set_permissions(
-            self.target(path)?,
-            fs::Permissions::from_mode(mode & 0o1777),
-        )?;
-        Ok(())
+        use std::os::unix::fs::DirBuilderExt;
+        // The host's umask takes bits away; `set_mode` then gives it exactly `mode`.
+        fs::DirBuilder::new()
+            .mode(mode & 0o777 | OWNER_READS)
+            .create(self.entry(path)?)?;
+        self.set_mode(path, mode)
     }
 
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
         let place = self.target(path)?;
+        self.check_readable(&place)?;
         let folder = Path::new("/").join(self.relative(path)?);
 
         let mut data = fs::read_dir(&place)?
@@ -289,7 +290,7 @@ impl crate::FileSystem for FileSystem {
 
                 Ok(DirEntry {
                     path: folder.join(entry.file_name()),
-                    metadata: Ok(self.with_recorded_owner(&metadata, converted)),
+                    metadata: Ok(self.notes.shown(&metadata, converted)),
                 })
             })
             .collect::<std::result::Result<Vec<DirEntry>, io::Error>>()
@@ -299,13 +300,16 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn check_list_dir(&self, path: &Path) -> Result<()> {
+        let place = self.target(path)?;
+        self.check_readable(&place)?;
         // opens the folder, and that is what needs the permission
-        fs::read_dir(self.target(path)?)?;
+        fs::read_dir(place)?;
         Ok(())
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
         let place = self.target(path)?;
+        self.check_readable(&place)?;
 
         #[cfg(unix)]
         let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&place)?);
@@ -348,7 +352,7 @@ impl crate::FileSystem for FileSystem {
             return Err(FsError::DirectoryNotEmpty);
         }
         fs::remove_dir(&place)?;
-        self.forget_owner_if_last_link(&host);
+        self.notes.forget_with_last_name(&host);
         Ok(())
     }
 
@@ -369,7 +373,7 @@ impl crate::FileSystem for FileSystem {
         let host = fs::symlink_metadata(&place).ok();
         fs::remove_file(&place)?;
         if let Some(host) = host {
-            self.forget_owner_if_last_link(&host);
+            self.notes.forget_with_last_name(&host);
         }
         Ok(())
     }
@@ -484,7 +488,7 @@ impl TryInto<Metadata> for std::fs::Metadata {
             owner: owner_of(&self).map(|(uid, gid)| Owner::Host { uid, gid }),
             file_id: host_lock_key(&self).map(|key| key.number()),
             #[cfg(unix)]
-            links: Some(link_count(&self)),
+            links: Some(names_of(&self)),
             #[cfg(not(unix))]
             links: None,
         })
@@ -497,6 +501,13 @@ impl crate::FileOpener for FileSystem {
         path: &Path,
         conf: &OpenOptionsConfig,
     ) -> Result<Box<dyn VirtualFile + Send + Sync + 'static>> {
+        // before the open, which can empty the file
+        if conf.read()
+            && !self.notes.is_empty()
+            && let Ok(place) = self.target(path)
+        {
+            self.check_readable(&place)?;
+        }
         let path = self.relative(path)?;
 
         // TODO: handle create implying write, etc.
@@ -537,12 +548,15 @@ impl crate::FileOpener for FileSystem {
         // The host's umask may have taken bits away; give it exactly `mode`.
         #[cfg(unix)]
         if let Some(mode) = create_mode {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(mode & 0o1777))?;
+            self.notes.set_mode(&file, mode)?;
         }
         let host_path = self.volume.root().join(&path);
         let mut file = File::new(self.handle.clone(), file, host_path, read, write, append);
-        file.volume = Some((self.volume.clone(), path));
+        file.origin = Some(Origin {
+            volume: self.volume.clone(),
+            notes: self.notes.clone(),
+            path,
+        });
         Ok(Box::new(file))
     }
 }
@@ -572,6 +586,15 @@ fn open_flags(conf: &OpenOptionsConfig, append: bool) -> Result<i32> {
     Ok(access | made)
 }
 
+/// Where a file was opened.
+#[derive(Debug)]
+struct Origin {
+    volume: Arc<Volume>,
+    notes: Arc<Notes>,
+    /// Its path in the volume.
+    path: PathBuf,
+}
+
 /// A thin wrapper around `std::fs::File`
 #[derive(Debug)]
 pub struct File {
@@ -581,8 +604,8 @@ pub struct File {
     inner: Option<tfs::File>,
     inner_std: fs::File,
     pub host_path: PathBuf,
-    /// The volume it was opened in, and its path there.
-    volume: Option<(Arc<Volume>, PathBuf)>,
+    /// `None`: it was not opened through a [`FileSystem`].
+    origin: Option<Origin>,
     /// Whether this is a regular file. It is asked at the first read, write or seek, so that a
     /// file which is only opened and closed does not pay for it. A regular file reads, writes and
     /// seeks on the calling thread. Every other kind of file (a FIFO, a character device, a
@@ -627,7 +650,7 @@ impl File {
             inner_std: file,
             inner: None,
             host_path,
-            volume: None,
+            origin: None,
             regular: None,
             seek_result: None,
             appends: append,
@@ -737,7 +760,7 @@ impl VirtualFile for File {
 
     #[cfg(unix)]
     fn links(&self) -> Option<u64> {
-        self.inner_std.metadata().ok().map(|meta| link_count(&meta))
+        self.inner_std.metadata().ok().map(|meta| names_of(&meta))
     }
 
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
@@ -746,10 +769,11 @@ impl VirtualFile for File {
 
     #[cfg(unix)]
     fn set_mode(&mut self, mode: u32) -> crate::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        self.inner_std
-            .set_permissions(fs::Permissions::from_mode(mode & 0o1777))
-            .map_err(Into::into)
+        match &self.origin {
+            Some(origin) => origin.notes.set_mode(&self.inner_std, mode),
+            None => Notes::default().set_mode(&self.inner_std, mode),
+        }
+        .map_err(Into::into)
     }
 
     fn fs_stats(&self) -> crate::Result<crate::FsStats> {
@@ -781,8 +805,8 @@ impl VirtualFile for File {
     }
 
     fn unlink(&mut self) -> Result<()> {
-        match &self.volume {
-            Some((volume, path)) => fs::remove_file(volume.entry(path)?),
+        match &self.origin {
+            Some(origin) => fs::remove_file(origin.volume.entry(&origin.path)?),
             None => fs::remove_file(&self.host_path),
         }
         .map_err(Into::into)
@@ -1392,23 +1416,26 @@ mod tests {
         assert!(said.contains("1 passed"), "{said}");
     }
 
-    /// Times are set on a folder and on a link itself, and a time that is not given stays.
+    /// Times are set on a folder, and a time that is not given stays. A link has none to set, and what it leads to keeps
+    /// its own.
     #[cfg(unix)]
     #[tokio::test]
-    async fn set_times_reaches_a_folder_and_a_link() {
+    async fn set_times_reaches_a_folder_and_not_through_a_link() {
         const DAY: u64 = 86_400 * 1_000_000_000;
         let temp = TempDir::new().unwrap();
         std::fs::create_dir(temp.path().join("folder")).unwrap();
-        std::os::unix::fs::symlink("nowhere", temp.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("folder", temp.path().join("link")).unwrap();
         let fs = FileSystem::new(Handle::current(), temp.path()).unwrap();
-        for path in ["/folder", "/link"] {
-            let path = Path::new(path);
-            fs.set_times(path, Some(DAY), Some(2 * DAY)).unwrap();
-            fs.set_times(path, None, Some(3 * DAY + 1)).unwrap();
-            let metadata = fs.symlink_metadata(path).unwrap();
-            assert_eq!(metadata.accessed, DAY, "{path:?}");
-            assert_eq!(metadata.modified, 3 * DAY + 1, "{path:?}");
-        }
+        let folder = Path::new("/folder");
+        fs.set_times(folder, Some(DAY), Some(2 * DAY)).unwrap();
+        fs.set_times(folder, None, Some(3 * DAY + 1)).unwrap();
+        assert_eq!(
+            fs.set_times(Path::new("/link"), Some(9 * DAY), Some(9 * DAY)),
+            Err(FsError::Unsupported)
+        );
+        let metadata = fs.metadata(folder).unwrap();
+        assert_eq!(metadata.accessed, DAY);
+        assert_eq!(metadata.modified, 3 * DAY + 1);
         assert_eq!(
             fs.set_times(Path::new("/missing"), None, Some(DAY)),
             Err(FsError::EntryNotFound)
@@ -1922,7 +1949,7 @@ mod tests {
         fs.remove_file(Path::new("/moved")).unwrap();
         assert_eq!(fs.metadata(Path::new("/link")).unwrap().owner, guest);
         fs.remove_file(Path::new("/link")).unwrap();
-        assert!(fs.owners.read().unwrap().is_empty());
+        assert!(fs.notes.is_empty());
     }
 
     #[cfg(unix)]
