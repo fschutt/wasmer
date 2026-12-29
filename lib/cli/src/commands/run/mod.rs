@@ -1,5 +1,6 @@
 #![allow(missing_docs, unused)]
 
+mod env_file;
 #[cfg(unix)]
 mod handed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

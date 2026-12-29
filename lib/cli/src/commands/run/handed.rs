@@ -9,6 +9,9 @@ use std::{
     os::fd::{BorrowedFd, OwnedFd, RawFd},
 };
 
+/// How an argument that is often a path says that it is an open handle: `handle:5`.
+pub const WORD: &str = "handle:";
+
 /// The handle with this number, as one of our own. The number itself stays open, so two options may name the same one.
 pub fn handed(number: &str) -> Result<OwnedFd, String> {
     let number: RawFd = number

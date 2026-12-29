@@ -16,11 +16,9 @@ use std::{
 use anyhow::{Context, Result};
 
 use super::{
-    handed::handed,
+    handed::{WORD, handed},
     target::{ProgramFile, ProgramName},
 };
-
-const WORD: &str = "handle:";
 
 #[derive(Debug, Clone)]
 pub struct HandedProgram {

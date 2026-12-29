@@ -65,7 +65,7 @@ use crate::{
 use super::handed_folder::HandedFolder;
 #[cfg(target_os = "linux")]
 use super::last_filter::LastFilter;
-use super::{CliPackageSource, ExecutableTarget};
+use super::{CliPackageSource, ExecutableTarget, env_file::EnvFile};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use wasmer_wasix::runtime::module_cache::HandedCache;
 
@@ -256,9 +256,10 @@ pub struct Wasi {
     )]
     pub(crate) env_vars: Vec<(String, String)>,
 
-    /// Load environment variables from a dotenv file.
-    #[clap(long = "env-file", name = "PATH")]
-    pub(crate) env_file: Option<PathBuf>,
+    /// Load environment variables from a dotenv file. `handle:9` is a file or a pipe that the program which starts this one has
+    /// opened.
+    #[clap(long = "env-file", name = "PATH", value_parser = EnvFile::from_str)]
+    pub(crate) env_file: Option<EnvFile>,
 
     /// Forward all host env variables to guest, except WASMER_HOST_PANIC_TAG
     #[clap(long, env)]
@@ -540,14 +541,8 @@ impl Wasi {
 
     pub(crate) fn resolved_env_vars(&self) -> Result<Vec<(String, String)>> {
         let mut env = IndexMap::new();
-        if let Some(path) = &self.env_file {
-            let entries = dotenvy::from_path_iter(path)
-                .with_context(|| format!("Could not read env file '{}'", path.display()))?;
-            for entry in entries {
-                let (key, value) = entry
-                    .with_context(|| format!("Could not parse env file '{}'", path.display()))?;
-                env.insert(key, value);
-            }
+        if let Some(file) = &self.env_file {
+            env.extend(file.variables()?);
         }
         for (key, value) in &self.env_vars {
             env.insert(key.clone(), value.clone());
@@ -1260,7 +1255,7 @@ mod tests {
         let path = temporary.path().join("runtime.env");
         std::fs::write(&path, "FROM_FILE=yes\nSHARED=file\n").unwrap();
         let wasi = Wasi {
-            env_file: Some(path),
+            env_file: Some(EnvFile::Path(path)),
             env_vars: vec![("SHARED".to_owned(), "explicit".to_owned())],
             ..Default::default()
         };
