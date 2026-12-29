@@ -72,7 +72,10 @@ fn ends_with(folder: PathBuf) -> Result<()> {
         eprintln!("--net-loopback: the folder of the job is gone, so the guest ends");
         std::process::exit(1);
     };
-    std::thread::Builder::new().name("job-loopback".to_string()).spawn(watch).context("--net-loopback")?;
+    std::thread::Builder::new()
+        .name("job-loopback".to_string())
+        .spawn(watch)
+        .context("--net-loopback")?;
     Ok(())
 }
 
@@ -132,19 +135,23 @@ fn network_via(door: std::net::SocketAddr, job: Option<&Path>) -> Result<via::Vi
                 })?,
         ),
     };
-    let network = via::ViaNetworking::new(door, auth)
-        .with_context(|| format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)"))?;
+    let network = via::ViaNetworking::new(door, auth).with_context(|| {
+        format!("--net-via={door}: an address of this machine (127.0.0.1:PORT)")
+    })?;
     let Some(folder) = job else {
         return Ok(network);
     };
     #[cfg(unix)]
     ends_with(folder.to_path_buf())?;
     #[cfg(unix)]
-    return Ok(network.with_job(
-        virtual_net::job::JobLoopback::new(folder).context("--net-loopback")?,
-    ));
+    return Ok(
+        network.with_job(virtual_net::job::JobLoopback::new(folder).context("--net-loopback")?)
+    );
     #[cfg(not(unix))]
-    bail!("--net-loopback={}: this system has no Unix sockets", folder.display());
+    bail!(
+        "--net-loopback={}: this system has no Unix sockets",
+        folder.display()
+    );
 }
 
 #[derive(Debug, Parser, Clone, Default)]
@@ -796,7 +803,9 @@ impl Wasi {
             rt.set_networking_implementation(network_line(handle)?);
         }
         match (self.net_via, &self.networking) {
-            (Some(door), _) => rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?),
+            (Some(door), _) => {
+                rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?)
+            }
             (None, Some(Net::Host)) => rt.set_networking_implementation(LocalNetworking::default()),
             (None, Some(Net::Rules(rules))) => {
                 rt.set_networking_implementation(LocalNetworking::with_ruleset(rules.clone()))
@@ -1025,21 +1034,74 @@ mod tests {
             .map_err(|why| why.to_string())
     }
 
+    /// Counts what it is asked for, and answers nobody.
+    #[derive(Debug, Default)]
+    struct Asked(std::sync::atomic::AtomicUsize);
+
+    impl HttpClient for Asked {
+        fn request(
+            &self,
+            request: wasmer_wasix::http::HttpRequest,
+        ) -> futures::future::BoxFuture<'_, Result<wasmer_wasix::http::HttpResponse>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { bail!("{} has no answer in this test", request.url) })
+        }
+    }
+
+    /// `--use https://...` and `--use owner/name` are fetched by the engine itself, not by the
+    /// guest, so the rules of `--net` do not hold for them. `--offline` does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_offline_the_engine_asks_nobody_for_a_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = WasmerEnv::new(
+            dir.path().to_path_buf(),
+            dir.path().join("cache"),
+            None,
+            None,
+        );
+        for package in ["https://packages.example/x.webc", "owner/name@1.0.0"] {
+            let package: PackageSpecifier = package.parse().unwrap();
+            for offline in [true, false] {
+                let client = Arc::new(Asked::default());
+                let wasi = Wasi {
+                    offline,
+                    ..Wasi::default()
+                };
+                let source = wasi
+                    .prepare_source(&env, client.clone(), webc::Version::V3)
+                    .unwrap();
+
+                assert!(source.query(&package).await.is_err(), "{package}");
+
+                let asked = client.0.load(std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(asked == 0, offline, "{package}: asked {asked} times");
+            }
+        }
+    }
+
     #[test]
     fn the_guest_has_the_network_that_the_command_line_names() {
         assert!(net(&[]).unwrap().is_none(), "no option, no network");
         assert!(matches!(net(&["--net=host"]), Ok(Some(Net::Host))));
         let rules = net(&["--net=ipv4:allow=127.0.0.1:80/out"]).unwrap();
-        let Some(Net::Rules(rules)) = rules else { panic!("{rules:?} are no rules") };
+        let Some(Net::Rules(rules)) = rules else {
+            panic!("{rules:?} are no rules")
+        };
         let address = |text: &str| text.parse::<std::net::SocketAddr>().unwrap();
         let out = virtual_net::ruleset::Direction::Outbound;
         assert!(rules.allows_socket(address("127.0.0.1:80"), out));
         assert!(!rules.allows_socket(address("127.0.0.1:81"), out));
         for words in [&["--net"][..], &["--net="], &["--net= "]] {
             let why = net(words).unwrap_err();
-            assert!(why.contains("--net=RULES") && why.contains("--net=host"), "{words:?}: {why}");
+            assert!(
+                why.contains("--net=RULES") && why.contains("--net=host"),
+                "{words:?}: {why}"
+            );
         }
-        assert!(net(&["--net=everything"]).is_err(), "a word that is no rule");
+        assert!(
+            net(&["--net=everything"]).is_err(),
+            "a word that is no rule"
+        );
         for other in ["--net-via=127.0.0.1:9", "--net-line=3"] {
             assert!(net(&["--net=host", other]).is_err(), "one network, not two");
         }
