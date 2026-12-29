@@ -6,7 +6,7 @@ use std::{
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-use crate::{FileOpener, FileSystem, FsError, OpenOptionsConfig, host_fs};
+use crate::{FileOpener, FileSystem, FsError, ListedEntry, OpenOptionsConfig, host_fs};
 
 /// A volume with a file, a folder and links, and beside it a file of the machine.
 fn beside_a_secret() -> (TempDir, host_fs::FileSystem) {
@@ -32,6 +32,12 @@ fn beside_a_secret() -> (TempDir, host_fs::FileSystem) {
     (top, fs)
 }
 
+/// The same volume as a folder that somebody else has opened.
+fn handed(top: &TempDir) -> host_fs::FileSystem {
+    let folder = std::fs::File::open(top.path().join("volume")).unwrap();
+    host_fs::FileSystem::of_folder(Handle::current(), folder.into()).unwrap()
+}
+
 fn reading() -> OpenOptionsConfig {
     let fs = crate::empty_fs::EmptyFileSystem::default();
     fs.new_open_options().read(true).get_config()
@@ -39,8 +45,14 @@ fn reading() -> OpenOptionsConfig {
 
 #[tokio::test]
 async fn no_call_follows_a_link_out_of_the_volume() {
-    let (top, fs) = beside_a_secret();
-    for link in ["/out", "/absolute"] {
+    let (top, by_path) = beside_a_secret();
+    let by_handle = handed(&top);
+    for (link, fs) in [
+        ("/out", &by_path),
+        ("/absolute", &by_path),
+        ("/out", &by_handle),
+        ("/absolute", &by_handle),
+    ] {
         let (link, file) = (Path::new(link), Path::new(link).join("file"));
         assert!(fs.open(&file, &reading()).is_err());
         assert!(fs.metadata(&file).is_err() && fs.metadata(link).is_err());
@@ -51,6 +63,7 @@ async fn no_call_follows_a_link_out_of_the_volume() {
         assert!(fs.set_mode(&file, 0o777).is_err() && fs.set_mode(link, 0o777).is_err());
         assert!(fs.set_times(&file, None, Some(1)).is_err());
         assert!(fs.hard_link(&file, Path::new("/stolen")).is_err());
+        assert!(fs.readlink(&file).is_err() && fs.remove_dir(&file).is_err());
         assert!(fs.rename(&file, Path::new("/stolen")).await.is_err());
         assert!(
             fs.create_symlink(Path::new("x"), &link.join("made"))
@@ -129,4 +142,73 @@ async fn a_folder_that_becomes_a_link_leads_nowhere() {
     STOP.store(true, Ordering::Relaxed);
     swap.join().unwrap();
     assert!(inside > 0, "the thread was never seen");
+}
+
+fn listed(fs: &host_fs::FileSystem, folder: &str) -> Vec<ListedEntry> {
+    let mut entries = fs.list_dir(Path::new(folder)).unwrap();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+/// Only the open folder is known, so it can be moved on the host while a guest works in it.
+#[tokio::test]
+async fn a_handed_folder_works_without_its_path() {
+    let (top, by_path) = beside_a_secret();
+    let fs = handed(&top);
+    assert_eq!(listed(&fs, "/"), listed(&by_path, "/"));
+    std::fs::rename(top.path().join("volume"), top.path().join("moved")).unwrap();
+
+    let path = Path::new;
+    fs.create_dir(path("/made")).unwrap();
+    fs.rename(path("/folder/file"), path("/made/file"))
+        .await
+        .unwrap();
+    fs.hard_link(path("/made/file"), path("/second")).unwrap();
+    fs.create_symlink(path("made/file"), path("/link")).unwrap();
+    fs.set_mode(path("/second"), 0o640).unwrap();
+    fs.sync_dir(path("/made")).unwrap();
+
+    let file = fs.metadata(path("/link")).unwrap();
+    assert_eq!((file.len, file.links), (6, Some(2)));
+    assert_eq!(file.mode.map(|mode| mode & 0o777), Some(0o640));
+    assert_eq!(fs.readlink(path("/link")).unwrap(), path("made/file"));
+    assert!(fs.statfs(path("/made")).unwrap().blocks > 0);
+    let moved = top.path().join("moved");
+    assert_eq!(std::fs::read(moved.join("second")).unwrap(), b"inside");
+
+    assert_eq!(
+        fs.remove_dir(path("/made")),
+        Err(FsError::DirectoryNotEmpty)
+    );
+    fs.remove_file(path("/made/file")).unwrap();
+    fs.remove_dir(path("/made")).unwrap();
+    assert!(!moved.join("made").exists());
+    // the volume itself is there already, and it is not removed
+    assert_eq!(fs.create_dir(path("/")), Err(FsError::AlreadyExists));
+    assert!(fs.remove_dir(path("/")).is_err());
+}
+
+#[tokio::test]
+async fn an_open_file_is_no_volume() {
+    let file = tempfile::tempfile().unwrap();
+    assert!(host_fs::FileSystem::of_folder(Handle::current(), file.into()).is_err());
+}
+
+/// The names and types that come from the system itself are those that the standard library reads.
+#[tokio::test]
+async fn a_folder_is_listed_with_the_types_and_numbers_of_its_entries() {
+    let (top, fs) = beside_a_secret();
+    let volume = top.path().join("volume");
+    let _socket = std::os::unix::net::UnixListener::bind(volume.join("socket")).unwrap();
+    for number in 0..2_000 {
+        std::fs::write(volume.join(format!("folder/{number}")), b"").unwrap();
+    }
+    for folder in ["/", "/folder"] {
+        let on_the_host = volume.join(folder.trim_start_matches('/'));
+        let mut wanted = host_fs::listed_by_the_host(&on_the_host).unwrap();
+        wanted.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(listed(&fs, folder), wanted);
+        let with_metadata = fs.read_dir(Path::new(folder)).unwrap();
+        assert_eq!(with_metadata.count(), wanted.len());
+    }
 }

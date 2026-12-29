@@ -1,7 +1,7 @@
 #[cfg(unix)]
 use crate::host_notes::OWNER_READS;
 use crate::host_notes::{Notes, names_of};
-use crate::host_place::{Place, Volume};
+use crate::host_place::Volume;
 use crate::{
     DirEntry, FileKey, FileType, FsError, ListedEntry, Metadata, OpenOptions, OpenOptionsConfig,
     Owner, ReadDir, Result, VirtualFile,
@@ -74,10 +74,10 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 /// can name a place in the volume by its host path, which a guest does not know: it
 /// becomes the way there from the link. Every other target stays as it is written, and an
 /// absolute one is a path of the guest.
-fn guest_target(root: &Path, link: &Path, target: PathBuf) -> PathBuf {
-    if root == Path::new("/") || !target.is_absolute() {
+fn guest_target(root: Option<&Path>, link: &Path, target: PathBuf) -> PathBuf {
+    let Some(root) = root.filter(|root| *root != Path::new("/") && target.is_absolute()) else {
         return target;
-    }
+    };
     let inside = target.strip_prefix(root).ok().map(Path::to_owned);
     let inside = inside.or_else(|| {
         let canonical = canonicalize(&target).ok()?;
@@ -112,6 +112,21 @@ impl FileSystem {
         })
     }
 
+    /// The files below a folder that is open already, for example one that another program opened for this one. Its path
+    /// stays unknown here.
+    ///
+    /// # Errors
+    ///
+    /// When it is no folder, and on a system that cannot keep a guest below it (Linux before 5.6).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn of_folder(handle: Handle, folder: std::os::fd::OwnedFd) -> io::Result<Self> {
+        Ok(FileSystem {
+            handle,
+            volume: Arc::new(Volume::of_folder(folder)?),
+            notes: Default::default(),
+        })
+    }
+
     /// `path` of the guest, relative to the volume.
     fn relative(&self, path: &Path) -> Result<PathBuf> {
         let path = normalize_path(path);
@@ -120,31 +135,23 @@ impl FileSystem {
             return Err(FsError::InvalidInput);
         }
 
-        let root = self.volume.root();
-        if root != Path::new("/") && path.starts_with(root) {
+        if let Some(root) = self.volume.root()
+            && root != Path::new("/")
+            && path.starts_with(root)
+        {
             return Err(FsError::InvalidInput);
         }
 
         Ok(path.strip_prefix("/").unwrap_or(&path).to_owned())
     }
 
-    /// The place of the last name of `path`, for a call that follows no link there.
-    fn entry(&self, path: &Path) -> Result<Place> {
-        Ok(self.volume.entry(&self.relative(path)?)?)
-    }
-
-    /// [`Self::entry`] of anything but the volume itself, which is not made, moved or removed.
-    fn below_root(&self, path: &Path) -> Result<Place> {
+    /// [`Self::relative`] of anything but the volume itself, which is not moved or removed.
+    fn below_root(&self, path: &Path) -> Result<PathBuf> {
         let path = self.relative(path)?;
         if path.as_os_str().is_empty() {
             return Err(FsError::BaseNotDirectory);
         }
-        Ok(self.volume.entry(&path)?)
-    }
-
-    /// The place that `path` leads to.
-    fn target(&self, path: &Path) -> Result<Place> {
-        Ok(self.volume.target(&self.relative(path)?)?)
+        Ok(path)
     }
 
     /// Opens the file or folder at `path` for a change of its mode or its times. The change then goes to what was opened,
@@ -174,10 +181,20 @@ impl FileSystem {
         }
     }
 
-    /// Refuses a file or folder that the guest has closed for reading.
-    fn check_readable(&self, place: &Path) -> Result<()> {
+    /// Opens the folder at `path`, relative to the volume.
+    #[cfg(unix)]
+    fn open_folder(&self, path: &Path) -> io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).custom_flags(libc::O_DIRECTORY);
+        self.volume
+            .open(path, &options, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+    }
+
+    /// Refuses a file or folder that the guest has closed for reading. `path` is relative to the volume.
+    fn check_readable(&self, path: &Path) -> Result<()> {
         if !self.notes.is_empty()
-            && let Ok(host) = fs::metadata(place)
+            && let Ok(host) = self.volume.stat(path)
             && !self.notes.may_read(&host)
         {
             return Err(FsError::PermissionDenied);
@@ -215,7 +232,7 @@ fn file_time(nanos: u64) -> FileTime {
 impl crate::FileSystem for FileSystem {
     fn readlink(&self, path: &Path) -> Result<PathBuf> {
         let link = self.relative(path)?;
-        let target = fs::read_link(self.volume.entry(&link)?)?;
+        let target = self.volume.read_link(&link)?;
         Ok(guest_target(self.volume.root(), &link, target))
     }
 
@@ -226,7 +243,8 @@ impl crate::FileSystem for FileSystem {
         if !self.volume.is_confined() {
             return Err(FsError::Unsupported);
         }
-        std::os::unix::fs::symlink(source, self.entry(target)?).map_err(Into::into)
+        self.volume.create_link(source, &self.relative(target)?)?;
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -237,7 +255,7 @@ impl crate::FileSystem for FileSystem {
 
     #[cfg(unix)]
     fn set_owner(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
-        let host = fs::symlink_metadata(self.entry(path)?)?;
+        let host = self.volume.stat_itself(&self.relative(path)?)?;
         if !self.notes.set_owner(&host, uid, gid) {
             return Err(FsError::Unsupported);
         }
@@ -247,7 +265,7 @@ impl crate::FileSystem for FileSystem {
     /// The times of a link are [`FsError::Unsupported`]: opening it opens what it leads to.
     #[cfg(unix)]
     fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
-        if fs::symlink_metadata(self.entry(path)?)?.is_symlink() {
+        if self.volume.stat_itself(&self.relative(path)?)?.is_symlink() {
             return Err(FsError::Unsupported);
         }
         let file = self.open_to_change(path)?;
@@ -257,8 +275,10 @@ impl crate::FileSystem for FileSystem {
 
     #[cfg(not(unix))]
     fn set_times(&self, path: &Path, atime: Option<u64>, mtime: Option<u64>) -> Result<()> {
-        let place = self.entry(path)?;
-        let old = fs::symlink_metadata(&place)?;
+        let path = self.relative(path)?;
+        let old = self.volume.stat_itself(&path)?;
+        // the volume is a path here
+        let place = self.volume.root().unwrap_or(Path::new("/")).join(&path);
         filetime::set_symlink_file_times(
             &place,
             atime.map_or_else(|| FileTime::from_last_access_time(&old), file_time),
@@ -269,109 +289,84 @@ impl crate::FileSystem for FileSystem {
 
     #[cfg(unix)]
     fn create_dir_mode(&self, path: &Path, mode: u32) -> Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
         // The host's umask takes bits away; `set_mode` then gives it exactly `mode`.
-        fs::DirBuilder::new()
-            .mode(mode & 0o777 | OWNER_READS)
-            .create(self.entry(path)?)?;
+        self.volume
+            .create_folder(&self.relative(path)?, mode & 0o777 | OWNER_READS)?;
         self.set_mode(path, mode)
     }
 
     fn read_dir(&self, path: &Path) -> Result<ReadDir> {
-        let place = self.target(path)?;
-        self.check_readable(&place)?;
-        let folder = Path::new("/").join(self.relative(path)?);
+        let path = self.relative(path)?;
+        self.check_readable(&path)?;
+        let folder = Path::new("/").join(&path);
 
-        let mut data = fs::read_dir(&place)?
-            .map(|entry| {
-                let entry = entry?;
-                let metadata = fs::symlink_metadata(entry.path())?;
-                let converted = metadata.clone().try_into()?;
-
-                Ok(DirEntry {
-                    path: folder.join(entry.file_name()),
-                    metadata: Ok(self.notes.shown(&metadata, converted)),
-                })
-            })
-            .collect::<std::result::Result<Vec<DirEntry>, io::Error>>()
-            .map_err::<FsError, _>(Into::into)?;
+        let mut data = Vec::new();
+        for entry in self.volume.list(&path)? {
+            let host = match self.volume.stat_itself(&path.join(&entry.name)) {
+                Ok(host) => host,
+                // removed since the folder was read
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            data.push(DirEntry {
+                path: folder.join(entry.name),
+                metadata: Ok(self.host_metadata(host)?),
+            });
+        }
         data.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
         Ok(ReadDir::new(data))
     }
 
     fn check_list_dir(&self, path: &Path) -> Result<()> {
-        let place = self.target(path)?;
-        self.check_readable(&place)?;
+        let path = self.relative(path)?;
+        self.check_readable(&path)?;
         // opens the folder, and that is what needs the permission
-        fs::read_dir(place)?;
+        #[cfg(unix)]
+        self.open_folder(&path)?;
+        #[cfg(not(unix))]
+        self.volume.list(&path)?;
         Ok(())
     }
 
     fn list_dir(&self, path: &Path) -> Result<Vec<ListedEntry>> {
-        let place = self.target(path)?;
-        self.check_readable(&place)?;
-
-        #[cfg(unix)]
-        let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(&place)?);
-
-        // The type of an entry comes with the entry on most systems, so this asks nothing but
-        // the folder itself.
-        fs::read_dir(&place)?
-            .map(|entry| {
-                let entry = entry?;
-                Ok(ListedEntry {
-                    name: entry.file_name(),
-                    file_type: file_type_of(entry.file_type()?),
-                    #[cfg(unix)]
-                    file_id: Some(
-                        FileKey::host(device, std::os::unix::fs::DirEntryExt::ino(&entry)).number(),
-                    ),
-                    #[cfg(not(unix))]
-                    file_id: None,
-                })
-            })
-            .collect::<std::result::Result<Vec<_>, io::Error>>()
-            .map_err(Into::into)
+        let path = self.relative(path)?;
+        self.check_readable(&path)?;
+        Ok(self.volume.list(&path)?)
     }
 
     fn create_dir(&self, path: &Path) -> Result<()> {
-        fs::create_dir(self.entry(path)?).map_err(Into::into)
+        self.volume.create_folder(&self.relative(path)?, 0o777)?;
+        Ok(())
     }
 
     fn remove_dir(&self, path: &Path) -> Result<()> {
-        let place = self.below_root(path)?;
-
-        let host = fs::symlink_metadata(&place)?;
-        // https://github.com/rust-lang/rust/issues/86442
-        // DirectoryNotEmpty is not implemented consistently
-        if host.is_dir()
-            && self
-                .target(path)
-                .is_ok_and(|folder| fs::read_dir(&folder).is_ok_and(|mut s| s.next().is_some()))
-        {
-            return Err(FsError::DirectoryNotEmpty);
-        }
-        fs::remove_dir(&place)?;
+        let path = self.below_root(path)?;
+        let host = self.volume.stat_itself(&path)?;
+        self.volume.remove_folder(&path)?;
         self.notes.forget_with_last_name(&host);
         Ok(())
     }
 
     fn rename<'a>(&'a self, from: &'a Path, to: &'a Path) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            fs::rename(self.below_root(from)?, self.below_root(to)?).map_err(Into::into)
+            self.volume
+                .rename(&self.below_root(from)?, &self.below_root(to)?)?;
+            Ok(())
         })
     }
 
     // Creates the link on disk. Without this method, WASIX only keeps the link
     // in memory, and it is lost when the program exits.
     fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
-        fs::hard_link(self.entry(source)?, self.entry(target)?).map_err(Into::into)
+        self.volume
+            .add_name(&self.relative(source)?, &self.relative(target)?)?;
+        Ok(())
     }
 
     fn remove_file(&self, path: &Path) -> Result<()> {
-        let place = self.below_root(path)?;
-        let host = fs::symlink_metadata(&place).ok();
-        fs::remove_file(&place)?;
+        let path = self.below_root(path)?;
+        let host = self.volume.stat_itself(&path).ok();
+        self.volume.remove_file(&path)?;
         if let Some(host) = host {
             self.notes.forget_with_last_name(&host);
         }
@@ -383,36 +378,59 @@ impl crate::FileSystem for FileSystem {
     }
 
     fn lock_key_at(&self, path: &Path) -> Option<FileKey> {
-        host_lock_key(&fs::metadata(self.target(path).ok()?).ok()?)
+        host_lock_key(&self.volume.stat(&self.relative(path).ok()?).ok()?)
     }
 
     fn metadata(&self, path: &Path) -> Result<Metadata> {
-        self.host_metadata(fs::metadata(self.target(path)?)?)
+        self.host_metadata(self.volume.stat(&self.relative(path)?)?)
     }
 
     fn symlink_metadata(&self, path: &Path) -> Result<Metadata> {
-        self.host_metadata(fs::symlink_metadata(self.entry(path)?)?)
+        self.host_metadata(self.volume.stat_itself(&self.relative(path)?)?)
     }
 
     fn statfs(&self, path: &Path) -> Result<crate::FsStats> {
-        crate::host_statfs::host_statfs(&self.target(path)?).map_err(Into::into)
+        Ok(self.volume.statfs(&self.relative(path)?)?)
     }
 
     fn sync_dir(&self, path: &Path) -> Result<()> {
-        let place = self.target(path)?;
+        let path = self.relative(path)?;
 
-        if !fs::metadata(&place)?.is_dir() {
+        if !self.volume.stat(&path)?.is_dir() {
             return Err(FsError::BaseNotDirectory);
         }
         // A directory opened read-only flushes its entries with fsync on
         // Unix. Windows has no handle to flush a directory through.
         #[cfg(unix)]
-        fs::File::open(&place)?.sync_all()?;
+        self.open_folder(&path)?.sync_all()?;
         Ok(())
     }
 }
 
-fn file_type_of(filetype: std::fs::FileType) -> FileType {
+/// The entries of a folder, from the standard library. The type of an entry comes with its name on most systems, so only
+/// the folder itself is asked.
+pub(crate) fn listed_by_the_host(folder: &Path) -> io::Result<Vec<ListedEntry>> {
+    #[cfg(unix)]
+    let device = std::os::unix::fs::MetadataExt::dev(&fs::metadata(folder)?);
+
+    fs::read_dir(folder)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok(ListedEntry {
+                name: entry.file_name(),
+                file_type: file_type_of(entry.file_type()?),
+                #[cfg(unix)]
+                file_id: Some(
+                    FileKey::host(device, std::os::unix::fs::DirEntryExt::ino(&entry)).number(),
+                ),
+                #[cfg(not(unix))]
+                file_id: None,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn file_type_of(filetype: std::fs::FileType) -> FileType {
     let (char_device, block_device, socket, fifo) = {
         #[cfg(unix)]
         {
@@ -501,14 +519,11 @@ impl crate::FileOpener for FileSystem {
         path: &Path,
         conf: &OpenOptionsConfig,
     ) -> Result<Box<dyn VirtualFile + Send + Sync + 'static>> {
-        // before the open, which can empty the file
-        if conf.read()
-            && !self.notes.is_empty()
-            && let Ok(place) = self.target(path)
-        {
-            self.check_readable(&place)?;
-        }
         let path = self.relative(path)?;
+        // before the open, which can empty the file
+        if conf.read() {
+            self.check_readable(&path)?;
+        }
 
         // TODO: handle create implying write, etc.
         let read = conf.read();
@@ -550,7 +565,7 @@ impl crate::FileOpener for FileSystem {
         if let Some(mode) = create_mode {
             self.notes.set_mode(&file, mode)?;
         }
-        let host_path = self.volume.root().join(&path);
+        let host_path = self.volume.root().unwrap_or(Path::new("")).join(&path);
         let mut file = File::new(self.handle.clone(), file, host_path, read, write, append);
         file.origin = Some(Origin {
             volume: self.volume.clone(),
@@ -806,7 +821,7 @@ impl VirtualFile for File {
 
     fn unlink(&mut self) -> Result<()> {
         match &self.origin {
-            Some(origin) => fs::remove_file(origin.volume.entry(&origin.path)?),
+            Some(origin) => origin.volume.remove_file(&origin.path),
             None => fs::remove_file(&self.host_path),
         }
         .map_err(Into::into)
