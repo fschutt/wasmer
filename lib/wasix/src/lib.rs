@@ -173,6 +173,12 @@ pub enum SpawnError {
         module_hash: wasmer_types::ModuleHash,
         error: wasmer::CompileError,
     },
+    /// The program is not the one whose hash the package states.
+    #[error("the package states the hash {stated} for its program, and the program has {computed}")]
+    WrongHash {
+        stated: wasmer_types::ModuleHash,
+        computed: wasmer_types::ModuleHash,
+    },
     /// Invalid ABI
     #[error("Wasmer process has an invalid ABI")]
     InvalidABI,

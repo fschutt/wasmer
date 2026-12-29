@@ -651,6 +651,18 @@ pub async fn load_module(
         }
     }
 
+    // The code is saved under this hash, and every program that names the same hash gets it from
+    // then on. The hash of a package is only what the package says, so it is compared here. The
+    // compiler gets a copy: a package can be mapped from a file that somebody changes meanwhile.
+    let wasm = input.wasm().to_vec();
+    let computed = ModuleHash::new(&wasm);
+    if computed != wasm_hash {
+        return Err(crate::SpawnError::WrongHash {
+            stated: wasm_hash,
+            computed,
+        });
+    }
+
     let res = if let Some(progress) = on_progress {
         #[allow(unused_variables)]
         let p = CompilationProgressCallback::new(move |p| {
@@ -660,17 +672,17 @@ pub async fn load_module(
         {
             if engine.is_sys() {
                 use wasmer::sys::NativeEngineExt;
-                engine.new_module_with_progress(input.wasm(), p)
+                engine.new_module_with_progress(&wasm, p)
             } else {
-                Module::new(&engine, input)
+                Module::new(&engine, &wasm)
             }
         }
         #[cfg(not(feature = "sys"))]
         {
-            Module::new(&engine, input)
+            Module::new(&engine, &wasm)
         }
     } else {
-        Module::new(&engine, input)
+        Module::new(&engine, &wasm)
     };
 
     let module = res.map_err(|err| crate::SpawnError::CompileError {
@@ -678,7 +690,6 @@ pub async fn load_module(
         error: err,
     })?;
 
-    // TODO: pass a [`HashedModule`] struct that is safe by construction.
     if let Err(e) = module_cache.save(wasm_hash, engine, &module).await {
         tracing::warn!(
             %wasm_hash,
@@ -1336,6 +1347,10 @@ impl Runtime for OverriddenRuntime {
         }
     }
 }
+
+#[cfg(all(test, feature = "sys-thread"))]
+#[path = "load_module_test.rs"]
+mod load_module_test;
 
 #[cfg(test)]
 mod tests {

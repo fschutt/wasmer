@@ -1849,6 +1849,7 @@ pub(crate) fn conv_spawn_err_to_errno(err: &SpawnError) -> Errno {
         SpawnError::Unsupported
         | SpawnError::InvalidShebang { .. }
         | SpawnError::CompileError { .. }
+        | SpawnError::WrongHash { .. }
         | SpawnError::InvalidWasmer
         | SpawnError::ModuleLoad { .. } => Errno::Noexec,
         SpawnError::ShebangLoop => Errno::Loop,
