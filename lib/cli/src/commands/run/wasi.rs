@@ -1137,7 +1137,7 @@ mod tests {
             #[clap(flatten)]
             wasi: Wasi,
         }
-        Line::try_parse_from([&["run"], words].concat())
+        Line::try_parse_from([&["run"][..], words].concat())
             .map(|line| line.wasi)
             .map_err(|why| why.to_string())
     }

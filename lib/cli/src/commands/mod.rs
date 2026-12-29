@@ -14,6 +14,7 @@ mod cron;
 pub(crate) mod domain;
 mod gen_completions;
 mod gen_manpage;
+mod imports;
 mod init;
 mod inspect;
 #[cfg(feature = "journal")]
@@ -41,8 +42,8 @@ pub use wast::*;
 #[cfg(feature = "journal")]
 pub use self::journal::*;
 pub use self::{
-    add::*, auth::*, cache::*, config::*, container::*, init::*, inspect::*, package::*,
-    publish::*, run::Run, self_update::*, validate::*,
+    add::*, auth::*, cache::*, config::*, container::*, imports::Imports, init::*, inspect::*,
+    package::*, publish::*, run::Run, self_update::*, validate::*,
 };
 use crate::error::PrettyError;
 use git_version::git_version;
@@ -172,6 +173,7 @@ impl WasmerCmd {
             Some(Cmd::Compile(compile)) => compile.execute(),
             Some(Cmd::Config(config)) => config.run(),
             Some(Cmd::Inspect(inspect)) => inspect.execute(),
+            Some(Cmd::Imports(imports)) => imports.execute(),
             Some(Cmd::Init(init)) => init.run(),
             Some(Cmd::Login(login)) => login.run(),
             Some(Cmd::Auth(auth)) => auth.run(),
@@ -346,6 +348,9 @@ enum Cmd {
     /// Compile a WebAssembly binary
     #[cfg(feature = "compiler")]
     Compile(Compile),
+
+    /// Print the functions that a guest can import from this program
+    Imports(Imports),
 
     /// Get various configuration information needed
     /// to compile programs which use Wasmer
