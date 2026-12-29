@@ -35,6 +35,7 @@ use crate::{AuthoringError, WasmerPackageError};
 use super::{
     MemoryVolume, Strictness,
     manifest::wasmer_manifest_to_webc,
+    places,
     volume::{WasmerPackageVolume, fs::FsVolume},
 };
 
@@ -276,7 +277,7 @@ impl Package {
 
         let mut atoms = BTreeMap::<String, OwnedBuffer>::new();
         for atom in manifest.atoms.keys() {
-            let path = base_dir.path().join(atom);
+            let path = places::inside(base_dir.path(), Path::new(atom))?;
 
             let contents =
                 std::fs::read(&path).map_err(|e| AuthoringError::FileRead { path, error: e })?;
@@ -292,7 +293,7 @@ impl Package {
                 let path = entry.volume_name.strip_prefix('/').ok_or_else(|| {
                     AuthoringError::MalformedPath(PathBuf::from(&entry.volume_name))
                 })?;
-                let path = base_dir.path().join(path);
+                let path = places::inside(base_dir.path(), Path::new(path))?;
                 dirs.insert(path);
 
                 volumes.insert(
@@ -320,7 +321,8 @@ impl Package {
                 let path = license_file.path.strip_prefix('/').ok_or_else(|| {
                     AuthoringError::MalformedPath(PathBuf::from(&license_file.path))
                 })?;
-                let path = base_dir.path().join(FsVolume::METADATA).join(path);
+                let path = Path::new(FsVolume::METADATA).join(path);
+                let path = places::inside(base_dir.path(), &path)?;
 
                 files.insert(path);
             }
@@ -329,7 +331,8 @@ impl Package {
                 let path = readme_file.path.strip_prefix('/').ok_or_else(|| {
                     AuthoringError::MalformedPath(PathBuf::from(&readme_file.path))
                 })?;
-                let path = base_dir.path().join(FsVolume::METADATA).join(path);
+                let path = Path::new(FsVolume::METADATA).join(path);
+                let path = places::inside(base_dir.path(), &path)?;
 
                 files.insert(path);
             }
@@ -406,6 +409,8 @@ impl Package {
         if strictness.is_strict() {
             wasmer_toml.validate()?;
         }
+
+        places::check(&wasmer_toml, base_dir.path())?;
 
         let (mut manifest, atoms) =
             wasmer_manifest_to_webc(&wasmer_toml, base_dir.path(), strictness)?;

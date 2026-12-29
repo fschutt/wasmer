@@ -2,6 +2,7 @@
 pub(crate) mod manifest;
 #[allow(clippy::module_inception)]
 pub(crate) mod package;
+mod places;
 pub(crate) mod strictness;
 pub(crate) mod volume;
 
