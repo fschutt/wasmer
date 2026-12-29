@@ -4,6 +4,8 @@
 mod handed;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod handed_folder;
+#[cfg(unix)]
+mod handed_program;
 #[cfg(target_os = "linux")]
 mod last_filter;
 mod package_source;
@@ -40,7 +42,7 @@ use url::Url;
 use wasmer::sys::NativeEngineExt;
 use wasmer::{
     AsStoreMut, DeserializeError, Engine, Function, Imports, Instance, Module, RuntimeError, Store,
-    Type, TypedFunction, Value, wat2wasm,
+    Type, TypedFunction, Value,
 };
 
 use wasmer_types::{Features, target::Target};
@@ -73,15 +75,16 @@ use webc::Container;
 use webc::metadata::Manifest;
 
 use crate::{
-    backend::RuntimeOptions,
-    commands::run::{target::TargetOnDisk, wasi::Wasi},
-    config::WasmerEnv,
-    error::PrettyError,
+    backend::RuntimeOptions, commands::run::wasi::Wasi, config::WasmerEnv, error::PrettyError,
     logging::Output,
 };
 
+#[cfg(unix)]
+use self::handed_program::HandedProgram;
 use self::{
-    package_source::CliPackageSource, runtime::MonitoringRuntime, target::ExecutableTarget,
+    package_source::CliPackageSource,
+    runtime::MonitoringRuntime,
+    target::{ExecutableTarget, ProgramName},
 };
 
 const TICK: Duration = Duration::from_millis(250);
@@ -111,6 +114,9 @@ pub struct Run {
     #[clap(long = "experimental-napi")]
     experimental_napi: bool,
     /// The file, URL, or package to run.
+    ///
+    /// `handle:5` is the open file with the number 5, which the program that starts this one hands over. A module can get the
+    /// path under which the guest knows it: `handle:5:/app/server.wasm`.
     #[clap(value_parser = CliPackageSource::infer)]
     input: CliPackageSource,
     /// Command-line arguments passed to the package
@@ -222,52 +228,11 @@ impl Run {
             filter.set().context("--last-filter")?;
         }
 
-        // Get the input file path
-        let mut wasm_bytes: Option<Vec<u8>> = None;
-
-        // Try to detect WebAssembly features before selecting a backend
         tracing::info!("Input source: {:?}", self.input);
-        if let CliPackageSource::File(path) = &self.input {
-            tracing::info!("Input file path: {}", path.display());
-
-            // Try to read and detect any file that exists, regardless of extension
-            let target = TargetOnDisk::from_file(path);
-            if let Ok(target) = target {
-                match target {
-                    TargetOnDisk::WebAssemblyBinary => {
-                        if let Ok(data) = std::fs::read(path) {
-                            wasm_bytes = Some(data);
-                        } else {
-                            tracing::info!("Failed to read file: {}", path.display());
-                        }
-                    }
-                    TargetOnDisk::Wat => match std::fs::read(path) {
-                        Ok(data) => match wat2wasm(&data) {
-                            Ok(wasm) => {
-                                wasm_bytes = Some(wasm.to_vec());
-                            }
-                            Err(e) => {
-                                tracing::info!(
-                                    "Failed to convert WAT to Wasm for {}: {e}",
-                                    path.display()
-                                );
-                            }
-                        },
-                        Err(e) => {
-                            tracing::info!("Failed to read WAT file {}: {e}", path.display());
-                        }
-                    },
-                    _ => {}
-                }
-            } else {
-                tracing::info!(
-                    "Failed to read file for feature detection: {}",
-                    path.display()
-                );
-            }
-        } else {
-            tracing::info!("Input is not a file, skipping WebAssembly feature detection");
-        }
+        let wasm_bytes = match self.input.program_file()? {
+            Some(mut program) => program.wasm()?,
+            None => None,
+        };
 
         // Get engine with feature-based backend selection if possible
         let mut engine = match &wasm_bytes {
@@ -277,7 +242,7 @@ impl Run {
                 self.rt.get_engine_for_module(
                     wasm_bytes,
                     &Target::default(),
-                    Some(self.env.cache_dir()),
+                    self.wasi.features_dir(&self.env),
                 )?
             }
             None => {
@@ -291,6 +256,8 @@ impl Run {
                 }
             }
         };
+
+        drop(wasm_bytes);
 
         let engine_kind = engine.deterministic_id();
         tracing::info!("Executing on backend {engine_kind:?}");
@@ -348,8 +315,8 @@ impl Run {
                 ExecutableTarget::WebAssembly {
                     module,
                     module_hash,
-                    path,
-                } => self.execute_wasm(&path, module, module_hash, runtime.clone()),
+                    name,
+                } => self.execute_wasm(&name, module, module_hash, runtime.clone()),
                 ExecutableTarget::Package(pkg) => {
                     // Check if we should update the engine based on the WebC package features
                     if let Some(cmd) = pkg.get_entrypoint_command()
@@ -433,13 +400,13 @@ impl Run {
     #[tracing::instrument(skip_all)]
     fn execute_wasm(
         &self,
-        path: &Path,
+        name: &ProgramName,
         module: Module,
         module_hash: ModuleHash,
         runtime: Arc<dyn Runtime + Send + Sync>,
     ) -> Result<(), Error> {
         if wasmer_wasix::is_wasi_module(&module) || wasmer_wasix::is_wasix_module(&module) {
-            self.execute_wasi_module(path, module, module_hash, runtime)
+            self.execute_wasi_module(name, module, module_hash, runtime)
         } else {
             self.execute_pure_wasm_module(&module)
         }
@@ -479,6 +446,12 @@ impl Run {
         let mut dependencies = Vec::new();
 
         for name in &self.wasi.uses {
+            #[cfg(unix)]
+            if let Some(program) = HandedProgram::infer(name) {
+                let program = program.map_err(Error::msg)?.file()?;
+                dependencies.push(*program.package(runtime)?);
+                continue;
+            }
             let specifier = name
                 .parse::<PackageSource>()
                 .with_context(|| format!("Unable to parse \"{name}\" as a package specifier"))?;
@@ -633,7 +606,7 @@ impl Run {
     #[tracing::instrument(skip_all)]
     fn execute_wasi_module(
         &self,
-        wasm_path: &Path,
+        name: &ProgramName,
         module: Module,
         module_hash: ModuleHash,
         runtime: Arc<dyn Runtime + Send + Sync>,
@@ -646,16 +619,22 @@ impl Run {
         // A module inside a mapped directory runs under its guest path: that
         // is its argv[0] and the target of /proc/self/exe. Elsewhere it keeps
         // the host path as argv[0] and has no /proc/self/exe.
-        let (_, mapped_directories) = self.wasi.build_mapped_directories(is_wasix)?;
-        let guest_path = wasm_path.canonicalize().ok().and_then(|host| {
-            wasmer_wasix::runners::guest_path_of_host_file(&mapped_directories, &host)
-        });
+        let guest_path = match name {
+            ProgramName::Host(path) => {
+                let (_, mapped_directories) = self.wasi.build_mapped_directories(is_wasix)?;
+                path.canonicalize().ok().and_then(|host| {
+                    wasmer_wasix::runners::guest_path_of_host_file(&mapped_directories, &host)
+                })
+            }
+            ProgramName::Guest(path) => Some(path.clone()),
+            ProgramName::Handle(_) => None,
+        };
         let program_name = match &guest_path {
             Some(guest_path) => {
                 runner.with_exe_path(guest_path.clone());
                 guest_path.clone()
             }
-            None => wasm_path.display().to_string(),
+            None => name.to_string(),
         };
         runner.run_wasm(
             RuntimeOrEngine::Runtime(runtime),
@@ -1040,6 +1019,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use wasmer::wat2wasm;
     use wasmer_wasix::{
         PluggableRuntime, WasiError, runtime::task_manager::tokio::TokioTaskManager,
     };

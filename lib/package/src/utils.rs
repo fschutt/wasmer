@@ -50,10 +50,23 @@ pub fn from_disk(path: impl AsRef<Path>) -> Result<Container, WasmerPackageError
         .into());
     }
 
-    let mut f = File::open(path).map_err(|error| ContainerError::Open {
+    let file = File::open(path).map_err(|error| ContainerError::Open {
         error,
         path: path.to_path_buf(),
     })?;
+    from_open_file(file, path)
+}
+
+/// The package in a file that is open already, from its first byte. `name` stands for the file in the message of an error.
+pub fn from_open_file(
+    mut f: File,
+    name: impl AsRef<Path>,
+) -> Result<Container, WasmerPackageError> {
+    let unread = |error| ContainerError::Read {
+        path: name.as_ref().to_path_buf(),
+        error,
+    };
+    f.rewind().map_err(unread)?;
 
     if is_tarball(&mut f) {
         #[cfg(feature = "authoring")]
@@ -73,10 +86,7 @@ pub fn from_disk(path: impl AsRef<Path>) -> Result<Container, WasmerPackageError
             let mut buffer = Vec::new();
             f.rewind()
                 .and_then(|_| f.read_to_end(&mut buffer))
-                .map_err(|error| ContainerError::Read {
-                    path: path.to_path_buf(),
-                    error,
-                })?;
+                .map_err(unread)?;
 
             Container::from_bytes_and_version(buffer.into(), other).map_err(Into::into)
         }

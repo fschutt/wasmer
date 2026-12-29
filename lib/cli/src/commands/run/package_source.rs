@@ -10,11 +10,16 @@ use wasmer_wasix::{
     Runtime, bin_factory::BinaryPackage, runtime::task_manager::VirtualTaskManagerExt as _,
 };
 
-use super::ExecutableTarget;
+#[cfg(unix)]
+use super::handed_program::HandedProgram;
+use super::{ExecutableTarget, target::ProgramFile};
 
 /// CLI representation of a target to execute.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum CliPackageSource {
+    /// An open file that the program which starts this one has handed over.
+    #[cfg(unix)]
+    Handed(HandedProgram),
     /// A file on disk (`*.wasm`, `*.webc`, etc.).
     File(PathBuf),
     /// A directory containing a `wasmer.toml` file
@@ -25,6 +30,11 @@ pub enum CliPackageSource {
 
 impl CliPackageSource {
     pub fn infer(s: &str) -> Result<CliPackageSource, Error> {
+        #[cfg(unix)]
+        if let Some(program) = HandedProgram::infer(s) {
+            return program.map(Self::Handed).map_err(Error::msg);
+        }
+
         let path = Path::new(s);
         if path.is_file() {
             return Ok(Self::File(path.to_path_buf()));
@@ -41,6 +51,16 @@ impl CliPackageSource {
         ))
     }
 
+    /// The file of the program, when it is one file.
+    pub fn program_file(&self) -> Result<Option<ProgramFile>, Error> {
+        match self {
+            #[cfg(unix)]
+            Self::Handed(program) => program.file().map(Some),
+            Self::File(path) => ProgramFile::open(path).map(Some),
+            Self::Dir(_) | Self::Package(_) => Ok(None),
+        }
+    }
+
     /// Try to resolve the [`PackageSource`] to an executable artifact.
     ///
     /// This will try to automatically download and cache any resources from the
@@ -52,7 +72,9 @@ impl CliPackageSource {
         pb: &ProgressBar,
     ) -> Result<ExecutableTarget, Error> {
         match self {
-            Self::File(path) => ExecutableTarget::from_file(path, rt, pb),
+            #[cfg(unix)]
+            Self::Handed(program) => ExecutableTarget::from_file(program.file()?, rt, pb),
+            Self::File(path) => ExecutableTarget::from_file(ProgramFile::open(path)?, rt, pb),
             Self::Dir(d) => ExecutableTarget::from_dir(d, rt, pb),
             Self::Package(pkg) => {
                 pb.set_message("Loading from the registry");
@@ -70,6 +92,8 @@ impl CliPackageSource {
 impl std::fmt::Display for CliPackageSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(unix)]
+            Self::Handed(program) => write!(f, "{program}"),
             Self::File(path) | Self::Dir(path) => {
                 write!(f, "{}", path.display())
             }
