@@ -385,7 +385,7 @@ struct LoopbackTcpListenerState {
     handler: Option<Box<dyn InterestHandler + Send + Sync>>,
     addr_local: SocketAddr,
     ttl: u8,
-    backlog: VecDeque<TcpSocketHalf>,
+    backlog: VecDeque<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)>,
     wakers: Vec<Waker>,
 }
 
@@ -412,14 +412,26 @@ impl LoopbackTcpListener {
         let (mut half1, half2) =
             TcpSocketHalf::channel(DEFAULT_MAX_BUFFER_SIZE, state.addr_local, addr_local);
         half1.set_ttl(u32::from(state.ttl)).ok();
+        state.push(Box::new(half1), addr_local);
+        half2
+    }
 
-        state.backlog.push_back(half1);
-        if let Some(handler) = state.handler.as_mut() {
+    /// Gives a connection that was made elsewhere to whoever accepts next. When `most` wait already it is closed.
+    pub fn push(&self, socket: Box<dyn VirtualTcpSocket + Sync>, peer: SocketAddr, most: usize) {
+        let mut state = self.state.lock().unwrap();
+        if state.backlog.len() < most {
+            state.push(socket, peer);
+        }
+    }
+}
+
+impl LoopbackTcpListenerState {
+    fn push(&mut self, socket: Box<dyn VirtualTcpSocket + Sync>, peer: SocketAddr) {
+        self.backlog.push_back((socket, peer));
+        if let Some(handler) = self.handler.as_mut() {
             handler.push_interest(InterestType::Readable);
         }
-        state.wakers.drain(..).for_each(|w| w.wake());
-
-        half2
+        self.wakers.drain(..).for_each(|w| w.wake());
     }
 }
 
@@ -450,12 +462,7 @@ impl VirtualTcpListener for LoopbackTcpListener {
         &mut self,
     ) -> crate::Result<(Box<dyn crate::VirtualTcpSocket + Sync>, SocketAddr)> {
         let mut state = self.state.lock().unwrap();
-        let next = state.backlog.pop_front();
-        if let Some(next) = next {
-            let peer = next.addr_peer()?;
-            return Ok((Box::new(next), peer));
-        }
-        Err(NetworkError::WouldBlock)
+        state.backlog.pop_front().ok_or(NetworkError::WouldBlock)
     }
 
     fn set_handler(
@@ -484,6 +491,61 @@ impl VirtualTcpListener for LoopbackTcpListener {
     fn ttl(&self) -> crate::Result<u8> {
         let state = self.state.lock().unwrap();
         Ok(state.ttl)
+    }
+}
+
+/// A [`LoopbackTcpListener`] with what it took, a name or a port. `T` frees that when the listener is closed.
+#[derive(Debug)]
+pub struct KeepingListener<T> {
+    inner: LoopbackTcpListener,
+    _taken: T,
+}
+
+impl<T> KeepingListener<T> {
+    pub fn new(inner: LoopbackTcpListener, taken: T) -> Self {
+        Self {
+            inner,
+            _taken: taken,
+        }
+    }
+}
+
+impl<T: std::fmt::Debug + Send + Sync + 'static> VirtualIoSource for KeepingListener<T> {
+    fn remove_handler(&mut self) {
+        self.inner.remove_handler()
+    }
+
+    fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<usize>> {
+        self.inner.poll_read_ready(cx)
+    }
+
+    fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<usize>> {
+        self.inner.poll_write_ready(cx)
+    }
+}
+
+impl<T: std::fmt::Debug + Send + Sync + 'static> VirtualTcpListener for KeepingListener<T> {
+    fn try_accept(&mut self) -> crate::Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
+        self.inner.try_accept()
+    }
+
+    fn set_handler(
+        &mut self,
+        handler: Box<dyn InterestHandler + Send + Sync>,
+    ) -> crate::Result<()> {
+        self.inner.set_handler(handler)
+    }
+
+    fn addr_local(&self) -> crate::Result<SocketAddr> {
+        self.inner.addr_local()
+    }
+
+    fn set_ttl(&mut self, ttl: u8) -> crate::Result<()> {
+        self.inner.set_ttl(ttl)
+    }
+
+    fn ttl(&self) -> crate::Result<u8> {
+        self.inner.ttl()
     }
 }
 

@@ -9,11 +9,10 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
 
-use crate::loopback::LoopbackTcpListener;
+use crate::NetworkError;
+use crate::loopback::{KeepingListener, LoopbackTcpListener};
 use crate::tcp_pair::TcpSocketHalf;
-use crate::{InterestHandler, NetworkError, VirtualIoSource, VirtualTcpListener, VirtualTcpSocket};
 
 /// The IP address the in-memory halves carry; AF_UNIX sockets have none, and
 /// the engine reports their paths instead.
@@ -84,12 +83,14 @@ impl UnixSocketRegistry {
                 inner: inner.clone(),
             },
         );
-        Ok(UnixListener {
-            registry: Arc::downgrade(self),
-            name,
-            id,
+        Ok(KeepingListener::new(
             inner,
-        })
+            ListenerName {
+                registry: Arc::downgrade(self),
+                name,
+                id,
+            },
+        ))
     }
 
     /// Connects to the listener on `name`, and gives the name as the listener
@@ -133,21 +134,17 @@ impl Drop for NameClaim {
 }
 
 /// A listening AF_UNIX socket. Dropping it (closing the last fd) frees its name.
+pub type UnixListener = KeepingListener<ListenerName>;
+
+/// The name that a [`UnixListener`] has until it is closed.
 #[derive(Debug)]
-pub struct UnixListener {
+pub struct ListenerName {
     registry: Weak<UnixSocketRegistry>,
     name: Vec<u8>,
     id: u64,
-    inner: LoopbackTcpListener,
 }
 
-impl UnixListener {
-    pub fn name(&self) -> &[u8] {
-        &self.name
-    }
-}
-
-impl Drop for UnixListener {
+impl Drop for ListenerName {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
             registry.release(&self.name, self.id);
@@ -155,54 +152,17 @@ impl Drop for UnixListener {
     }
 }
 
-impl VirtualIoSource for UnixListener {
-    fn remove_handler(&mut self) {
-        self.inner.remove_handler()
-    }
-
-    fn poll_read_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<usize>> {
-        self.inner.poll_read_ready(cx)
-    }
-
-    fn poll_write_ready(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<usize>> {
-        self.inner.poll_write_ready(cx)
-    }
-}
-
-impl VirtualTcpListener for UnixListener {
-    fn try_accept(&mut self) -> crate::Result<(Box<dyn VirtualTcpSocket + Sync>, SocketAddr)> {
-        self.inner.try_accept()
-    }
-
-    fn set_handler(
-        &mut self,
-        handler: Box<dyn InterestHandler + Send + Sync>,
-    ) -> crate::Result<()> {
-        self.inner.set_handler(handler)
-    }
-
-    fn addr_local(&self) -> crate::Result<SocketAddr> {
-        Ok(UNIX_PLACEHOLDER_ADDR)
-    }
-
-    fn set_ttl(&mut self, ttl: u8) -> crate::Result<()> {
-        self.inner.set_ttl(ttl)
-    }
-
-    fn ttl(&self) -> crate::Result<u8> {
-        self.inner.ttl()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VirtualConnectedSocket;
+    use crate::{VirtualConnectedSocket, VirtualTcpListener};
 
     #[test]
     fn a_name_has_one_listener_until_it_closes() {
         let reg = UnixSocketRegistry::new();
-        let l = reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec()).unwrap();
+        let l = reg
+            .listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec())
+            .unwrap();
         assert!(matches!(
             reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec()),
             Err(NetworkError::AddressInUse)
@@ -210,17 +170,15 @@ mod tests {
         assert!(reg.is_listening(b"/run/a.sock"));
         drop(l);
         assert!(!reg.is_listening(b"/run/a.sock"));
-        reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec()).unwrap();
+        reg.listen(b"/run/a.sock".to_vec(), b"a.sock".to_vec())
+            .unwrap();
     }
 
     #[test]
     fn an_abstract_name_belongs_to_one_socket_until_it_closes() {
         let reg = UnixSocketRegistry::new();
         let bound = reg.claim(b"\0a").unwrap();
-        assert!(matches!(
-            reg.claim(b"\0a"),
-            Err(NetworkError::AddressInUse)
-        ));
+        assert!(matches!(reg.claim(b"\0a"), Err(NetworkError::AddressInUse)));
         reg.claim(b"\0b").unwrap();
         drop(bound);
         reg.claim(b"\0a").unwrap();
@@ -238,7 +196,9 @@ mod tests {
     #[test]
     fn a_connection_is_accepted_and_carries_bytes_both_ways() {
         let reg = UnixSocketRegistry::new();
-        let mut l = reg.listen(b"\0abstract".to_vec(), b"\0abstract".to_vec()).unwrap();
+        let mut l = reg
+            .listen(b"\0abstract".to_vec(), b"\0abstract".to_vec())
+            .unwrap();
         let (mut client, name) = reg.connect(b"\0abstract").unwrap();
         assert_eq!(name, b"\0abstract");
         let (mut server, _) = l.try_accept().unwrap();

@@ -69,8 +69,9 @@ impl fmt::Debug for Auth {
     }
 }
 
+/// The names that the guest asked for, and the made-up address of each.
 #[derive(Debug, Default)]
-struct Names {
+pub(crate) struct Names {
     by_name: HashMap<String, Ipv4Addr>,
     /// The name at place N has the address `FIRST + N`.
     in_order: Vec<String>,
@@ -93,6 +94,45 @@ impl Names {
     fn name_of(&self, address: Ipv4Addr) -> Option<&str> {
         let place = u32::from(address).checked_sub(FIRST)? as usize;
         self.in_order.get(place).map(String::as_str)
+    }
+
+    /// The address that the guest gets for a name.
+    pub(crate) fn resolve(&mut self, host: &str) -> Result<IpAddr> {
+        let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        if let Ok(ip) = literal.unwrap_or(host).parse::<IpAddr>() {
+            return Ok(ip);
+        }
+        let Some(name) = name_of_host(host) else {
+            tracing::warn!("a name that is no name of a host was asked for");
+            return Err(NetworkError::InvalidInput);
+        };
+        if name == "localhost" || name.ends_with(".localhost") {
+            return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        }
+        let address = self.address_of(name).ok_or_else(|| {
+            tracing::warn!(most = MOST_NAMES, "the guest asked for too many names");
+            NetworkError::InsufficientMemory
+        })?;
+        Ok(IpAddr::V4(address))
+    }
+
+    /// The host outside of this machine that a guest means with an address: the name that got it, or the address itself.
+    /// `None`: an address of this machine, a made-up one without a name, or one of a group.
+    pub(crate) fn host_of(&self, ip: IpAddr) -> Option<String> {
+        let ip = match ip {
+            // `::ffff:198.18.0.1` is the address of a name too
+            IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+            ip => ip,
+        };
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+            return None;
+        }
+        match ip {
+            IpAddr::V4(ip) if (RANGE.0..=RANGE.1).contains(&u32::from(ip)) => {
+                self.name_of(ip).map(str::to_string)
+            }
+            ip => Some(ip.to_string()),
+        }
     }
 }
 
@@ -165,22 +205,12 @@ impl ViaNetworking {
 
     /// What the guest wants to reach, as it stands behind `CONNECT`. `None`: nothing that the door is asked for.
     fn target_of(&self, peer: SocketAddr) -> Option<String> {
-        let ip = match peer.ip() {
-            // `::ffff:198.18.0.1` is the address of a name too
-            IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
-            ip => ip,
-        };
-        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || peer.port() == 0 {
-            return None;
-        }
         let port = peer.port();
-        match ip {
-            IpAddr::V4(ip) if (RANGE.0..=RANGE.1).contains(&u32::from(ip)) => {
-                let names = self.names.lock().ok()?;
-                names.name_of(ip).map(|name| format!("{name}:{port}"))
-            }
-            IpAddr::V4(ip) => Some(format!("{ip}:{port}")),
-            IpAddr::V6(ip) => Some(format!("[{ip}]:{port}")),
+        let host = self.names.lock().ok()?.host_of(peer.ip())?;
+        match host.contains(':') {
+            _ if port == 0 => None,
+            true => Some(format!("[{host}]:{port}")),
+            false => Some(format!("{host}:{port}")),
         }
     }
 
@@ -200,13 +230,11 @@ impl ViaNetworking {
         socket: &mut Box<dyn VirtualTcpSocket + Sync>,
         target: &str,
     ) -> Result<()> {
-        // made inside of the task: a thread of a guest is not in the context of the runtime
-        let wait = self.wait;
-        let mut limit = Limit(self.handle.spawn(async move { tokio::time::sleep(wait).await }));
+        let mut limit = Limit::after(&self.handle, self.wait);
         let greeting = self.greeting(target);
         let mut rest = greeting.as_bytes();
         while !rest.is_empty() {
-            limit.or(|cx| socket.poll_write_ready(cx)).await?;
+            limit.ready(|cx| socket.poll_write_ready(cx)).await?;
             match socket.try_send(rest) {
                 Ok(0) => return Err(NetworkError::ConnectionRefused),
                 Ok(sent) => rest = &rest[sent..],
@@ -220,7 +248,7 @@ impl ViaNetworking {
             if answer.len() >= LONGEST_ANSWER {
                 return Err(NetworkError::ConnectionRefused);
             }
-            if limit.or(|cx| socket.poll_read_ready(cx)).await? == 0 {
+            if limit.ready(|cx| socket.poll_read_ready(cx)).await? == 0 {
                 return Err(NetworkError::ConnectionRefused);
             }
             let mut byte = [MaybeUninit::new(0u8)];
@@ -260,25 +288,37 @@ fn name_of_host(host: &str) -> Option<String> {
     (host.len() <= 253 && host.split('.').all(label)).then(|| host.to_ascii_lowercase())
 }
 
-/// The end of the time for one introduction.
-struct Limit(JoinHandle<()>);
+/// The end of the time for an answer of the runner.
+pub(crate) struct Limit(JoinHandle<()>);
 
 impl Limit {
-    /// Waits for `ready`, no longer than the limit. A runtime without a clock counts as a limit that is over.
-    async fn or<T>(
+    pub(crate) fn after(handle: &Handle, wait: Duration) -> Limit {
+        // made inside of the task: a thread of a guest is not in the context of the runtime
+        Limit(handle.spawn(async move { tokio::time::sleep(wait).await }))
+    }
+
+    /// Waits for `ready`, and gives `None` when the time is over first. A runtime without a clock counts as a time that is
+    /// over.
+    pub(crate) async fn or<T>(
         &mut self,
-        mut ready: impl FnMut(&mut std::task::Context<'_>) -> Poll<Result<T>>,
-    ) -> Result<T> {
+        mut ready: impl FnMut(&mut std::task::Context<'_>) -> Poll<T>,
+    ) -> Option<T> {
         std::future::poll_fn(|cx| {
             if let Poll::Ready(done) = ready(cx) {
-                return Poll::Ready(done.map_err(|_| NetworkError::ConnectionRefused));
+                return Poll::Ready(Some(done));
             }
-            match Pin::new(&mut self.0).poll(cx) {
-                Poll::Ready(_) => Poll::Ready(Err(NetworkError::TimedOut)),
-                Poll::Pending => Poll::Pending,
-            }
+            Pin::new(&mut self.0).poll(cx).map(|_| None)
         })
         .await
+    }
+
+    /// [`Limit::or`] of a connection to the door, where every error is a door that stays closed.
+    async fn ready<T>(
+        &mut self,
+        ready: impl FnMut(&mut std::task::Context<'_>) -> Poll<Result<T>>,
+    ) -> Result<T> {
+        let done = self.or(ready).await.ok_or(NetworkError::TimedOut)?;
+        done.map_err(|_| NetworkError::ConnectionRefused)
     }
 }
 
@@ -296,25 +336,8 @@ impl VirtualNetworking for ViaNetworking {
         _port: Option<u16>,
         _dns_server: Option<IpAddr>,
     ) -> Result<Vec<IpAddr>> {
-        let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
-        if let Ok(ip) = literal.unwrap_or(host).parse::<IpAddr>() {
-            return Ok(vec![ip]);
-        }
-        let Some(name) = name_of_host(host) else {
-            tracing::warn!("a name that is no name of a host was asked for");
-            return Err(NetworkError::InvalidInput);
-        };
-        if name == "localhost" || name.ends_with(".localhost") {
-            return Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
-        }
         let mut names = self.names.lock().map_err(|_| NetworkError::Lock)?;
-        match names.address_of(name) {
-            Some(address) => Ok(vec![IpAddr::V4(address)]),
-            None => {
-                tracing::warn!(most = MOST_NAMES, "the guest asked for too many names");
-                Err(NetworkError::InsufficientMemory)
-            }
-        }
+        names.resolve(host).map(|ip| vec![ip])
     }
 
     async fn connect_tcp(

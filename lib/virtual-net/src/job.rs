@@ -16,7 +16,7 @@ use std::{
     mem::MaybeUninit,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr},
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, OwnedFd},
         unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
@@ -55,7 +55,18 @@ pub struct JobLoopback(Arc<Inner>);
 struct Inner {
     folder: PathBuf,
     selector: Arc<Selector>,
-    next: AtomicU16,
+    outgoing: Ports,
+}
+
+/// Gives the numbers of the ports from which connections come, one after the other.
+#[derive(Debug, Default)]
+pub(crate) struct Ports(AtomicU16);
+
+impl Ports {
+    pub(crate) fn next(&self) -> u16 {
+        let step = self.0.fetch_add(1, Ordering::Relaxed);
+        FIRST_FREE + (step.wrapping_add(std::process::id() as u16)) % (u16::MAX - FIRST_FREE)
+    }
 }
 
 impl Drop for Inner {
@@ -83,7 +94,7 @@ impl JobLoopback {
         Ok(JobLoopback(Arc::new(Inner {
             folder: folder.to_path_buf(),
             selector: Selector::new(),
-            next: AtomicU16::new(0),
+            outgoing: Ports::default(),
         })))
     }
 
@@ -99,8 +110,7 @@ impl JobLoopback {
     }
 
     fn free_port(&self) -> u16 {
-        let step = self.0.next.fetch_add(1, Ordering::Relaxed);
-        FIRST_FREE + (step.wrapping_add(std::process::id() as u16)) % (u16::MAX - FIRST_FREE)
+        self.0.outgoing.next()
     }
 
     /// Takes a port, and one that is free for port 0.
@@ -157,7 +167,7 @@ impl JobLoopback {
 }
 
 /// `::ffff:127.0.0.1` is 127.0.0.1.
-fn plain(ip: IpAddr) -> IpAddr {
+pub(crate) fn plain(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
         ip => ip,
@@ -165,7 +175,7 @@ fn plain(ip: IpAddr) -> IpAddr {
 }
 
 /// The loopback address of the family of an address.
-fn local(ip: IpAddr) -> IpAddr {
+pub(crate) fn local(ip: IpAddr) -> IpAddr {
     if plain(ip).is_ipv4() { Ipv4Addr::LOCALHOST.into() } else { Ipv6Addr::LOCALHOST.into() }
 }
 
@@ -402,7 +412,8 @@ impl VirtualIoSource for JobListener {
     }
 }
 
-/// A connection between two guests of the job.
+/// A connection between two guests of the job, or one that the runner made (`line.rs`). It is a stream of either family: what is
+/// called on it is the same for TCP.
 #[derive(Debug)]
 pub struct JobStream {
     stream: UnixStream,
@@ -430,6 +441,13 @@ impl JobStream {
     fn new(selector: Arc<Selector>, stream: UnixStream, own: SocketAddr, peer: SocketAddr) -> JobStream {
         let said = Settings { ttl: 64, nodelay: false, keepalive: false, dontroute: false, linger: None, sizes: (212_992, 212_992) };
         JobStream { stream, own, peer, selector, guard: HandlerGuardState::None, read: BytesMut::new(), said }
+    }
+
+    /// The connection of an open handle.
+    pub(crate) fn of_handle(selector: Arc<Selector>, handle: OwnedFd, own: SocketAddr, peer: SocketAddr) -> io::Result<JobStream> {
+        let stream = std::os::unix::net::UnixStream::from(handle);
+        stream.set_nonblocking(true)?;
+        Ok(JobStream::new(selector, UnixStream::from_std(stream), own, peer))
     }
 }
 

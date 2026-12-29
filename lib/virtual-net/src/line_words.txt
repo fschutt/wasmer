@@ -1,0 +1,19 @@
+# The words of the line between an engine and its runner, as bytes in hexadecimal digits. The tests of both sides read this file.
+# engine: number, 1 connect 2 take 3 listens 4 frees, length of the host, port, host
+# runner: number, 1 here 2 taken 3 visit 4 no, why (1 refused 2 port in use 3 timed out 4 name not known 5 too many), port
+both hello = 415a4c494e45 0001
+engine connect 17 127.0.0.1 3306 = 00000011 01 09 0cea 3132372e302e302e31
+engine connect 1 api.example.com 443 = 00000001 01 0f 01bb 6170692e6578616d706c652e636f6d
+engine connect 4294967295 2001:db8::7 65535 = ffffffff 01 0b ffff 323030313a6462383a3a37
+engine take 2 127.0.0.1 0 = 00000002 02 09 0000 3132372e302e302e31
+engine take 3 ::1 8080 = 00000003 02 03 1f90 3a3a31
+engine listens 2 = 00000002 03 00 0000
+engine frees 2 = 00000002 04 00 0000
+runner here 17 = 00000011 01 00 0000
+runner taken 2 49152 = 00000002 02 00 c000
+runner visit 2 = 00000002 03 00 0000
+runner no 1 refused = 00000001 04 01 0000
+runner no 1 port-in-use = 00000001 04 02 0000
+runner no 1 timed-out = 00000001 04 03 0000
+runner no 1 name-not-known = 00000001 04 04 0000
+runner no 1 too-many = 00000001 04 05 0000
