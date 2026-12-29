@@ -4,6 +4,7 @@ use super::{
 };
 use crate::{
     WasiRuntimeError,
+    allowed_imports::ImportNotAllowed,
     os::task::{
         process::{WasiProcessId, WasiProcessInner, wake_atomic_waiters},
         signal::default_action_terminates,
@@ -875,6 +876,8 @@ pub enum WasiThreadError {
     ExportError(ExportError),
     #[error("Failed to create additional imports - {0}")]
     AdditionalImportCreationFailed(Arc<anyhow::Error>),
+    #[error(transparent)]
+    ImportNotAllowed(ImportNotAllowed),
     #[error("Failed to prepare imports - {0}")]
     ImportPreparationFailed(Arc<anyhow::Error>),
     #[error("Failed to configure the new instance - {0}")]
@@ -899,6 +902,7 @@ impl From<WasiThreadError> for Errno {
             WasiThreadError::MemoryCreateFailed(_) => Errno::Nomem,
             WasiThreadError::ExportError(_) => Errno::Noexec,
             WasiThreadError::AdditionalImportCreationFailed(_) => Errno::Noexec,
+            WasiThreadError::ImportNotAllowed(_) => Errno::Access,
             WasiThreadError::ImportPreparationFailed(_) => Errno::Noexec,
             WasiThreadError::InstanceConfigurationFailed(_) => Errno::Noexec,
             WasiThreadError::LinkError(_) => Errno::Noexec,

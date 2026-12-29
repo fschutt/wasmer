@@ -1843,7 +1843,7 @@ pub(crate) fn _prepare_wasi(
 
 pub(crate) fn conv_spawn_err_to_errno(err: &SpawnError) -> Errno {
     match err {
-        SpawnError::AccessDenied => Errno::Access,
+        SpawnError::AccessDenied | SpawnError::ImportNotAllowed(_) => Errno::Access,
         // A file that exists but holds nothing this runtime can execute is
         // ENOEXEC, as a file that is neither ELF nor a script is on Unix.
         SpawnError::Unsupported

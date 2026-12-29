@@ -1,5 +1,7 @@
 #![allow(missing_docs, unused)]
 
+#[cfg(unix)]
+mod handed;
 mod package_source;
 mod runtime;
 mod target;

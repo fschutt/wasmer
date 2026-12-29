@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crate::http::HttpClientCapabilityV1;
+use crate::{allowed_imports::AllowedImports, http::HttpClientCapabilityV1};
 
 /// Defines capabilities for a Wasi environment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -10,6 +10,10 @@ pub struct Capabilities {
     pub polling: CapabilityPollingV1,
     pub max_sock_recv_size: Option<u64>,
     pub threading: CapabilityThreadingV1,
+    /// The functions of the host that this program and every program that it starts may import.
+    ///
+    /// [`None`] means every function that there is.
+    pub imports: Option<AllowedImports>,
 }
 
 impl Capabilities {
@@ -20,6 +24,7 @@ impl Capabilities {
             polling: Default::default(),
             max_sock_recv_size: Some(16 * 1024 * 1024),
             threading: Default::default(),
+            imports: None,
         }
     }
 
@@ -32,12 +37,14 @@ impl Capabilities {
             polling,
             max_sock_recv_size,
             threading,
+            imports,
         } = other;
         self.insecure_allow_all |= insecure_allow_all;
         self.http_client.update(http_client);
         self.polling.update(polling);
         self.max_sock_recv_size = max_sock_recv_size.or(self.max_sock_recv_size);
         self.threading.update(threading);
+        self.imports = imports.or(self.imports.take());
     }
 }
 

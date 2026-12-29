@@ -123,7 +123,26 @@ impl BinFactory {
     /// [`SpawnError::BinaryNotFound`]. Running that interpreter needs the
     /// parent context `try_built_in` takes, which a spawn already under way
     /// does not hold.
+    ///
+    /// The program that asked for this one gets a number and no words. So a
+    /// missing import is also written to the error output of the engine.
     pub fn spawn<'a>(
+        &'a self,
+        name: String,
+        invoked_as: Option<String>,
+        env: WasiEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TaskJoinHandle, SpawnError>> + 'a>> {
+        Box::pin(async move {
+            let program = name.clone();
+            let spawned = self.spawn_program(name, invoked_as, env).await;
+            if let Err(SpawnError::ImportNotAllowed(why)) = &spawned {
+                eprintln!("{program}: {why}");
+            }
+            spawned
+        })
+    }
+
+    fn spawn_program<'a>(
         &'a self,
         name: String,
         invoked_as: Option<String>,

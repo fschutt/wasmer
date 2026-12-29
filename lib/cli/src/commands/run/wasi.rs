@@ -27,6 +27,7 @@ use wasmer_wasix::journal::{LogFileJournal, SnapshotTrigger};
 use wasmer_wasix::{
     PluggableRuntime, RewindState, Runtime, WasiEnv, WasiEnvBuilder, WasiError, WasiFunctionEnv,
     WasiVersion,
+    allowed_imports::{AllowedImports, ImportListError},
     bin_factory::BinaryPackage,
     capabilities::Capabilities,
     get_wasi_versions,
@@ -81,19 +82,27 @@ fn ends_with(folder: PathBuf) -> Result<()> {
 
 /// The network of `--net-line`. When the line ends the guest ends too: whoever started it is gone.
 #[cfg(unix)]
-fn network_line(handle: std::os::fd::RawFd) -> Result<virtual_net::line::LineNetworking> {
-    use std::os::fd::{FromRawFd, OwnedFd};
-    // SAFETY: only reads the flags of a descriptor, and says so when there is none.
-    if handle <= 2 || unsafe { libc::fcntl(handle, libc::F_GETFD) } < 0 {
-        bail!("--net-line={handle}: this program was started without such a handle");
-    }
-    // SAFETY: the descriptor is open, and the option says that it is there for this line and nothing else.
-    let line = unsafe { OwnedFd::from_raw_fd(handle) };
-    virtual_net::line::LineNetworking::new(line, |end| {
-        eprintln!("--net-line: {end}, so the guest ends");
-        std::process::exit(1);
-    })
-    .with_context(|| format!("--net-line={handle}: one end of a pair of joined sockets"))
+fn network_line(line: &std::os::fd::OwnedFd) -> Result<virtual_net::line::LineNetworking> {
+    line.try_clone()
+        .and_then(|line| {
+            virtual_net::line::LineNetworking::new(line, |end| {
+                eprintln!("--net-line: {end}, so the guest ends");
+                std::process::exit(1);
+            })
+        })
+        .context("--net-line: one end of a pair of joined sockets")
+}
+
+/// Several times the length of a list with every function that the engine has.
+#[cfg(unix)]
+const LONGEST_IMPORT_LIST: usize = 256 * 1024;
+
+/// Reads the list of `--imports` from the handle with this number.
+#[cfg(unix)]
+fn import_list(number: &str) -> Result<AllowedImports, String> {
+    let list = super::handed::read_handed(number, LONGEST_IMPORT_LIST)?;
+    let list = String::from_utf8(list).map_err(|why| format!("the list is no text ({why})"))?;
+    list.parse().map_err(|why: ImportListError| why.to_string())
 }
 
 /// What `--net` opens for the guest. Without the option the guest has no network.
@@ -300,9 +309,24 @@ pub struct Wasi {
         long = "net-line",
         name = "HANDLE",
         require_equals = true,
+        value_parser = |number: &str| super::handed::handed(number).map(Arc::new),
         conflicts_with_all = ["networking", "IP:PORT"]
     )]
-    pub net_line: Option<std::os::fd::RawFd>,
+    pub net_line: Option<Arc<std::os::fd::OwnedFd>>,
+
+    /// The functions of the host that the guest may import. Without the option it may import every one.
+    ///
+    /// HANDLE is the number of an open handle of a text: one `module.name` for each line, for example
+    /// `wasix_32v1.sock_open`. Every program, thread and library of the guest is compared with it before it starts, and one
+    /// that wants more does not start.
+    #[cfg(unix)]
+    #[clap(
+        long = "imports",
+        value_name = "HANDLE",
+        require_equals = true,
+        value_parser = import_list
+    )]
+    pub imports: Option<AllowedImports>,
 
     /// Disables the TTY bridge
     #[clap(long = "no-tty")]
@@ -780,6 +804,10 @@ impl Wasi {
         caps.threading.enable_exponential_cpu_backoff =
             self.enable_cpu_backoff.map(Duration::from_millis);
         caps.threading.enable_cow_fork = self.cow_fork;
+        #[cfg(unix)]
+        {
+            caps.imports = self.imports.clone();
+        }
 
         caps
     }
@@ -799,8 +827,8 @@ impl Wasi {
         let mut rt = PluggableRuntime::new(tokio_task_manager.clone());
 
         #[cfg(unix)]
-        if let Some(handle) = self.net_line {
-            rt.set_networking_implementation(network_line(handle)?);
+        if let Some(line) = &self.net_line {
+            rt.set_networking_implementation(network_line(line)?);
         }
         match (self.net_via, &self.networking) {
             (Some(door), _) => {
@@ -1021,16 +1049,23 @@ fn tokens_by_authority(env: &WasmerEnv) -> Result<HashMap<String, String>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+
     use super::*;
 
     fn net(words: &[&str]) -> std::result::Result<Option<Net>, String> {
+        wasi(words).map(|wasi| wasi.networking)
+    }
+
+    fn wasi(words: &[&str]) -> std::result::Result<Wasi, String> {
         #[derive(Parser)]
         struct Line {
             #[clap(flatten)]
             wasi: Wasi,
         }
         Line::try_parse_from([&["run"], words].concat())
-            .map(|line| line.wasi.networking)
+            .map(|line| line.wasi)
             .map_err(|why| why.to_string())
     }
 
@@ -1102,11 +1137,43 @@ mod tests {
             net(&["--net=everything"]).is_err(),
             "a word that is no rule"
         );
-        for other in ["--net-via=127.0.0.1:9", "--net-line=3"] {
-            assert!(net(&["--net=host", other]).is_err(), "one network, not two");
+        assert!(net(&["--net=host", "--net-via=127.0.0.1:9"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_line_is_the_only_network_of_the_guest() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let line = format!("--net-line={}", ours.as_raw_fd());
+        assert!(net(&[&line]).is_ok());
+        for other in ["--net=host", "--net-via=127.0.0.1:9"] {
+            assert!(net(&[other, &line]).is_err(), "{other}");
         }
-        assert!(net(&["--net-via=127.0.0.1:9", "--net-line=3"]).is_err());
-        assert!(net(&["--net-line=3"]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_guest_gets_the_list_of_imports_that_the_handle_holds() {
+        use std::io::{Seek, Write};
+        let imports = |content: &str| {
+            let mut list = tempfile::tempfile().unwrap();
+            list.write_all(content.as_bytes()).unwrap();
+            list.rewind().unwrap();
+            wasi(&[&format!("--imports={}", list.as_raw_fd())]).map(|wasi| wasi.capabilities())
+        };
+
+        let capabilities = imports("wasix_32v1.sock_open\n").unwrap();
+        let allowed = capabilities.imports.unwrap();
+        assert!(allowed.contains("wasix_32v1", "sock_open"));
+        assert!(!allowed.contains("wasix_32v1", "sock_open_raw"));
+
+        let why = imports("").unwrap_err();
+        assert!(why.contains("list of imports is empty"), "{why}");
+        let why = imports("everything\n").unwrap_err();
+        assert!(why.contains("line 1"), "{why}");
+        // a runner that forgot to hand the list over
+        let why = wasi(&["--imports=2147483647"]).unwrap_err();
+        assert!(why.contains("without such a handle"), "{why}");
     }
 
     #[test]

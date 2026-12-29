@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::SpawnError;
+use crate::{SpawnError, allowed_imports::ImportNotAllowed};
 use virtual_fs::FsError;
 use wasmer::{ExportError, ExternType, InstantiationError, MemoryError, RuntimeError};
 
@@ -63,6 +63,9 @@ pub enum LinkError {
 
     #[error("Failed to initialize instance: {0}")]
     InitializationError(anyhow::Error),
+
+    #[error(transparent)]
+    ImportNotAllowed(#[from] ImportNotAllowed),
 
     #[error("Runtime hook failed: {0}")]
     RuntimeHookError(anyhow::Error),

@@ -4,7 +4,7 @@ use crate::{
     RewindState, SpawnError, WasiError, WasiRuntimeError,
     os::task::{
         TaskJoinHandle,
-        thread::{RewindResultType, WasiThreadRunGuard},
+        thread::{RewindResultType, WasiThreadError, WasiThreadRunGuard},
     },
     runtime::{
         ModuleInput, TaintReason,
@@ -167,7 +167,10 @@ pub fn spawn_exec_module(
             )
             .map_err(|err| {
                 error!("wasi[{}]::failed to launch module - {}", pid, err);
-                SpawnError::Other(Box::new(err))
+                match err {
+                    WasiThreadError::ImportNotAllowed(why) => SpawnError::ImportNotAllowed(why),
+                    err => SpawnError::Other(Box::new(err)),
+                }
             })?
     };
 

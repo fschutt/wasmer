@@ -15,7 +15,10 @@ use crate::{
             thread::{WasiMemoryLayout, WasiThread, WasiThreadHandle, WasiThreadId},
         },
     },
-    state::PreparedInstanceGroupData,
+    state::{
+        LinkError, PreparedInstanceGroupData,
+        instantiate::{imported_memory, instantiate},
+    },
 };
 use futures::future::BoxFuture;
 use rand::RngExt;
@@ -613,7 +616,10 @@ impl WasiEnv {
                     func_env
                         .data(&store)
                         .blocking_on_exit(Some(Errno::Noexec.into()));
-                    return Err(WasiThreadError::LinkError(Arc::new(e)));
+                    return Err(match e {
+                        LinkError::ImportNotAllowed(why) => WasiThreadError::ImportNotAllowed(why),
+                        e => WasiThreadError::LinkError(Arc::new(e)),
+                    });
                 }
             }
         }
@@ -624,22 +630,16 @@ impl WasiEnv {
         if let Some(memory) = memory.clone() {
             import_object.define("env", "memory", memory);
         }
-        let runtime = func_env.data(&store).runtime.clone();
-        let instantiation_state = runtime
-            .prepare_imports(&module, &mut store, &mut import_object)
-            .map_err(|err| WasiThreadError::ImportPreparationFailed(Arc::new(err)))?;
-
-        let imported_memory = import_object
-            .get_export("env", "memory")
-            .and_then(|ext| match ext {
-                wasmer::Extern::Memory(memory) => Some(memory),
-                _ => None,
-            });
-
-        // Construct the instance.
-        let instance = match Instance::new(&mut store, &module, &import_object) {
+        let instance = match instantiate(
+            &func_env.env,
+            &mut store,
+            &module,
+            &mut import_object,
+            memory.as_ref(),
+        ) {
             Ok(a) => a,
             Err(err) => {
+                let err = WasiThreadError::from(err);
                 tracing::error!(
                     %pid,
                     error = &err as &dyn std::error::Error,
@@ -648,21 +648,11 @@ impl WasiEnv {
                 func_env
                     .data(&store)
                     .blocking_on_exit(Some(Errno::Noexec.into()));
-                return Err(WasiThreadError::InstanceCreateFailed(Box::new(err)));
+                return Err(err);
             }
         };
 
-        runtime
-            .configure_new_instance(
-                &module,
-                &mut store,
-                &instance,
-                imported_memory.as_ref(),
-                instantiation_state,
-            )
-            .map_err(|err| WasiThreadError::InstanceConfigurationFailed(Arc::new(err)))?;
-
-        let handles = match imported_memory {
+        let handles = match imported_memory(&import_object) {
             Some(memory) => WasiModuleTreeHandles::Static(WasiModuleInstanceHandles::new(
                 memory,
                 &store,

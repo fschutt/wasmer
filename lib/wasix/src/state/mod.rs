@@ -20,6 +20,7 @@ pub mod context_switching;
 mod env;
 mod func_env;
 mod handles;
+mod instantiate;
 mod linker;
 pub(crate) mod file_futexes;
 pub(crate) mod mmap;

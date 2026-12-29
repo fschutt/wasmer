@@ -6,9 +6,8 @@ use std::{
 use tracing::trace;
 use wasmer::{AsStoreMut, FunctionEnv, Global, Instance, Memory, Table, Tag};
 
-use crate::{WasiEnv, import_object_for_all_wasi_versions};
+use crate::{WasiEnv, import_object_for_all_wasi_versions, state::instantiate::instantiate};
 
-use super::runtime_hooks::instantiate_with_runtime_hooks;
 use super::{
     DlModule, DlOperation, DylinkInfo, InProgressLinkState, InProgressSymbolResolution, LinkError,
     LinkerState, MAIN_MODULE_HANDLE, ModuleHandle, NeededSymbolResolutionKey,
@@ -162,7 +161,7 @@ impl InstanceGroupState {
         )?;
 
         let instance =
-            instantiate_with_runtime_hooks(env, store, &module, &mut imports, &self.memory)?;
+            instantiate(env, store, &module, &mut imports, Some(&self.memory))?;
 
         let instance_handles = WasiModuleInstanceHandles::new(
             self.memory.clone(),
@@ -238,12 +237,12 @@ impl InstanceGroupState {
             pending_resolutions,
         )?;
 
-        let instance = instantiate_with_runtime_hooks(
+        let instance = instantiate(
             env,
             store,
             &dl_module.module,
             &mut imports,
-            &self.memory,
+            Some(&self.memory),
         )?;
 
         Ok(PreparedSideFromLinker {

@@ -63,6 +63,7 @@ pub mod os;
 // TODO: should this be pub?
 pub mod net;
 // TODO: should this be pub?
+pub mod allowed_imports;
 pub mod capabilities;
 pub mod fs;
 pub mod http;
@@ -209,6 +210,9 @@ pub enum SpawnError {
     /// Internal error has occurred
     #[error("internal error")]
     InternalError,
+    /// The program wants a function of the host that this guest may not have.
+    #[error(transparent)]
+    ImportNotAllowed(#[from] allowed_imports::ImportNotAllowed),
     /// An error occurred while preparing the file system
     #[error(transparent)]
     FileSystemError(ExtendedFsError),

@@ -266,7 +266,6 @@ mod internal_types;
 mod linker_state;
 mod locator;
 mod memory_allocator;
-mod runtime_hooks;
 mod sync;
 mod types;
 mod wasm_utils;
@@ -280,7 +279,6 @@ use internal_types::*;
 use linker_state::*;
 use locator::*;
 use memory_allocator::*;
-use runtime_hooks::instantiate_with_runtime_hooks;
 use sync::*;
 use wasm_utils::*;
 
@@ -298,7 +296,7 @@ use wasmer_wasix_types::wasix::WasiMemoryLayout;
 
 use crate::{WasiEnv, WasiFunctionEnv, WasiModuleTreeHandles, import_object_for_all_wasi_versions};
 
-use super::WasiModuleInstanceHandles;
+use super::{WasiModuleInstanceHandles, instantiate::instantiate};
 
 // Module handle 1 is always the main module. Side modules get handles starting from the next one after the main module.
 pub static MAIN_MODULE_HANDLE: ModuleHandle = ModuleHandle(1);
@@ -467,12 +465,12 @@ impl Linker {
         // use that ordering. My *guess* is that, since main exports all the libc
         // functions and those are called frequently by basically any code, then giving
         // stubs to main will be faster, but we need numbers before we decide this.
-        let main_instance = instantiate_with_runtime_hooks(
+        let main_instance = instantiate(
             &func_env.env,
             store,
             main_module,
             &mut imports,
-            &memory,
+            Some(&memory),
         )?;
         instance_group.main_instance = Some(main_instance.clone());
 
@@ -761,12 +759,12 @@ impl Linker {
             &mut pending_resolutions,
         )?;
 
-        let main_instance = instantiate_with_runtime_hooks(
+        let main_instance = instantiate(
             &func_env.env,
             store,
             &main_module,
             &mut imports,
-            &memory,
+            Some(&memory),
         )?;
 
         instance_group.main_instance = Some(main_instance.clone());
