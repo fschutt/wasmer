@@ -1204,12 +1204,13 @@ impl WasiFs {
     ///   This special case is intentionally limited to an all-slashes pathname.
     /// - Parent traversal is semantic, not a string rewrite. The virtual root's
     ///   parent is itself, but a mounted directory whose guest name is `/` still
-    ///   has the virtual root as its parent. Therefore `/..` may resolve to
-    ///   `Kind::Root` after walking from the mounted `/` directory upward, and
-    ///   traversal that genuinely reaches `Kind::Root` must not be remapped
-    ///   back to `entries["/"]` at the end. That distinction lets WASI guests
-    ///   see the virtual root with all preopens via `..` without changing the
-    ///   behavior of opening literal `/`.
+    ///   has the virtual root as its parent. A path that ends at `Kind::Root`
+    ///   (for example `/.`, `/..`, or relative `..` from the `/` preopen, which
+    ///   is how wasi-libc guests reach it) resolves to the mounted
+    ///   `entries["/"]` directory when present, matching literal `/`. The
+    ///   container itself is an implementation detail and is never the result
+    ///   when a mounted `/` exists; without one it remains the result so guests
+    ///   can still discover sibling preopens via `..`.
     /// - `.` and `..` are semantic components: they require the current inode
     ///   to be a directory or virtual root, otherwise they fail with
     ///   `Errno::Notdir`.
@@ -1681,6 +1682,17 @@ impl WasiFs {
             // symlink target.
             cur_inode = symlink_inode;
             owner = symlink_owner;
+        }
+
+        // Paths such as `/.`, `/..`, and relative `..` from the `/` preopen
+        // end on the virtual-root container. Resolve that container to the
+        // mounted `/` directory, exactly as the all-slashes fast path does,
+        // so listing it shows the root contents instead of the bogus preopen
+        // names `/.` and `//`.
+        if let Kind::Root { entries } = cur_inode.read().deref()
+            && let Some(root_entry) = entries.get("/")
+        {
+            return Ok((root_entry.clone(), root_entry.clone()));
         }
 
         Ok((cur_inode, owner))
@@ -3559,6 +3571,59 @@ mod tests {
         ));
     }
 
+    /// wasmerio/wasmer#7226: a path that ends on the virtual root lists the
+    /// mounted `/`, not the inner root container. The container would show the
+    /// bogus names `/.` and `//`; `/`, `/.`, `/..`, `/./..`, a subfolder's `..`,
+    /// and relative `..`/`.` must all name the one mounted root, with and without
+    /// a mapped folder. Example: `wasmer run dir.wasm /..` lists what `/` lists.
+    #[tokio::test]
+    async fn parent_of_root_lists_the_mounted_root() {
+        fn fs_with(mapped: &[PreopenedDir]) -> (WasiInodes, WasiFs) {
+            let inodes = WasiInodes::new();
+            let fs_backing = WasiFsRoot::from_filesystem(Arc::new(
+                RootFileSystemBuilder::default().build_tmp(),
+            ));
+            let wasi_fs =
+                WasiFs::new_with_preopen(&inodes, mapped, &["/".to_string()], fs_backing).unwrap();
+            // a real subfolder, so that "/sub/.." names a folder on the way up
+            wasi_fs.root_fs.create_dir(Path::new("/sub")).unwrap();
+            (inodes, wasi_fs)
+        }
+        fn lists_root(inodes: &WasiInodes, wasi_fs: &WasiFs, paths: &[&str]) {
+            let root = wasi_fs
+                .get_inode_at_path(inodes, crate::VIRTUAL_ROOT_FD, "/", true)
+                .unwrap();
+            for path in paths {
+                let got = wasi_fs
+                    .get_inode_at_path(inodes, crate::VIRTUAL_ROOT_FD, path, true)
+                    .unwrap_or_else(|e| panic!("{path}: {e:?}"));
+                assert_eq!(
+                    got.ino(),
+                    root.ino(),
+                    "{path} should list the one mounted root, not the inner container"
+                );
+            }
+        }
+
+        // without a mapped folder
+        let (inodes, wasi_fs) = fs_with(&[]);
+        lists_root(&inodes, &wasi_fs, &["/.", "/..", "/./..", "/sub/..", "..", "."]);
+
+        // with a mapped folder /data: "/data/.." must also land on the mounted root
+        let mapped = PreopenedDir {
+            path: PathBuf::from("/"),
+            alias: Some("data".to_string()),
+            read: true,
+            ..Default::default()
+        };
+        let (inodes, wasi_fs) = fs_with(std::slice::from_ref(&mapped));
+        lists_root(
+            &inodes,
+            &wasi_fs,
+            &["/.", "/..", "/./..", "/sub/..", "/data/..", "..", "."],
+        );
+    }
+
     #[tokio::test]
     async fn path_resolution_preserves_posix_directory_component_rules() {
         let inodes = WasiInodes::new();
@@ -3598,10 +3663,19 @@ mod tests {
             Kind::Root { .. }
         ));
 
-        let root_parent = wasi_fs
-            .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "/..", true)
+        let root_inode = wasi_fs
+            .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, "/", true)
             .unwrap();
-        assert!(matches!(root_parent.read().deref(), Kind::Root { .. }));
+        for path in ["/.", "/..", "/./..", "/dir/..", "..", "."] {
+            let resolved = wasi_fs
+                .get_inode_at_path(&inodes, crate::VIRTUAL_ROOT_FD, path, true)
+                .unwrap();
+            assert_eq!(
+                resolved.ino(),
+                root_inode.ino(),
+                "{path} should resolve to /"
+            );
+        }
 
         let escaped_symlink_target = wasi_fs
             .resolve_symlink_target_path(
