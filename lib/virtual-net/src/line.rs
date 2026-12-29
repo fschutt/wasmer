@@ -30,7 +30,7 @@ use std::{
 
 use tokio::{
     runtime::Handle,
-    sync::{Semaphore, oneshot},
+    sync::{OwnedSemaphorePermit, Semaphore, oneshot},
 };
 use virtual_mio::Selector;
 
@@ -58,6 +58,8 @@ pub enum End {
     /// The first bytes of the runner.
     OtherWords([u8; WORD]),
     NoWord([u8; WORD]),
+    /// A connection without its handle, a handle with a word that has none, or more than one.
+    OtherHandles(Answer),
     Broken(io::Error),
 }
 
@@ -78,6 +80,10 @@ impl fmt::Display for End {
                 f,
                 "the runner said {said:02x?}, which is no word of the line"
             ),
+            End::OtherHandles(answer) => write!(
+                f,
+                "the runner sent more or fewer handles than belong to {answer:?}"
+            ),
             End::Broken(why) => write!(f, "the line broke: {why}"),
         }
     }
@@ -91,11 +97,18 @@ enum Given {
 
 type Told = Box<dyn FnOnce(Result<Given>) + Send>;
 
+/// A question that the runner has not answered yet.
+struct Asked {
+    told: Told,
+    /// Free again with the answer, also when the guest has given up long before.
+    _place: OwnedSemaphorePermit,
+}
+
 #[derive(Default)]
 struct State {
     /// The number of the last question.
     last: u32,
-    asked: HashMap<u32, Told>,
+    asked: HashMap<u32, Asked>,
     ports: HashMap<u32, LoopbackTcpListener>,
     is_over: bool,
 }
@@ -105,7 +118,8 @@ struct Shared {
     /// Held for the length of one question: two never mix.
     saying: Mutex<()>,
     state: Mutex<State>,
-    places: Semaphore,
+    /// One for each question that may wait for its answer.
+    places: Arc<Semaphore>,
     selector: Arc<Selector>,
     outgoing: Ports,
 }
@@ -129,7 +143,12 @@ impl Shared {
     }
 
     /// Asks a question. `told` gets the answer, also when the line ends before there is one.
-    fn ask(&self, question: impl FnOnce(u32) -> Question, told: Told) -> Result<u32> {
+    fn ask(
+        &self,
+        place: OwnedSemaphorePermit,
+        question: impl FnOnce(u32) -> Question,
+        told: Told,
+    ) -> Result<u32> {
         let (number, bytes) = {
             let mut state = self.state();
             if state.is_over {
@@ -147,7 +166,11 @@ impl Shared {
                 .to_bytes()
                 .ok_or(NetworkError::InvalidInput)?;
             state.last = number;
-            state.asked.insert(number, told);
+            let asked = Asked {
+                told,
+                _place: place,
+            };
+            state.asked.insert(number, asked);
             (number, bytes)
         };
         if let Err(why) = self.write(&bytes) {
@@ -169,7 +192,7 @@ impl Shared {
                 }
                 return;
             }
-            // the system drops the handle of a process that has too many open
+            // a handle that got lost: this process has too many files open
             Answer::Here { number } => (
                 number,
                 handle
@@ -179,10 +202,10 @@ impl Shared {
             Answer::Taken { number, port } => (number, Ok(Given::Port(port))),
             Answer::No { number, why } => (number, Err(error_of(why))),
         };
-        let told = state.asked.remove(&number);
+        let asked = state.asked.remove(&number);
         drop(state);
-        if let Some(told) = told {
-            told(given);
+        if let Some(asked) = asked {
+            (asked.told)(given);
         }
     }
 
@@ -209,8 +232,8 @@ impl Shared {
             state.ports.clear();
             std::mem::take(&mut state.asked)
         };
-        for told in asked.into_values() {
-            told(Err(NetworkError::ConnectionAborted));
+        for asked in asked.into_values() {
+            (asked.told)(Err(NetworkError::ConnectionAborted));
         }
     }
 }
@@ -251,7 +274,7 @@ impl LineNetworking {
             stream,
             saying: Mutex::new(()),
             state: Mutex::default(),
-            places: Semaphore::new(MOST_ASKED),
+            places: Arc::new(Semaphore::new(MOST_ASKED)),
             selector: Selector::new(),
             outgoing: Ports::default(),
         });
@@ -276,25 +299,20 @@ impl LineNetworking {
     }
 
     async fn ask(&self, question: impl FnOnce(u32) -> Question) -> Result<(u32, Given)> {
-        let _place = self
-            .shared
-            .places
-            .acquire()
+        let mut place = std::pin::pin!(self.shared.places.clone().acquire_owned());
+        let place = Limit::after(&self.handle, self.wait)
+            .or(|cx| place.as_mut().poll(cx))
             .await
+            .ok_or(NetworkError::TimedOut)?
             .map_err(|_| NetworkError::Lock)?;
         let (tell, mut told) = oneshot::channel();
-        let number = self
-            .shared
-            .ask(question, Box::new(move |given| drop(tell.send(given))))?;
-        let mut limit = Limit::after(&self.handle, self.wait);
-        let given = limit.or(|cx| std::pin::Pin::new(&mut told).poll(cx)).await;
-        match given {
-            Some(given) => Ok((number, given.map_err(|_| NetworkError::ConnectionAborted)??)),
-            None => {
-                self.shared.state().asked.remove(&number);
-                Err(NetworkError::TimedOut)
-            }
-        }
+        let tell = Box::new(move |given| drop(tell.send(given)));
+        let number = self.shared.ask(place, question, tell)?;
+        let given = Limit::after(&self.handle, self.wait)
+            .or(|cx| std::pin::Pin::new(&mut told).poll(cx))
+            .await
+            .ok_or(NetworkError::TimedOut)?;
+        Ok((number, given.map_err(|_| NetworkError::ConnectionAborted)??))
     }
 
     async fn take(&self, addr: SocketAddr) -> Result<LineBound> {
@@ -342,14 +360,13 @@ fn asked_of(peer: SocketAddr, names: &Mutex<Names>) -> Option<(String, u16)> {
 
 /// Reads the line until it ends.
 fn listen(shared: &Shared) -> End {
-    let (mut word, mut handle) = (HELLO, None);
     let mut is_first = true;
     loop {
-        match read_word(&shared.stream, &mut word, &mut handle) {
-            Ok(true) => {}
-            Ok(false) => return End::Closed,
+        let (word, came) = match read_word(&shared.stream) {
+            Ok(Some(read)) => read,
+            Ok(None) => return End::Closed,
             Err(why) => return End::Broken(why),
-        }
+        };
         if std::mem::take(&mut is_first) {
             if word != HELLO {
                 return End::OtherWords(word);
@@ -359,38 +376,54 @@ fn listen(shared: &Shared) -> End {
         let Some(answer) = Answer::from_bytes(word) else {
             return End::NoWord(word);
         };
-        shared.hear(answer, handle.take());
+        let handle = match (answer.has_handle(), came) {
+            (true, Came::One(handle)) => Some(handle),
+            (true, Came::Lost) | (false, Came::None) => None,
+            (true, Came::None) | (false, Came::One(_) | Came::Lost) | (_, Came::Several) => {
+                return End::OtherHandles(answer);
+            }
+        };
+        shared.hear(answer, handle);
     }
 }
 
-/// Reads one word, and the handle that came with it. `false`: the line ended.
-fn read_word(
-    stream: &UnixStream,
-    word: &mut [u8; WORD],
-    handle: &mut Option<OwnedFd>,
-) -> io::Result<bool> {
+/// The handles that came with some bytes.
+enum Came {
+    None,
+    One(OwnedFd),
+    /// One came, and this process has too many files open for it.
+    Lost,
+    Several,
+}
+
+/// Reads one word and what came with it. `None`: the line ended.
+fn read_word(stream: &UnixStream) -> io::Result<Option<([u8; WORD], Came)>> {
+    let mut word = [0; WORD];
+    let mut came = Came::None;
     let mut have = 0;
     while have < WORD {
-        match receive(stream, &mut word[have..], handle) {
-            Ok(0) => return Ok(false),
-            Ok(got) => have += got,
-            Err(why) if why.kind() == io::ErrorKind::Interrupted => {}
+        let (got, with) = match receive(stream, &mut word[have..]) {
+            Ok((0, _)) => return Ok(None),
+            Ok(received) => received,
+            Err(why) if why.kind() == io::ErrorKind::Interrupted => continue,
             Err(why) => return Err(why),
-        }
+        };
+        have += got;
+        came = match (came, with) {
+            (came, Came::None) => came,
+            (Came::None, with) => with,
+            _ => Came::Several,
+        };
     }
-    Ok(true)
+    Ok(Some((word, came)))
 }
 
 /// Room for one handle beside the bytes, aligned as the system wants it.
 #[repr(align(8))]
 struct Room([u8; 32]);
 
-/// `recvmsg` with room for one handle. A second one is closed by the system.
-fn receive(
-    stream: &UnixStream,
-    bytes: &mut [u8],
-    handle: &mut Option<OwnedFd>,
-) -> io::Result<usize> {
+/// `recvmsg` with room for one handle. The system closes a second one and says that it did.
+fn receive(stream: &UnixStream, bytes: &mut [u8]) -> io::Result<(usize, Came)> {
     #[cfg(target_os = "linux")]
     const FLAGS: libc::c_int = libc::MSG_CMSG_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -412,18 +445,27 @@ fn receive(
         if got < 0 {
             return Err(io::Error::last_os_error());
         }
+        let mut handle = None;
         if let Some(header) = libc::CMSG_FIRSTHDR(&message).as_ref()
             && header.cmsg_level == libc::SOL_SOCKET
             && header.cmsg_type == libc::SCM_RIGHTS
+            && header.cmsg_len as usize >= libc::CMSG_LEN(size_of::<libc::c_int>() as u32) as usize
         {
             let descriptor = libc::CMSG_DATA(header)
                 .cast::<libc::c_int>()
                 .read_unaligned();
             #[cfg(not(target_os = "linux"))]
             libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
-            *handle = Some(OwnedFd::from_raw_fd(descriptor));
+            handle = Some(OwnedFd::from_raw_fd(descriptor));
         }
-        Ok(got as usize)
+        let is_cut = message.msg_flags & libc::MSG_CTRUNC != 0;
+        let came = match (handle, is_cut) {
+            (Some(handle), false) => Came::One(handle),
+            (Some(_), true) => Came::Several,
+            (None, true) => Came::Lost,
+            (None, false) => Came::None,
+        };
+        Ok((got as usize, came))
     }
 }
 
@@ -483,15 +525,15 @@ impl VirtualTcpBoundSocket for LineBound {
             .ok_or(NetworkError::InvalidFd)?
             .shared
             .clone();
+        let place = (shared.places.clone().try_acquire_owned())
+            .map_err(|_| NetworkError::InsufficientMemory)?;
         let (tell, told) = mpsc::channel();
-        let number = shared.ask(
+        shared.ask(
+            place,
             |number| Question::Connect { number, host, port },
             Box::new(move |given| drop(tell.send(given))),
         )?;
-        let given = told.recv_timeout(self.wait).map_err(|_| {
-            shared.state().asked.remove(&number);
-            NetworkError::TimedOut
-        })??;
+        let given = (told.recv_timeout(self.wait)).map_err(|_| NetworkError::TimedOut)??;
         let Given::Connection(handle) = given else {
             return Err(NetworkError::InvalidData);
         };

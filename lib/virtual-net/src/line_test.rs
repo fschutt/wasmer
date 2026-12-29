@@ -34,6 +34,11 @@ impl Runner {
     fn gives(&mut self, number: u32, kind: u8, handle: BorrowedFd<'_>) {
         let mut word = number.to_be_bytes().to_vec();
         word.extend([kind, 0, 0, 0]);
+        self.sends(&mut word, &[handle]);
+    }
+
+    fn sends(&mut self, word: &mut [u8], handles: &[BorrowedFd<'_>]) {
+        let size = std::mem::size_of_val(handles) as u32;
         let mut room = Room([0; 32]);
         let mut part = libc::iovec {
             iov_base: word.as_mut_ptr().cast(),
@@ -45,17 +50,20 @@ impl Runner {
             message.msg_iov = &mut part;
             message.msg_iovlen = 1;
             message.msg_control = room.0.as_mut_ptr().cast();
-            message.msg_controllen = libc::CMSG_SPACE(4) as _;
+            message.msg_controllen = libc::CMSG_SPACE(size) as _;
             let header = libc::CMSG_FIRSTHDR(&message);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(4) as _;
-            libc::CMSG_DATA(header)
-                .cast::<libc::c_int>()
-                .write_unaligned(handle.as_raw_fd());
+            (*header).cmsg_len = libc::CMSG_LEN(size) as _;
+            for (i, handle) in handles.iter().enumerate() {
+                libc::CMSG_DATA(header)
+                    .cast::<libc::c_int>()
+                    .add(i)
+                    .write_unaligned(handle.as_raw_fd());
+            }
             assert_eq!(
                 libc::sendmsg(self.0.as_raw_fd(), &message, 0),
-                WORD as isize
+                word.len() as isize
             );
         }
     }
@@ -196,7 +204,7 @@ async fn a_no_of_the_runner_is_an_error_of_the_guest() {
     // the system could not open the handle for this process
     let asked = connect(&net, "192.0.2.7:80");
     let (number, ..) = runner.hears();
-    runner.says(number, HERE, 0, 0);
+    net.shared.hear(Answer::Here { number }, None);
     assert_eq!(
         asked.await.unwrap().unwrap_err(),
         NetworkError::TooManyOpenFiles
@@ -322,6 +330,28 @@ async fn a_question_more_than_may_be_open_waits_in_the_engine() {
     }
 }
 
+/// The runner counts a question until it has answered, so a guest that gives up makes no room for one more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_that_gives_up_keeps_its_place_until_the_answer() {
+    let (net, mut runner, _ended) = line();
+    let given_up: Vec<_> = (0..MOST_ASKED)
+        .map(|_| connect(&net, "192.0.2.7:80"))
+        .collect();
+    let numbers: Vec<u32> = given_up.iter().map(|_| runner.hears().0).collect();
+    for one in given_up {
+        one.abort();
+        assert!(one.await.is_err());
+    }
+    assert_eq!(net.shared.places.available_permits(), 0);
+
+    let next = connect(&net, "192.0.2.7:81");
+    runner.says(numbers[0], 4, 1, 0);
+    let (number, _, _, port) = runner.hears();
+    assert_eq!(port, 81);
+    runner.says(number, 4, 1, 0);
+    assert!(next.await.unwrap().is_err());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_that_comes_too_late_is_closed() {
     let (mut net, mut runner, _ended) = line_with(&HELLO);
@@ -376,6 +406,46 @@ async fn a_runner_with_other_words_is_named() {
         end,
         "the runner said [00, 00, 00, 01, 09, 00, 00, 00], which is no word of the line"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_with_the_wrong_number_of_handles_ends_the_line() {
+    use std::os::fd::AsFd;
+    let (one, _other) = UnixStream::pair().unwrap();
+    let here = [0, 0, 0, 1, HERE, 0, 0, 0];
+    let no = [0, 0, 0, 1, 4, 1, 0, 0];
+    let ends = |send: &dyn Fn(&mut Runner)| {
+        let (_net, mut runner, ended) = line_with(&HELLO);
+        send(&mut runner);
+        let end = ended.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(end, End::OtherHandles(_)), "{end}");
+    };
+    ends(&|runner| runner.says(1, HERE, 0, 0));
+    ends(&|runner| runner.sends(&mut no.clone(), &[one.as_fd()]));
+    ends(&|runner| runner.sends(&mut here.clone(), &[one.as_fd(), one.as_fd()]));
+    // the word in two pieces, each with a handle
+    ends(&|runner| {
+        runner.sends(&mut here.clone()[..4], &[one.as_fd()]);
+        runner.sends(&mut here.clone()[4..], &[one.as_fd()]);
+    });
+}
+
+/// The bytes of a word may come one by one, and the handle with the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_word_can_come_in_pieces() {
+    use std::os::fd::AsFd;
+    let (net, mut runner, _ended) = line();
+    let asked = connect(&net, "192.0.2.7:80");
+    let (number, ..) = runner.hears();
+    let mut word = [0, 0, 0, 0, HERE, 0, 0, 0];
+    word[..4].copy_from_slice(&number.to_be_bytes());
+    let (theirs, mut other) = UnixStream::pair().unwrap();
+    runner.sends(&mut word[..1], &[theirs.as_fd()]);
+    for byte in &word[1..] {
+        std::thread::sleep(Duration::from_millis(5));
+        runner.0.write_all(&[*byte]).unwrap();
+    }
+    both_ways(&mut asked.await.unwrap().unwrap(), &mut other).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
