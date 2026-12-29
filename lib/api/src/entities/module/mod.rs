@@ -4,7 +4,10 @@
 pub(crate) mod inner;
 pub(crate) use inner::*;
 
-use std::{fs, path::Path};
+use std::{
+    fs::{self, File},
+    path::Path,
+};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -318,6 +321,19 @@ impl Module {
         path: impl AsRef<Path>,
     ) -> Result<Self, DeserializeError> {
         unsafe { BackendModule::deserialize_from_file(engine, path) }.map(Self)
+    }
+
+    /// [`Module::deserialize_from_file`] for a file that is open already, for example one
+    /// that another program opened and handed to this one.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::deserialize`].
+    pub unsafe fn deserialize_from_open_file(
+        engine: &impl AsEngineRef,
+        file: File,
+    ) -> Result<Self, DeserializeError> {
+        unsafe { BackendModule::deserialize_from_open_file(engine, file) }.map(Self)
     }
 
     /// Deserializes a serialized Module located in a `Path` into a `Module`.

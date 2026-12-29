@@ -162,6 +162,20 @@ impl Module {
         Ok(Self::from_artifact(artifact))
     }
 
+    pub(crate) unsafe fn deserialize_from_open_file(
+        engine: &impl AsEngineRef,
+        file: std::fs::File,
+    ) -> Result<Self, DeserializeError> {
+        let artifact = unsafe {
+            engine
+                .as_engine_ref()
+                .engine()
+                .as_sys()
+                .deserialize_from_open_file(file)?
+        };
+        Ok(Self::from_artifact(artifact))
+    }
+
     pub(super) fn from_artifact(artifact: Arc<Artifact>) -> Self {
         Self { artifact }
     }

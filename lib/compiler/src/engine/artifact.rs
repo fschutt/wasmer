@@ -2,10 +2,9 @@
 //! to allow compiling and instantiating to be done as separate steps.
 
 use std::{
-    fs::File,
     io::BufReader,
     mem::size_of,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::SeqCst},
@@ -38,7 +37,7 @@ use enumset::EnumSet;
 use object::{Object as _, ObjectSection as _, ReadCache, ReadRef};
 use shared_buffer::OwnedBuffer;
 
-use crate::engine::mapped_binary::DebugInfoSource;
+use crate::engine::{artifact_file::ArtifactFile, mapped_binary::DebugInfoSource};
 
 #[cfg(any(feature = "static-artifact-create", feature = "static-artifact-load"))]
 use std::mem;
@@ -160,7 +159,7 @@ pub struct Artifact {
     id: ArtifactId,
     artifact: ArtifactBuildVariant,
     #[cfg_attr(feature = "artifact-size", loupe(skip))]
-    module_file: Option<PathBuf>,
+    module_file: Option<ArtifactFile>,
     // The artifact will only be allocated in memory in case we can execute it
     // (that means, if the target != host then this will be None).
     allocated: Option<AllocatedArtifact>,
@@ -266,9 +265,18 @@ impl Artifact {
         engine: &Engine,
         path: impl AsRef<Path>,
     ) -> Result<Self, DeserializeError> {
-        let path = path.as_ref().to_path_buf();
-        let file = File::open(&path)?;
-        let cache = ReadCache::new(BufReader::new(file));
+        unsafe { Self::deserialize_native(engine, ArtifactFile::open(path.as_ref())?) }
+    }
+
+    /// [`Self::deserialize_file`] for a file that is open already.
+    ///
+    /// # Safety
+    /// See [`Self::deserialize_file`].
+    pub(crate) unsafe fn deserialize_native(
+        engine: &Engine,
+        module_file: ArtifactFile,
+    ) -> Result<Self, DeserializeError> {
+        let cache = ReadCache::new(BufReader::new(module_file.lock().try_clone()?));
         let image = object::File::parse(&cache)
             .map_err(|e| DeserializeError::CorruptedBinary(format!("cannot parse image: {e}")))?;
         if !matches!(
@@ -301,7 +309,12 @@ impl Artifact {
 
         let artifact = ArtifactBuildVariant::Plain(ArtifactBuild::from_serializable(serializable));
         let mut inner_engine = engine.inner_mut();
-        Self::from_parts_with_module_file(&mut inner_engine, artifact, engine.target(), Some(path))
+        Self::from_parts_with_module_file(
+            &mut inner_engine,
+            artifact,
+            engine.target(),
+            Some(module_file),
+        )
     }
 
     fn check_native_image<'a, R: ReadRef<'a>>(
@@ -477,7 +490,7 @@ impl Artifact {
         engine_inner: &mut EngineInner,
         artifact: ArtifactBuildVariant,
         target: &Target,
-        module_file: Option<PathBuf>,
+        module_file: Option<ArtifactFile>,
     ) -> Result<Self, DeserializeError> {
         if !target.is_native() {
             return Ok(Self {
@@ -514,7 +527,7 @@ impl Artifact {
                     "file-backed loading only supports ELF artifacts".to_string(),
                 ));
             }
-            Self::allocate_elf_artifact_from_path(engine_inner, module_info, module_file)?
+            Self::allocate_elf_artifact_from_file(engine_inner, module_info, module_file)?
         } else if let Some(elf_file_data) = elf_file_data {
             Self::allocate_elf_artifact(engine_inner, module_info, elf_file_data)?
         } else {
@@ -829,7 +842,7 @@ impl Artifact {
 
     /// Build an [`AllocatedArtifact`] from a compiled native ELF image.
     ///
-    /// Note that, unlike [`Self::allocate_elf_artifact_from_path`], no debugger
+    /// Note that, unlike [`Self::allocate_elf_artifact_from_file`], no debugger
     /// command file is registered here: the image only exists in memory, so
     /// there is no path a debugger could load symbols from.
     fn allocate_elf_artifact(
@@ -851,17 +864,13 @@ impl Artifact {
     }
 
     #[cfg(unix)]
-    fn allocate_elf_artifact_from_path(
+    fn allocate_elf_artifact_from_file(
         engine_inner: &mut EngineInner,
         module_info: &ModuleInfo,
-        path: &Path,
+        module_file: &ArtifactFile,
     ) -> Result<AllocatedArtifact, DeserializeError> {
-        use std::sync::Mutex;
-
-        let file = File::open(path)?;
-        let fd = file.as_raw_fd();
-        let debug_file = file.try_clone()?;
-        let cache = ReadCache::new(BufReader::new(file));
+        let file = module_file.lock();
+        let cache = ReadCache::new(BufReader::new(file.try_clone()?));
         let image = object::File::parse(&cache)
             .map_err(|e| DeserializeError::CorruptedBinary(format!("cannot parse image: {e}")))?;
         if !matches!(
@@ -872,9 +881,9 @@ impl Artifact {
                 "file-backed Artifact is not ELF or Mach-O".to_string(),
             ));
         }
-        let (base, map_size) = engine_inner.map_elf_binary_file(&image, fd)?;
+        let (base, map_size) = engine_inner.map_elf_binary_file(&image, file.as_raw_fd())?;
         #[cfg(feature = "compiler")]
-        if let Some(debugger) = engine_inner.debugger() {
+        if let (Some(debugger), Some(path)) = (engine_inner.debugger(), &module_file.path) {
             engine_inner.register_debugger(path, base, debugger)?;
         }
         Self::allocate_elf_artifact_from_image(
@@ -882,16 +891,16 @@ impl Artifact {
             module_info,
             &image,
             base,
-            DebugInfoSource::File(Arc::new(Mutex::new(debug_file))),
+            DebugInfoSource::File(module_file.clone()),
             map_size,
         )
     }
 
     #[cfg(not(unix))]
-    fn allocate_elf_artifact_from_path(
+    fn allocate_elf_artifact_from_file(
         _engine_inner: &mut EngineInner,
         _module_info: &ModuleInfo,
-        _path: &Path,
+        _module_file: &ArtifactFile,
     ) -> Result<AllocatedArtifact, DeserializeError> {
         Err(DeserializeError::Incompatible(
             "file-backed ELF artifacts are only supported on Unix".to_string(),
@@ -1121,7 +1130,7 @@ impl<'a> ArtifactCreate<'a> for Artifact {
 
     fn serialize(&self) -> Result<Vec<u8>, SerializeError> {
         if let Some(module_file) = &self.module_file {
-            return std::fs::read(module_file).map_err(|e| {
+            return module_file.read().map_err(|e| {
                 SerializeError::Generic(format!("Failed to serialize Artifact file: {e}"))
             });
         }
@@ -1974,7 +1983,7 @@ impl TrapReader {
                 self.lookup_in_image(&image, local_index, rel_pos)
             }
             DebugInfoSource::File(file) => {
-                let file = file.lock().unwrap();
+                let file = file.lock();
                 let cache = ReadCache::new(BufReader::new(file.try_clone().ok()?));
                 let image = object::File::parse(&cache).ok()?;
                 self.lookup_in_image(&image, local_index, rel_pos)

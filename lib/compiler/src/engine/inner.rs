@@ -34,7 +34,7 @@ use wasmer_types::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{
     Artifact, BaseTunables, CodeMemory, FunctionExtent, GlobalFrameInfoRegistration, Tunables,
-    engine::mapped_binary::MemoryMappedBinary,
+    engine::{artifact_file::ArtifactFile, mapped_binary::MemoryMappedBinary},
     types::{
         function::FunctionBodyLike,
         section::{CustomSectionLike, CustomSectionProtection, SectionIndex},
@@ -309,20 +309,42 @@ impl Engine {
         &self,
         file_ref: &Path,
     ) -> Result<Arc<Artifact>, DeserializeError> {
-        unsafe {
-            let mut file = std::fs::File::open(file_ref)?;
+        unsafe { self.deserialize_artifact_file(ArtifactFile::open(file_ref)?) }
+    }
+
+    /// Deserializes a WebAssembly module from a file that is open already, for example one
+    /// that another program opened for this one. A debugger gets no symbols for it, because
+    /// the path is not known.
+    ///
+    /// # Safety
+    /// See [`Artifact::deserialize`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub unsafe fn deserialize_from_open_file(
+        &self,
+        file: std::fs::File,
+    ) -> Result<Arc<Artifact>, DeserializeError> {
+        unsafe { self.deserialize_artifact_file(ArtifactFile::from_open(file)) }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    unsafe fn deserialize_artifact_file(
+        &self,
+        artifact: ArtifactFile,
+    ) -> Result<Arc<Artifact>, DeserializeError> {
+        let is_native = {
+            let mut file = artifact.lock();
             let mut magic = [0; 4];
-            let is_native = file.read_exact(&mut magic).is_ok()
-                && crate::ArtifactBuild::has_native_header(&magic);
-            if is_native {
-                return Ok(Arc::new(Artifact::deserialize_file(self, file_ref)?));
-            }
             file.rewind()?;
-            self.deserialize(
-                OwnedBuffer::from_file(&file)
-                    .map_err(|e| DeserializeError::Generic(e.to_string()))?,
-            )
+            file.read_exact(&mut magic).is_ok() && crate::ArtifactBuild::has_native_header(&magic)
+        };
+        if is_native {
+            return unsafe { Ok(Arc::new(Artifact::deserialize_native(self, artifact)?)) };
         }
+        let mut file = artifact.lock();
+        file.rewind()?;
+        let bytes =
+            OwnedBuffer::from_file(&file).map_err(|e| DeserializeError::Generic(e.to_string()))?;
+        unsafe { self.deserialize(bytes) }
     }
 
     /// Deserialize from a file path.

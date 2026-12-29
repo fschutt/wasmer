@@ -10,6 +10,8 @@ mod tunables;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod artifact;
+#[cfg(not(target_arch = "wasm32"))]
+mod artifact_file;
 mod builder;
 #[cfg(not(target_arch = "wasm32"))]
 mod code_memory;

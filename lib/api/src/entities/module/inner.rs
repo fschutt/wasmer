@@ -1,7 +1,11 @@
 //! Defines the [`BackendModule`] data type and various useful traits and data types to interact with
 //! a concrete module from a backend.
 
-use std::{fs, path::Path};
+use std::{
+    fs::{self, File},
+    io::Read as _,
+    path::Path,
+};
 
 use bytes::Bytes;
 use thiserror::Error;
@@ -440,6 +444,35 @@ impl BackendModule {
                     )?
                 };
                 Ok(Self::Js(module))
+            }
+        }
+    }
+
+    /// [`Self::deserialize_from_file`] for a file that is open already.
+    ///
+    /// # Safety
+    ///
+    /// See [`Self::deserialize`].
+    #[inline]
+    pub unsafe fn deserialize_from_open_file(
+        engine: &impl AsEngineRef,
+        mut file: File,
+    ) -> Result<Self, DeserializeError> {
+        #[allow(unreachable_patterns, reason = "a build can have the sys engine alone")]
+        match engine.as_engine_ref().inner.be {
+            #[cfg(feature = "sys")]
+            crate::BackendEngine::Sys(_) => {
+                let module = unsafe {
+                    crate::backend::sys::entities::module::Module::deserialize_from_open_file(
+                        engine, file,
+                    )?
+                };
+                Ok(Self::Sys(module))
+            }
+            _ => {
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                unsafe { Self::deserialize(engine, bytes) }
             }
         }
     }

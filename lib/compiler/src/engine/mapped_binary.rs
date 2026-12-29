@@ -1,6 +1,5 @@
 use std::{
     ffi::c_void,
-    fs::File,
     sync::{Arc, Mutex},
 };
 #[cfg(unix)]
@@ -16,6 +15,7 @@ use wasmer_vm::LibCall;
 use wasmer_vm::libcalls::function_pointer;
 
 use crate::GlobalFrameInfoRegistration;
+use crate::engine::artifact_file::ArtifactFile;
 #[cfg(unix)]
 use crate::engine::unwind::UnwindRegistry;
 
@@ -34,9 +34,7 @@ pub type DwarfReader = gimli::EndianArcSlice<gimli::RunTimeEndian>;
 #[derive(Clone)]
 pub(crate) enum DebugInfoSource {
     Bytes(Arc<[u8]>),
-    // CAVEAT: The debug info parsing and trap resolution can happen simultaneously and the opened
-    // files will share e.g. seek position. Thus Mutex is used.
-    File(Arc<Mutex<File>>),
+    File(ArtifactFile),
 }
 
 pub(crate) struct DebugInfo {
@@ -73,15 +71,7 @@ impl DebugInfo {
         let context = context.get_or_insert_with(|| {
             let elf_data = match self.elf_data.as_ref()? {
                 DebugInfoSource::Bytes(data) => data.clone(),
-                DebugInfoSource::File(file) => {
-                    let guard = file.lock().unwrap();
-                    let mut file = guard.try_clone().ok()?;
-                    use std::io::{Read as _, Seek as _};
-                    file.rewind().ok()?;
-                    let mut data = Vec::new();
-                    file.read_to_end(&mut data).ok()?;
-                    Arc::from(data)
-                }
+                DebugInfoSource::File(file) => Arc::from(file.read().ok()?),
             };
             let object_file = object::File::parse(&elf_data[..]).ok()?;
             load_dwarf_context(&object_file).ok()
