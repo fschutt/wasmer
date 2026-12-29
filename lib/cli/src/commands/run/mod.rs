@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod handed;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod handed_folder;
 #[cfg(target_os = "linux")]
 mod last_filter;
 mod package_source;
@@ -574,7 +576,7 @@ impl Run {
             .with_envs(self.wasi.resolved_env_vars()?)
             .with_mapped_host_commands(self.wasi.build_mapped_commands()?)
             .with_mapped_directories(mapped_directories)
-            .with_mounted_directories(self.wasi.build_read_only_mounts()?)
+            .with_mounted_directories(self.wasi.build_mounts()?)
             .with_home_mapped(is_home_mapped)
             .with_forward_host_env(self.wasi.forward_host_env)
             .with_capabilities(self.wasi.capabilities());

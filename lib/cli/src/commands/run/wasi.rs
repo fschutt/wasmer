@@ -61,9 +61,27 @@ use crate::{
     },
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::handed_folder::HandedFolder;
 #[cfg(target_os = "linux")]
 use super::last_filter::LastFilter;
 use super::{CliPackageSource, ExecutableTarget};
+
+/// A directory of `--volume-ro` as a mount that only reads.
+fn read_only_mount(MappedDirectory { host, guest }: &MappedDirectory) -> Result<MountedDirectory> {
+    let resolved_host = host.canonicalize().with_context(|| {
+        format!(
+            "could not canonicalize path for argument '--volume-ro {}:{}'",
+            host.display(),
+            guest,
+        )
+    })?;
+    Ok(MappedDirectory {
+        host: resolved_host,
+        guest: guest.clone(),
+    }
+    .into_read_only_mount())
+}
 
 /// Ends the guest when the folder of its job is gone: a server would wait for ever for a job that was killed.
 #[cfg(unix)]
@@ -183,6 +201,19 @@ pub struct Wasi {
         value_parser = parse_volume,
     )]
     pub(crate) read_only_volumes: Vec<MappedDirectory>,
+
+    /// Give the guest a folder that the program which starts this one has opened.
+    ///
+    /// HANDLE is the number of the open folder and GUEST its absolute path in the guest. With `:ro` at the end the guest can
+    /// read it but not change it. An example is `--folder=4:/app:ro`. The path of the folder on this machine is not asked for.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[clap(
+        long = "folder",
+        value_name = "HANDLE:GUEST[:ro]",
+        require_equals = true,
+        value_parser = HandedFolder::from_str
+    )]
+    pub(crate) folders: Vec<HandedFolder>,
 
     // Legacy option
     #[clap(long = "dir", group = "wasi", hide = true)]
@@ -756,25 +787,12 @@ impl Wasi {
         Ok((have_current_dir, mapped_dirs))
     }
 
-    /// The directories of `--volume-ro` as mounts that only read.
-    pub fn build_read_only_mounts(&self) -> Result<Vec<MountedDirectory>, anyhow::Error> {
-        self.read_only_volumes
-            .iter()
-            .map(|MappedDirectory { host, guest }| {
-                let resolved_host = host.canonicalize().with_context(|| {
-                    format!(
-                        "could not canonicalize path for argument '--volume-ro {}:{}'",
-                        host.display(),
-                        guest,
-                    )
-                })?;
-                Ok(MappedDirectory {
-                    host: resolved_host,
-                    guest: guest.clone(),
-                }
-                .into_read_only_mount())
-            })
-            .collect()
+    /// The directories of `--volume-ro` as mounts that only read, and after them those of `--folder`.
+    pub fn build_mounts(&self) -> Result<Vec<MountedDirectory>, anyhow::Error> {
+        let mounts = self.read_only_volumes.iter().map(read_only_mount);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mounts = mounts.chain(self.folders.iter().map(HandedFolder::mount));
+        mounts.collect()
     }
 
     pub fn build_mapped_commands(&self) -> Result<Vec<MappedCommand>, anyhow::Error> {
