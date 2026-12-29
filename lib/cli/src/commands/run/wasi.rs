@@ -18,7 +18,7 @@ use virtual_fs::{
     ArcFileSystem, DeviceFile, FileSystem, MountFileSystem, OverlayFileSystem,
     RootFileSystemBuilder,
 };
-use virtual_net::{ruleset::Ruleset, via};
+use virtual_net::{UnsupportedVirtualNetworking, host::LocalNetworking, ruleset::Ruleset, via};
 use wasmer::{Engine, Function, Instance, Memory32, Memory64, Module, RuntimeError, Store, Value};
 use wasmer_config::package::PackageSource as PackageSpecifier;
 use wasmer_types::ModuleHash;
@@ -60,10 +60,7 @@ use crate::{
     },
 };
 
-use super::{
-    CliPackageSource, ExecutableTarget,
-    capabilities::{self, PkgCapabilityCache},
-};
+use super::{CliPackageSource, ExecutableTarget};
 
 /// Ends the guest when the folder of its job is gone: a server would wait for ever for a job that was killed.
 #[cfg(unix)]
@@ -77,6 +74,31 @@ fn ends_with(folder: PathBuf) -> Result<()> {
     };
     std::thread::Builder::new().name("job-loopback".to_string()).spawn(watch).context("--net-loopback")?;
     Ok(())
+}
+
+/// What `--net` opens for the guest. Without the option the guest has no network.
+#[derive(Debug, Clone)]
+pub enum Net {
+    /// `--net=host`: every connection that this process can make.
+    Host,
+    /// `--net=ipv4:allow=127.0.0.1:80/in`: what a rule allows and none denies.
+    Rules(Ruleset),
+}
+
+impl FromStr for Net {
+    type Err = String;
+
+    fn from_str(text: &str) -> std::result::Result<Net, String> {
+        match text.trim() {
+            "" => Err("say what the guest may reach: --net=RULES, for example --net=dns:allow=example.com:443, or \
+                       --net=host for the whole network of this machine"
+                .to_string()),
+            "host" => Ok(Net::Host),
+            rules => Ruleset::from_str(rules)
+                .map(Net::Rules)
+                .map_err(|why| why.to_string()),
+        }
+    }
 }
 
 /// The network of `--net-via`.
@@ -190,12 +212,10 @@ pub struct Wasi {
     #[clap(long = "map-command", name = "MAPCMD")]
     pub(super) map_commands: Vec<String>,
 
-    /// Enable networking with the host network.
+    /// Give the guest a network: `--net=host` for the whole network of this machine, or `--net=RULES` for a part of it.
     ///
-    /// Allows WASI modules to open TCP and UDP connections, create sockets, ...
-    ///
-    /// Optionally, a set of network filters could be defined which allows fine-grained
-    /// control over the network sandbox.
+    /// Without this option and without --net-via the guest has none. With rules, a connection needs one that allows it and
+    /// none that denies it.
     ///
     /// Rule Syntax:
     ///
@@ -208,10 +228,16 @@ pub struct Wasi {
     ///  - Deny a domain and all its subdomains on all ports: dns:deny=*danger.xyz:*
     ///
     ///  - Allow opening ipv4 sockets only on a specific IP and port: ipv4:allow=127.0.0.1:80/in.
-    #[clap(long = "net", require_equals = true)]
-    // Note that when --net is passed to the cli, the first Option will be initialized: Some(None)
-    // and when --net=<ruleset> is specified, the inner Option will be initialized: Some(Some(ruleset))
-    pub networking: Option<Option<String>>,
+    // `--net` alone is an empty text for `Net::from_str`, whose error names both forms
+    #[clap(
+        long = "net",
+        value_name = "host|RULES",
+        require_equals = true,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_parser = Net::from_str
+    )]
+    pub networking: Option<Net>,
 
     /// Lead every TCP connection of the guest to one address of this machine, the door, and close everything else
     /// (UDP, ICMP, listening).
@@ -724,7 +750,6 @@ impl Wasi {
         &self,
         engine: Engine,
         env: &WasmerEnv,
-        pkg_cache_path: &Path,
         rt_or_handle: I,
         preferred_webc_version: webc::Version,
         compiler_debug_dir_used: bool,
@@ -735,36 +760,14 @@ impl Wasi {
         let tokio_task_manager = Arc::new(TokioTaskManager::new(rt_or_handle.into()));
         let mut rt = PluggableRuntime::new(tokio_task_manager.clone());
 
-        let has_networking = self.networking.is_some()
-            || capabilities::get_cached_capability(pkg_cache_path)
-                .ok()
-                .is_some_and(|v| v.enable_networking);
-
-        let ruleset = self
-            .networking
-            .clone()
-            .flatten()
-            .map(|ruleset| Ruleset::from_str(&ruleset))
-            .transpose()?;
-
-        let network = if let Some(ruleset) = ruleset {
-            virtual_net::host::LocalNetworking::with_ruleset(ruleset)
-        } else {
-            virtual_net::host::LocalNetworking::default()
+        match (self.net_via, &self.networking) {
+            (Some(door), _) => rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?),
+            (None, Some(Net::Host)) => rt.set_networking_implementation(LocalNetworking::default()),
+            (None, Some(Net::Rules(rules))) => {
+                rt.set_networking_implementation(LocalNetworking::with_ruleset(rules.clone()))
+            }
+            (None, None) => rt.set_networking_implementation(UnsupportedVirtualNetworking::default()),
         };
-
-        if let Some(door) = self.net_via {
-            rt.set_networking_implementation(network_via(door, self.net_loopback.as_deref())?);
-        } else if has_networking {
-            rt.set_networking_implementation(network);
-        } else {
-            let net = super::capabilities::net::AskingNetworking::new(
-                pkg_cache_path.to_path_buf(),
-                Arc::new(network),
-            );
-
-            rt.set_networking_implementation(net);
-        }
 
         #[cfg(feature = "journal")]
         {
@@ -974,6 +977,35 @@ fn tokens_by_authority(env: &WasmerEnv) -> Result<HashMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn net(words: &[&str]) -> std::result::Result<Option<Net>, String> {
+        #[derive(Parser)]
+        struct Line {
+            #[clap(flatten)]
+            wasi: Wasi,
+        }
+        Line::try_parse_from([&["run"], words].concat())
+            .map(|line| line.wasi.networking)
+            .map_err(|why| why.to_string())
+    }
+
+    #[test]
+    fn the_guest_has_the_network_that_the_command_line_names() {
+        assert!(net(&[]).unwrap().is_none(), "no option, no network");
+        assert!(matches!(net(&["--net=host"]), Ok(Some(Net::Host))));
+        let rules = net(&["--net=ipv4:allow=127.0.0.1:80/out"]).unwrap();
+        let Some(Net::Rules(rules)) = rules else { panic!("{rules:?} are no rules") };
+        let address = |text: &str| text.parse::<std::net::SocketAddr>().unwrap();
+        let out = virtual_net::ruleset::Direction::Outbound;
+        assert!(rules.allows_socket(address("127.0.0.1:80"), out));
+        assert!(!rules.allows_socket(address("127.0.0.1:81"), out));
+        for words in [&["--net"][..], &["--net="], &["--net= "]] {
+            let why = net(words).unwrap_err();
+            assert!(why.contains("--net=RULES") && why.contains("--net=host"), "{words:?}: {why}");
+        }
+        assert!(net(&["--net=everything"]).is_err(), "a word that is no rule");
+        assert!(net(&["--net=host", "--net-via=127.0.0.1:9"]).is_err(), "one network, not two");
+    }
 
     #[test]
     fn env_file_is_merged_and_explicit_env_wins() {

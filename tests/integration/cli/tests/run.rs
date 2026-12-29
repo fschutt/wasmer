@@ -730,7 +730,7 @@ fn wasi_runner_on_disk_with_dependencies() {
     cmd.arg("run")
         .arg("wasmer/hello")
         .arg(format!("--env=SERVER_PORT={port}"))
-        .arg("--net")
+        .arg("--net=host")
         .arg("--")
         .arg("--log-level=info")
         .env("RUST_LOG", &*RUST_LOG);

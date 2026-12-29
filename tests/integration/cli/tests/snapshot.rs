@@ -292,7 +292,7 @@ pub fn run_test_with(spec: TestSpec, code: &[u8], with: RunWith) -> TestResult {
         cmd.arg("--enable-threads");
     }
     if spec.enable_network {
-        cmd.arg("--net");
+        cmd.arg("--net=host");
     }
 
     if spec.enable_async_threads {

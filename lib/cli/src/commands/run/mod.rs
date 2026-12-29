@@ -1,6 +1,5 @@
 #![allow(missing_docs, unused)]
 
-mod capabilities;
 mod package_source;
 mod runtime;
 mod target;
@@ -296,7 +295,6 @@ impl Run {
         let runtime = self.wasi.prepare_runtime(
             engine,
             &self.env,
-            &capabilities::get_capability_cache_path(&self.env, &self.input)?,
             runtime,
             preferred_webc_version,
             self.rt.compiler_debug_dir.is_some(),
@@ -373,15 +371,9 @@ impl Run {
                                     engine_id
                                 );
                                 // Create a new runtime with the updated engine
-                                let capability_cache_path =
-                                    capabilities::get_capability_cache_path(
-                                        &self.env,
-                                        &self.input,
-                                    )?;
                                 let new_runtime = self.wasi.prepare_runtime(
                                     new_engine,
                                     &self.env,
-                                    &capability_cache_path,
                                     tokio::runtime::Builder::new_multi_thread()
                                         .enable_all()
                                         .build()?,

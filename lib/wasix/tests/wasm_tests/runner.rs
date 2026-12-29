@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
-use wasmer_wasix::PluggableRuntime;
+use wasmer_wasix::{LocalNetworking, PluggableRuntime};
 use wasmer_wasix::VirtualFile as VirtualFileTrait;
 use wasmer_wasix::runners::MappedDirectory;
 use wasmer_wasix::runners::wasi::{RuntimeOrEngine, WasiRunner};
@@ -444,16 +444,15 @@ where
                     .with_stdout(stdout_capture)
                     .with_stderr(stderr_capture);
                 configure_runner(&mut runner)?;
-                let runtime_or_engine = match configure_runtime {
-                    Some(configure_runtime) => {
-                        let mut runtime = PluggableRuntime::new(tokio_task_manager);
-                        runtime.set_engine(engine.clone());
-                        configure_runtime(&mut runtime)?;
-                        RuntimeOrEngine::Runtime(Arc::new(runtime))
-                    }
-                    None => RuntimeOrEngine::Engine(engine),
-                };
-                runner.run_wasm(runtime_or_engine, &program_name, module, hash)
+                let mut runtime = PluggableRuntime::new(tokio_task_manager);
+                runtime.set_engine(engine);
+                // the tests of sockets connect to each other on the loopback of this machine
+                runtime.set_networking_implementation(LocalNetworking::default());
+                if let Some(configure_runtime) = configure_runtime {
+                    configure_runtime(&mut runtime)?;
+                }
+                let runtime = RuntimeOrEngine::Runtime(Arc::new(runtime));
+                runner.run_wasm(runtime, &program_name, module, hash)
             })
         })
     });

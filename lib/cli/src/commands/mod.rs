@@ -264,7 +264,7 @@ impl WasmerCmd {
             }
 
             binfmt_args.push("run".into());
-            binfmt_args.push("--net".into());
+            binfmt_args.push("--net=host".into());
             // TODO: This does not seem to work, needs further investigation.
             binfmt_args.push("--forward-host-env".into());
             for mount_path in mount_paths {

@@ -732,16 +732,9 @@ pub struct PluggableRuntime {
 }
 
 impl PluggableRuntime {
+    /// A runtime whose guests have no network until [`Self::set_networking_implementation`] gives them one, for example
+    /// `virtual_net::host::LocalNetworking` for the network of this machine.
     pub fn new(rt: Arc<dyn VirtualTaskManager>) -> Self {
-        // TODO: the cfg flags below should instead be handled by separate implementations.
-        cfg_select! {
-            feature = "host-vnet" => {
-                let networking = Arc::new(virtual_net::host::LocalNetworking::default());
-            }
-            _ => {
-                let networking = Arc::new(virtual_net::UnsupportedVirtualNetworking::default());
-            }
-        }
         let http_client =
             crate::http::default_http_client().map(|client| Arc::new(client) as DynHttpClient);
 
@@ -757,7 +750,7 @@ impl PluggableRuntime {
 
         Self {
             rt,
-            networking,
+            networking: Arc::new(virtual_net::UnsupportedVirtualNetworking::default()),
             http_client,
             engine: Default::default(),
             tty: None,
