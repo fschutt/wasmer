@@ -279,47 +279,28 @@ impl VirtualFile for FileHandle {
         Ok(())
     }
 
+    /// Takes a name away from the file. An open file does not know which name it was
+    /// opened by, so when it has several (`ln a b`), the first one that is found goes.
     fn unlink(&mut self) -> Result<()> {
-        let filesystem = self.filesystem.clone();
-        let inode = self.inode;
+        let mut fs = self.filesystem.inner.write().map_err(|_| FsError::Lock)?;
+        let (inode_of_parent, position) = fs
+            .storage
+            .iter()
+            .find_map(|(inode_of_parent, node)| match node {
+                Node::Directory(DirectoryNode { children, .. }) => children
+                    .iter()
+                    .position(|child| child.inode == self.inode)
+                    .map(|position| (inode_of_parent, position)),
+                _ => None,
+            })
+            .ok_or(FsError::BaseNotDirectory)?;
+        fs.unlink_file_inode(inode_of_parent, position, self.inode)
+    }
 
-        let (inode_of_parent, position, inode_of_file) = {
-            // Read lock.
-            let fs = filesystem.inner.read().map_err(|_| FsError::Lock)?;
-
-            // The inode of the file.
-            let inode_of_file = inode;
-
-            // Find the position of the file in the parent, and the
-            // inode of the parent.
-            let (position, inode_of_parent) = fs
-                .storage
-                .iter()
-                .find_map(|(inode_of_parent, node)| match node {
-                    Node::Directory(DirectoryNode { children, .. }) => {
-                        children.iter().enumerate().find_map(|(nth, inode)| {
-                            if inode == &inode_of_file {
-                                Some((nth, inode_of_parent))
-                            } else {
-                                None
-                            }
-                        })
-                    }
-
-                    _ => None,
-                })
-                .ok_or(FsError::BaseNotDirectory)?;
-
-            (inode_of_parent, position, inode_of_file)
-        };
-
-        {
-            // Write lock.
-            let mut fs = filesystem.inner.write().map_err(|_| FsError::Lock)?;
-            fs.unlink_file_inode(inode_of_parent, position, inode_of_file)?;
-        }
-
-        Ok(())
+    /// How many names the file has: 1 for a new one, 2 after `ln a b`, 0 when it was
+    /// removed while it is open.
+    fn links(&self) -> Option<u64> {
+        Some(self.lifecycle.name_count() as u64)
     }
 
     /// The filesystem instance and this file's slot in it. The slot stays
@@ -391,7 +372,6 @@ impl VirtualFile for FileHandle {
 
                     *inode = Node::CustomFile(CustomFileNode {
                         inode: inode.inode(),
-                        name: inode.name().to_string_lossy().to_string().into(),
                         file: Mutex::new(Box::new(CopyOnWriteFile::new(src))),
                         metadata,
                         lifecycle: inode.file_lifecycle().cloned().unwrap_or_else(Arc::default),
@@ -428,7 +408,6 @@ impl VirtualFile for FileHandle {
 
                     *inode = Node::ReadOnlyFile(ReadOnlyFileNode {
                         inode: inode.inode(),
-                        name: inode.name().to_string_lossy().to_string().into(),
                         file: ReadOnlyFile { buffer: src },
                         metadata,
                         lifecycle: inode.file_lifecycle().cloned().unwrap_or_else(Arc::default),
@@ -825,21 +804,16 @@ mod test_virtual_file {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[1]
+                    })) if holds(children, &[("foo.txt", 1)])
                 ),
                 "`/` contains `foo.txt`",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(1),
-                    Some(Node::File(FileNode {
-                        inode: 1,
-                        name,
-                        ..
-                    })) if name == "foo.txt"
+                    Some(Node::File(FileNode { inode: 1, .. }))
                 ),
                 "`foo.txt` exists and is a file",
             );
@@ -880,10 +854,9 @@ mod test_virtual_file {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children.is_empty()
+                    })) if children.is_empty()
                 ),
                 "`/` is empty",
             );
@@ -1902,7 +1875,7 @@ impl fmt::Debug for FileHandle {
 impl Drop for FileHandle {
     fn drop(&mut self) {
         let remaining = self.lifecycle.closed();
-        if remaining != 0 || !self.lifecycle.is_unlinked() {
+        if remaining != 0 || self.lifecycle.name_count() != 0 {
             return;
         }
 
@@ -1918,10 +1891,7 @@ impl Drop for FileHandle {
             return;
         };
 
-        if Arc::ptr_eq(lifecycle, &self.lifecycle)
-            && lifecycle.is_unlinked()
-            && lifecycle.open_handle_count() == 0
-        {
+        if Arc::ptr_eq(lifecycle, &self.lifecycle) && lifecycle.is_over() {
             fs.storage.remove(self.inode);
         }
     }

@@ -35,7 +35,6 @@ impl FileSystem {
                 let inode_of_file = fs.storage.vacant_entry().key();
                 let real_inode_of_file = fs.storage.insert(Node::ReadOnlyFile(ReadOnlyFileNode {
                     inode: inode_of_file,
-                    name: name_of_file,
                     file,
                     metadata: {
                         let time = time();
@@ -64,7 +63,7 @@ impl FileSystem {
                 );
 
                 // Adding the new directory to its parent.
-                fs.add_child_to_node(inode_of_parent, inode_of_file)?;
+                fs.add_child_to_node(inode_of_parent, name_of_file, inode_of_file)?;
 
                 inode_of_file
             }
@@ -126,7 +125,6 @@ impl FileSystem {
                 let inode_of_file = fs_lock.storage.vacant_entry().key();
                 let real_inode_of_file = fs_lock.storage.insert(Node::ArcFile(ArcFileNode {
                     inode: inode_of_file,
-                    name: name_of_file,
                     fs,
                     path: source_path,
                     metadata: meta,
@@ -139,7 +137,7 @@ impl FileSystem {
                 );
 
                 // Adding the new directory to its parent.
-                fs_lock.add_child_to_node(inode_of_parent, inode_of_file)?;
+                fs_lock.add_child_to_node(inode_of_parent, name_of_file, inode_of_file)?;
 
                 inode_of_file
             }
@@ -190,7 +188,6 @@ impl FileSystem {
                 let real_inode_of_file =
                     fs_lock.storage.insert(Node::ArcDirectory(ArcDirectoryNode {
                         inode: inode_of_file,
-                        name: name_of_file,
                         fs: other,
                         path: source_path,
                         metadata: {
@@ -218,7 +215,7 @@ impl FileSystem {
                 );
 
                 // Adding the new directory to its parent.
-                fs_lock.add_child_to_node(inode_of_parent, inode_of_file)?;
+                fs_lock.add_child_to_node(inode_of_parent, name_of_file, inode_of_file)?;
 
                 inode_of_file
             }
@@ -280,7 +277,6 @@ impl FileSystem {
         let inode_of_file = fs_lock.storage.vacant_entry().key();
         let real_inode_of_file = fs_lock.storage.insert(Node::CustomFile(CustomFileNode {
             inode: inode_of_file,
-            name: name_of_file,
             file: Mutex::new(file),
             metadata: {
                 let time = time();
@@ -305,7 +301,7 @@ impl FileSystem {
         );
 
         // Adding the new directory to its parent.
-        fs_lock.add_child_to_node(inode_of_parent, inode_of_file)?;
+        fs_lock.add_child_to_node(inode_of_parent, name_of_file, inode_of_file)?;
 
         Ok(())
     }
@@ -556,7 +552,6 @@ impl crate::FileOpener for FileSystem {
                         let file = OffloadedFile::new(fs.limiter.clone(), offload);
                         Node::OffloadedFile(OffloadedFileNode {
                             inode: inode_of_file,
-                            name: name_of_file,
                             file,
                             metadata,
                             lifecycle: handle_lifecycle.clone(),
@@ -566,7 +561,6 @@ impl crate::FileOpener for FileSystem {
                         let file = File::new(fs.limiter.clone());
                         Node::File(FileNode {
                             inode: inode_of_file,
-                            name: name_of_file,
                             file,
                             metadata,
                             lifecycle: handle_lifecycle.clone(),
@@ -583,7 +577,7 @@ impl crate::FileOpener for FileSystem {
                 );
 
                 // Adding the new directory to its parent.
-                fs.add_child_to_node(inode_of_parent, inode_of_file)?;
+                fs.add_child_to_node(inode_of_parent, name_of_file, inode_of_file)?;
 
                 handle_lifecycle.opened();
                 (inode_of_file, handle_lifecycle)
@@ -686,21 +680,16 @@ mod test_file_opener {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[1]
+                    })) if holds(children, &[("foo.txt", 1)])
                 ),
                 "`/` contains `foo.txt`",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(1),
-                    Some(Node::File(FileNode {
-                        inode: 1,
-                        name,
-                        ..
-                    })) if name == "foo.txt"
+                    Some(Node::File(FileNode { inode: 1, .. }))
                 ),
                 "`foo.txt` exists and is a file",
             );

@@ -1,6 +1,9 @@
 mod file;
 mod file_opener;
 mod filesystem;
+#[cfg(test)]
+#[path = "hard_link_test.rs"]
+mod hard_link_tests;
 #[cfg(all(unix, feature = "host-fs"))]
 mod host_bytes;
 mod offloaded_file;
@@ -17,11 +20,11 @@ pub use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::Metadata;
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -30,10 +33,23 @@ use self::offloaded_file::OffloadedFile;
 type Inode = usize;
 const ROOT_INODE: Inode = 0;
 
-#[derive(Debug, Default)]
+/// What keeps a file: its names and the handles that are open to it. After
+/// `ln a b; rm a` the file is still there as `b`. After `rm b` a program that has it
+/// open can go on with it, and its place is free when the last handle is closed.
+#[derive(Debug)]
 struct FileLifecycle {
     open_handles: AtomicUsize,
-    unlinked: AtomicBool,
+    names: AtomicUsize,
+}
+
+impl Default for FileLifecycle {
+    /// A new file has the one name that it was made with.
+    fn default() -> Self {
+        Self {
+            open_handles: AtomicUsize::new(0),
+            names: AtomicUsize::new(1),
+        }
+    }
 }
 
 impl FileLifecycle {
@@ -42,7 +58,7 @@ impl FileLifecycle {
     }
 
     // Last-close and unlink need one order across both atomics: either unlink
-    // observes zero handles, or the last close observes that the inode is unlinked.
+    // observes zero handles, or the last close observes that no name is left.
     fn closed(&self) -> usize {
         let previous = self
             .open_handles
@@ -57,19 +73,31 @@ impl FileLifecycle {
         self.open_handles.load(Ordering::SeqCst)
     }
 
-    fn mark_unlinked(&self) {
-        self.unlinked.store(true, Ordering::SeqCst);
+    fn name_added(&self) {
+        self.names.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn is_unlinked(&self) -> bool {
-        self.unlinked.load(Ordering::SeqCst)
+    fn name_removed(&self) {
+        self.names
+            .try_update(Ordering::SeqCst, Ordering::Acquire, |count| {
+                count.checked_sub(1)
+            })
+            .expect("FileLifecycle::name_removed called for a file without a name");
+    }
+
+    fn name_count(&self) -> usize {
+        self.names.load(Ordering::SeqCst)
+    }
+
+    /// Whether the file can go: it has no name and no open handle any more.
+    fn is_over(&self) -> bool {
+        self.name_count() == 0 && self.open_handle_count() == 0
     }
 }
 
 #[derive(Debug)]
 struct FileNode {
     inode: Inode,
-    name: OsString,
     file: File,
     metadata: Metadata,
     lifecycle: Arc<FileLifecycle>,
@@ -78,7 +106,6 @@ struct FileNode {
 #[derive(Debug)]
 struct ReadOnlyFileNode {
     inode: Inode,
-    name: OsString,
     file: ReadOnlyFile,
     metadata: Metadata,
     lifecycle: Arc<FileLifecycle>,
@@ -87,7 +114,6 @@ struct ReadOnlyFileNode {
 #[derive(Debug)]
 struct OffloadedFileNode {
     inode: Inode,
-    name: OsString,
     file: OffloadedFile,
     metadata: Metadata,
     lifecycle: Arc<FileLifecycle>,
@@ -96,7 +122,6 @@ struct OffloadedFileNode {
 #[derive(Debug)]
 struct ArcFileNode {
     inode: Inode,
-    name: OsString,
     fs: Arc<dyn crate::FileSystem + Send + Sync>,
     path: PathBuf,
     metadata: Metadata,
@@ -108,24 +133,39 @@ struct ArcFileNode {
 #[derive(Debug)]
 struct CustomFileNode {
     inode: Inode,
-    name: OsString,
     file: Mutex<Box<dyn crate::VirtualFile + Send + Sync>>,
     metadata: Metadata,
     lifecycle: Arc<FileLifecycle>,
 }
 
+/// One name in a folder, and the node that it stands for. Several names can stand
+/// for one file: after `ln a b` the folder has the children `a` and `b`, both with
+/// the same inode.
+#[derive(Debug)]
+struct Child {
+    name: OsString,
+    inode: Inode,
+}
+
+/// Whether a folder has exactly these names, in this order, each for its inode.
+#[cfg(test)]
+fn holds(children: &[Child], expected: &[(&str, Inode)]) -> bool {
+    children
+        .iter()
+        .map(|child| (child.name.to_str().unwrap(), child.inode))
+        .eq(expected.iter().copied())
+}
+
 #[derive(Debug)]
 struct DirectoryNode {
     inode: Inode,
-    name: OsString,
-    children: Vec<Inode>,
+    children: Vec<Child>,
     metadata: Metadata,
 }
 
 #[derive(Debug)]
 struct ArcDirectoryNode {
     inode: Inode,
-    name: OsString,
     fs: Arc<dyn crate::FileSystem + Send + Sync>,
     path: PathBuf,
     metadata: Metadata,
@@ -134,9 +174,9 @@ struct ArcDirectoryNode {
 #[derive(Debug)]
 struct SymlinkNode {
     inode: Inode,
-    name: OsString,
     target: PathBuf,
     metadata: Metadata,
+    lifecycle: Arc<FileLifecycle>,
 }
 
 #[derive(Debug)]
@@ -165,19 +205,6 @@ impl Node {
         }
     }
 
-    fn name(&self) -> &OsStr {
-        match self {
-            Self::File(FileNode { name, .. }) => name.as_os_str(),
-            Self::OffloadedFile(OffloadedFileNode { name, .. }) => name.as_os_str(),
-            Self::ReadOnlyFile(ReadOnlyFileNode { name, .. }) => name.as_os_str(),
-            Self::ArcFile(ArcFileNode { name, .. }) => name.as_os_str(),
-            Self::CustomFile(CustomFileNode { name, .. }) => name.as_os_str(),
-            Self::Symlink(SymlinkNode { name, .. }) => name.as_os_str(),
-            Self::Directory(DirectoryNode { name, .. }) => name.as_os_str(),
-            Self::ArcDirectory(ArcDirectoryNode { name, .. }) => name.as_os_str(),
-        }
-    }
-
     fn metadata(&self) -> &Metadata {
         match self {
             Self::File(FileNode { metadata, .. }) => metadata,
@@ -197,8 +224,9 @@ impl Node {
             | Self::OffloadedFile(OffloadedFileNode { lifecycle, .. })
             | Self::ReadOnlyFile(ReadOnlyFileNode { lifecycle, .. })
             | Self::ArcFile(ArcFileNode { lifecycle, .. })
-            | Self::CustomFile(CustomFileNode { lifecycle, .. }) => Some(lifecycle),
-            _ => None,
+            | Self::CustomFile(CustomFileNode { lifecycle, .. })
+            | Self::Symlink(SymlinkNode { lifecycle, .. }) => Some(lifecycle),
+            Self::Directory(_) | Self::ArcDirectory(_) => None,
         }
     }
 
@@ -212,19 +240,6 @@ impl Node {
             Self::Symlink(SymlinkNode { metadata, .. }) => metadata,
             Self::Directory(DirectoryNode { metadata, .. }) => metadata,
             Self::ArcDirectory(ArcDirectoryNode { metadata, .. }) => metadata,
-        }
-    }
-
-    fn set_name(&mut self, new_name: OsString) {
-        match self {
-            Self::File(FileNode { name, .. }) => *name = new_name,
-            Self::OffloadedFile(OffloadedFileNode { name, .. }) => *name = new_name,
-            Self::ReadOnlyFile(ReadOnlyFileNode { name, .. }) => *name = new_name,
-            Self::ArcFile(ArcFileNode { name, .. }) => *name = new_name,
-            Self::CustomFile(CustomFileNode { name, .. }) => *name = new_name,
-            Self::Symlink(SymlinkNode { name, .. }) => *name = new_name,
-            Self::Directory(DirectoryNode { name, .. }) => *name = new_name,
-            Self::ArcDirectory(ArcDirectoryNode { name, .. }) => *name = new_name,
         }
     }
 }

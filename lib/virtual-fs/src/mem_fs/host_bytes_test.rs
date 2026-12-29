@@ -66,7 +66,11 @@ async fn every_open_of_a_file_gets_the_same_object() {
     let (mut a, mut b) = (open(&fs, true), open(&fs, true));
     assert_eq!(ino(&mut a), ino(&mut b));
     let other = FileSystem::default();
-    assert_ne!(ino(&mut a), ino(&mut open(&other, true)), "another file system");
+    assert_ne!(
+        ino(&mut a),
+        ino(&mut open(&other, true)),
+        "another file system"
+    );
 }
 
 #[tokio::test]

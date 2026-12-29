@@ -81,6 +81,10 @@ where
         self.inner.lock_key()
     }
 
+    fn links(&self) -> Option<u64> {
+        self.inner.links()
+    }
+
     fn set_len(&mut self, new_size: u64) -> crate::Result<()> {
         self.inner.set_len(new_size)
     }
@@ -500,7 +504,9 @@ where
             return Err(FsError::InvalidInput);
         }
 
-        ops::remove_white_out(self.primary.as_ref(), target);
+        if self.symlink_metadata(target).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
 
         if let Some(parent) = target.parent()
             && self.read_dir(parent).is_ok()
@@ -508,7 +514,19 @@ where
             ops::create_dir_all(&self.primary, parent).ok();
         }
 
-        self.primary.hard_link(source, target)
+        match self.primary.hard_link(source, target) {
+            // Only a layer below has the file, and those are read-only: the caller
+            // hears that this file gets no second name, and not that it is missing.
+            Err(FsError::EntryNotFound) if self.symlink_metadata(source).is_ok() => {
+                Err(FsError::Unsupported)
+            }
+            Err(e) => Err(e),
+            Ok(()) => {
+                // The name was deleted here before; now it stands for a file again.
+                ops::remove_white_out(self.primary.as_ref(), target);
+                Ok(())
+            }
+        }
     }
 
     fn remove_dir(&self, path: &Path) -> Result<(), FsError> {
@@ -1213,6 +1231,10 @@ where
 
         fn size(&self) -> u64 {
             self.state.as_ref().size()
+        }
+
+        fn links(&self) -> Option<u64> {
+            self.state.as_ref().links()
         }
 
         /// The key of the file it reads or writes now: the lower file until

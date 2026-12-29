@@ -1,5 +1,8 @@
 #![cfg(not(target_family = "wasm"))]
 
+use std::{path::Path, sync::Arc};
+
+use virtual_fs::{AsyncReadExt, AsyncWriteExt, FileSystem, mem_fs};
 use wasmer::Module;
 use wasmer_types::ModuleHash;
 use wasmer_wasix::runners::{
@@ -7,24 +10,16 @@ use wasmer_wasix::runners::{
     wasi::{RuntimeOrEngine, WasiRunner},
 };
 
-/// Links a file of a mapped host folder twice and removes one of the two names each time.
+/// Runs a program that gives `/data/first.txt` a second name twice, and removes one of the
+/// two names each time. `mount` puts the folder `/data` into the runner. At the end the
+/// file is there as `/data/second.txt` only.
 ///
 /// The exit code names the check that failed:
 /// 1 `path_link`, 2 and 3 `path_filestat_get` of the two names, 4 the two names have different inodes,
 /// 5 `path_unlink_file` of the new name, 6 the new name is still there, 7 the old name is gone,
 /// 8 the second `path_link`, 9 `path_unlink_file` of the old name, 10 the old name is still there,
 /// 11 the new name is gone.
-#[test]
-fn a_host_hard_link_keeps_the_inode_and_unlink_removes_the_name_that_it_names() {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let _guard = runtime.enter();
-
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("first.txt"), "content").unwrap();
-
+fn link_and_unlink(mount: impl FnOnce(&mut WasiRunner)) {
     let engine = wasmer::Engine::default();
     let module = Module::new(
         &engine,
@@ -79,24 +74,74 @@ fn a_host_hard_link_keeps_the_inode_and_unlink_removes_the_name_that_it_names() 
     )
     .unwrap();
 
-    let result = WasiRunner::new()
-        .with_mapped_directories([MappedDirectory {
-            guest: "/data".into(),
-            host: root.path().to_path_buf(),
-        }])
-        .run_wasm(
-            RuntimeOrEngine::Engine(engine),
-            "host-hard-link",
-            module,
-            ModuleHash::random(),
-        );
+    let mut runner = WasiRunner::new();
+    mount(&mut runner);
+    let result = runner.run_wasm(
+        RuntimeOrEngine::Engine(engine),
+        "hard-link",
+        module,
+        ModuleHash::random(),
+    );
     if let Err(error) = result {
         panic!("a check of the program failed: {error:?}");
     }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn a_host_hard_link_keeps_the_inode_and_unlink_removes_the_name_that_it_names() {
+    let runtime = runtime();
+    let _guard = runtime.enter();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("first.txt"), "content").unwrap();
+
+    link_and_unlink(|runner| {
+        runner.with_mapped_directories([MappedDirectory {
+            guest: "/data".into(),
+            host: root.path().to_path_buf(),
+        }]);
+    });
 
     assert!(!root.path().join("first.txt").exists());
     assert_eq!(
         std::fs::read_to_string(root.path().join("second.txt")).unwrap(),
         "content"
     );
+}
+
+/// `ln first.txt second.txt; rm first.txt` in the file system in memory: the first name
+/// is gone, also for the next program that looks into the folder.
+#[test]
+fn a_hard_link_in_memory_behaves_as_one_on_the_host() {
+    let runtime = runtime();
+    let _guard = runtime.enter();
+    let fs = mem_fs::FileSystem::default();
+    let mut first = fs
+        .new_open_options()
+        .create_new(true)
+        .write(true)
+        .open("/first.txt")
+        .unwrap();
+    runtime.block_on(first.write_all(b"content")).unwrap();
+    drop(first);
+
+    link_and_unlink(|runner| {
+        runner.with_mount("/data".to_string(), Arc::new(fs.clone()));
+    });
+
+    assert!(fs.metadata(Path::new("/first.txt")).is_err());
+    let mut second = fs
+        .new_open_options()
+        .read(true)
+        .open("/second.txt")
+        .unwrap();
+    let mut text = String::new();
+    runtime.block_on(second.read_to_string(&mut text)).unwrap();
+    assert_eq!(text, "content");
 }

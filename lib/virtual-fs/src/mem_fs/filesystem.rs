@@ -7,8 +7,7 @@ use crate::{DirEntry, FileType, FsError, Metadata, OpenOptions, Owner, ReadDir, 
 use futures::future::{BoxFuture, Either};
 use slab::Slab;
 use std::collections::VecDeque;
-use std::convert::identity;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -23,11 +22,14 @@ pub struct FileSystem {
 }
 
 impl FileSystem {
-    /// The metadata of `node` with its inode number.
+    /// The metadata of `node` with its inode number and the count of its names.
     fn numbered(&self, inode: Inode, node: &Node) -> Metadata {
         let mut metadata = node.metadata().clone();
         let key = crate::FileKey::virtual_file(&self.inner, inode as u64);
         metadata.file_id = Some(key.number());
+        metadata.links = node
+            .file_lifecycle()
+            .map(|lifecycle| lifecycle.name_count() as u64);
         metadata
     }
 
@@ -82,7 +84,6 @@ impl FileSystem {
             let inode_of_directory = fs.storage.vacant_entry().key();
             let real_inode_of_directory = fs.storage.insert(Node::Directory(DirectoryNode {
                 inode: inode_of_directory,
-                name: name_of_directory,
                 children: Vec::new(),
                 metadata: {
                     let time = time();
@@ -110,7 +111,7 @@ impl FileSystem {
             );
 
             // Adding the new directory to its parent.
-            fs.add_child_to_node(inode_of_parent, inode_of_directory)?;
+            fs.add_child_to_node(inode_of_parent, name_of_directory, inode_of_directory)?;
         }
 
         Ok(())
@@ -317,7 +318,6 @@ impl FileSystem {
             let inode_of_directory = fs.storage.vacant_entry().key();
             let real_inode_of_directory = fs.storage.insert(Node::ArcDirectory(ArcDirectoryNode {
                 inode: inode_of_directory,
-                name: name_of_directory,
                 fs: other.clone(),
                 path: source_path,
                 metadata: {
@@ -346,7 +346,7 @@ impl FileSystem {
             );
 
             // Adding the new directory to its parent.
-            fs.add_child_to_node(inode_of_parent, inode_of_directory)?;
+            fs.add_child_to_node(inode_of_parent, name_of_directory, inode_of_directory)?;
         }
 
         Ok(())
@@ -384,7 +384,6 @@ impl FileSystem {
         let inode_of_symlink = fs.storage.vacant_entry().key();
         let real_inode_of_symlink = fs.storage.insert(Node::Symlink(SymlinkNode {
             inode: inode_of_symlink,
-            name: name_of_symlink,
             target: source.to_path_buf(),
             metadata: {
                 let time = time();
@@ -403,6 +402,7 @@ impl FileSystem {
                     links: None,
                 }
             },
+            lifecycle: Arc::default(),
         }));
 
         assert_eq!(
@@ -410,7 +410,7 @@ impl FileSystem {
             "new symlink inode should have been correctly calculated",
         );
 
-        fs.add_child_to_node(inode_of_parent, inode_of_symlink)?;
+        fs.add_child_to_node(inode_of_parent, name_of_symlink, inode_of_symlink)?;
         Ok(())
     }
 }
@@ -458,15 +458,10 @@ impl crate::FileSystem for FileSystem {
         let children = match inode {
             Some(Node::Directory(DirectoryNode { children, .. })) => children
                 .iter()
-                .filter_map(|inode| Some((*inode, guard.storage.get(*inode)?)))
-                .map(|(inode, node)| DirEntry {
-                    path: {
-                        let mut entry_path = path.to_path_buf();
-                        entry_path.push(node.name());
-
-                        entry_path
-                    },
-                    metadata: Ok(self.numbered(inode, node)),
+                .filter_map(|child| Some((child, guard.storage.get(child.inode)?)))
+                .map(|(child, node)| DirEntry {
+                    path: path.join(&child.name),
+                    metadata: Ok(self.numbered(child.inode, node)),
                 })
                 .collect(),
 
@@ -526,6 +521,33 @@ impl crate::FileSystem for FileSystem {
 
     fn create_symlink(&self, source: &Path, target: &Path) -> Result<()> {
         self.create_symlink(source, target)
+    }
+
+    /// Gives a file one more name, as `ln source target`: both names lead to the same
+    /// bytes, and the file stays until the last of them is removed.
+    fn hard_link(&self, source: &Path, target: &Path) -> Result<()> {
+        let mut fs = self.inner.write().map_err(|_| FsError::Lock)?;
+        let source = fs.canonicalize_without_inode(source)?;
+        let target = fs.canonicalize_without_inode(target)?;
+
+        let parent_of_target = target.parent().ok_or(FsError::AlreadyExists)?;
+        let name = target.file_name().ok_or(FsError::InvalidInput)?.to_owned();
+
+        match (fs.inode_of(&source)?, fs.inode_of_parent(parent_of_target)?) {
+            (InodeResolution::Found(file), InodeResolution::Found(parent)) => {
+                fs.link_file_inode(file, parent, name)
+            }
+            (
+                InodeResolution::Redirect(source_fs, source),
+                InodeResolution::Redirect(target_fs, mut target),
+            ) if Arc::ptr_eq(&source_fs, &target_fs) => {
+                drop(fs);
+                target.push(name);
+                source_fs.hard_link(&source, &target)
+            }
+            // One name here and one in a file system that is mounted here.
+            _ => Err(FsError::Unsupported),
+        }
     }
 
     fn remove_dir(&self, path: &Path) -> Result<()> {
@@ -804,29 +826,54 @@ impl InodeResolution {
 }
 
 impl FileSystemInner {
+    /// Takes one name of a file away. The file itself goes with its last name, or,
+    /// when a program still has it open, with the last handle.
     pub(super) fn unlink_file_inode(
         &mut self,
         inode_of_parent: Inode,
         position: usize,
         inode_of_file: Inode,
     ) -> Result<()> {
-        let remove_storage = match self.storage.get(inode_of_file) {
-            Some(node) => {
-                if let Some(lifecycle) = node.file_lifecycle() {
-                    lifecycle.mark_unlinked();
-                    lifecycle.open_handle_count() == 0
-                } else {
-                    true
-                }
+        let node = self
+            .storage
+            .get(inode_of_file)
+            .ok_or(FsError::EntryNotFound)?;
+        let is_over = match node.file_lifecycle() {
+            Some(lifecycle) => {
+                lifecycle.name_removed();
+                lifecycle.is_over()
             }
-            None => return Err(FsError::EntryNotFound),
+            None => true,
         };
 
-        if remove_storage {
+        if is_over {
             self.storage.remove(inode_of_file);
         }
 
         self.remove_child_from_node(inode_of_parent, position)
+    }
+
+    /// Adds `name` in the folder `inode_of_parent` for a file that has a name already.
+    fn link_file_inode(
+        &mut self,
+        inode_of_file: Inode,
+        inode_of_parent: Inode,
+        name: OsString,
+    ) -> Result<()> {
+        if self.child(inode_of_parent, &name)?.is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        // A folder has one name: a second one could lie in the folder itself.
+        let lifecycle = self
+            .storage
+            .get(inode_of_file)
+            .and_then(Node::file_lifecycle)
+            .ok_or(FsError::PermissionDenied)?
+            .clone();
+
+        self.add_child_to_node(inode_of_parent, name, inode_of_file)?;
+        lifecycle.name_added();
+        Ok(())
     }
 
     /// Renames the child `name_of_from` of `inode_of_from_parent` to
@@ -838,28 +885,22 @@ impl FileSystemInner {
         inode_of_to_parent: Inode,
         name_of_to: OsString,
     ) -> Result<()> {
-        // Find the inode of the dest file if it exists
         let inode_dest =
             self.as_parent_get_position_and_inode_of_file(inode_of_to_parent, &name_of_to)?;
 
-        // Get the child indexes to update in the parent nodes, in
-        // addition to the inode of the directory to update.
-        let (position_of_from, inode) = self
-            .as_parent_get_position_and_inode(inode_of_from_parent, name_of_from)?
-            .ok_or(FsError::EntryNotFound)?;
-
-        let inode = match inode {
-            InodeResolution::Found(a) => a,
-            InodeResolution::Redirect(..) => {
-                return Err(FsError::InvalidInput);
-            }
+        let inode = match self
+            .child(inode_of_from_parent, name_of_from)?
+            .ok_or(FsError::EntryNotFound)?
+        {
+            (_, Node::ArcDirectory(_)) => return Err(FsError::EntryNotFound),
+            (_, node) => node.inode(),
         };
 
         if let Some((position, inode_of_file)) = inode_dest {
             // Unlink the replaced file, keeping its storage alive
             // while handles to it are still open.
             match inode_of_file {
-                // Renaming a file onto itself does nothing.
+                // Two names of one file, or one name onto itself: as on Linux both stay.
                 InodeResolution::Found(inode_of_file) if inode_of_file == inode => {
                     return Ok(());
                 }
@@ -872,30 +913,19 @@ impl FileSystemInner {
             }
         }
 
-        // Update the file name.
-        self.update_node_name(inode, name_of_to)?;
+        // Looked up only now: the place of the name moves when the replaced file
+        // stood before it in the same folder.
+        let position = self
+            .child(inode_of_from_parent, name_of_from)?
+            .map(|(position, _)| position)
+            .ok_or(FsError::EntryNotFound)?;
 
-        // The parents are different. Let's update them.
-        if inode_of_from_parent != inode_of_to_parent {
-            // Remove the file from its parent, and update the
-            // modified time.
-            self.remove_child_from_node(inode_of_from_parent, position_of_from)?;
-
-            // Add the file to its new parent, and update the modified
-            // time.
-            self.add_child_to_node(inode_of_to_parent, inode)?;
+        if inode_of_from_parent == inode_of_to_parent {
+            self.rename_child_of_node(inode_of_from_parent, position, name_of_to)
+        } else {
+            self.remove_child_from_node(inode_of_from_parent, position)?;
+            self.add_child_to_node(inode_of_to_parent, name_of_to, inode)
         }
-        // Otherwise, we need to at least update the modified time of the parent.
-        else {
-            let mut inode = self.storage.get_mut(inode_of_from_parent);
-            match inode.as_mut() {
-                Some(Node::Directory(node)) => node.metadata.modified = time(),
-                Some(Node::ArcDirectory(node)) => node.metadata.modified = time(),
-                _ => return Err(FsError::UnknownError),
-            }
-        }
-
-        Ok(())
     }
 
     /// Get the inode associated to a path if it exists.
@@ -931,8 +961,8 @@ impl FileSystemInner {
             node = match node {
                 Node::Directory(DirectoryNode { children, .. }) => children
                     .iter()
-                    .filter_map(|inode| self.storage.get(*inode))
-                    .find(|node| node.name() == component.as_os_str())
+                    .find(|child| child.name == component.as_os_str())
+                    .and_then(|child| self.storage.get(child.inode))
                     .ok_or(FsError::EntryNotFound)?,
                 Node::ArcDirectory(ArcDirectoryNode {
                     fs, path: fs_path, ..
@@ -971,6 +1001,20 @@ impl FileSystemInner {
         }
     }
 
+    /// The child `name` of the directory `inode_of_parent`: its index and its node.
+    fn child(&self, inode_of_parent: Inode, name: &OsStr) -> Result<Option<(usize, &Node)>> {
+        let Some(Node::Directory(DirectoryNode { children, .. })) =
+            self.storage.get(inode_of_parent)
+        else {
+            return Err(FsError::BaseNotDirectory);
+        };
+        Ok(children
+            .iter()
+            .enumerate()
+            .find(|(_, child)| child.name == name)
+            .and_then(|(position, child)| Some((position, self.storage.get(child.inode)?))))
+    }
+
     /// From the inode of a parent node (so, a directory), returns the
     /// child index of `name_of_directory` along with its inode.
     pub(super) fn as_parent_get_position_and_inode_of_directory(
@@ -979,43 +1023,30 @@ impl FileSystemInner {
         name_of_directory: &OsString,
         directory_must_be_empty: DirectoryMustBeEmpty,
     ) -> Result<(usize, InodeResolution)> {
-        match self.storage.get(inode_of_parent) {
-            Some(Node::Directory(DirectoryNode { children, .. })) => children
-                .iter()
-                .enumerate()
-                .filter_map(|(nth, inode)| self.storage.get(*inode).map(|node| (nth, node)))
-                .find_map(|(nth, node)| match node {
-                    Node::Directory(DirectoryNode {
-                        inode,
-                        name,
-                        children,
-                        ..
-                    }) if name.as_os_str() == name_of_directory => {
-                        if directory_must_be_empty.no() || children.is_empty() {
-                            Some(Ok((nth, InodeResolution::Found(*inode))))
-                        } else {
-                            Some(Err(FsError::DirectoryNotEmpty))
-                        }
-                    }
-                    Node::ArcDirectory(ArcDirectoryNode { name, fs, path, .. })
-                        if name.as_os_str() == name_of_directory =>
-                    {
-                        Some(Ok((0, InodeResolution::Redirect(fs.clone(), path.clone()))))
-                    }
-                    _ => None,
-                })
-                .ok_or(FsError::InvalidInput)
-                .and_then(identity), // flatten
+        if let Some(Node::ArcDirectory(ArcDirectoryNode { fs, path, .. })) =
+            self.storage.get(inode_of_parent)
+        {
+            let path = path.join(name_of_directory);
+            return Ok((0, InodeResolution::Redirect(fs.clone(), path)));
+        }
 
-            Some(Node::ArcDirectory(ArcDirectoryNode {
-                fs, path: fs_path, ..
-            })) => {
-                let mut path = fs_path.clone();
-                path.push(name_of_directory);
-                Ok((0, InodeResolution::Redirect(fs.clone(), path)))
+        match self.child(inode_of_parent, name_of_directory)? {
+            Some((
+                position,
+                Node::Directory(DirectoryNode {
+                    inode, children, ..
+                }),
+            )) => {
+                if directory_must_be_empty.no() || children.is_empty() {
+                    Ok((position, InodeResolution::Found(*inode)))
+                } else {
+                    Err(FsError::DirectoryNotEmpty)
+                }
             }
-
-            _ => Err(FsError::BaseNotDirectory),
+            Some((_, Node::ArcDirectory(ArcDirectoryNode { fs, path, .. }))) => {
+                Ok((0, InodeResolution::Redirect(fs.clone(), path.clone())))
+            }
+            _ => Err(FsError::InvalidInput),
         }
     }
 
@@ -1026,89 +1057,17 @@ impl FileSystemInner {
         inode_of_parent: Inode,
         name_of_file: &OsString,
     ) -> Result<Option<(usize, InodeResolution)>> {
-        match self.storage.get(inode_of_parent) {
-            Some(Node::Directory(DirectoryNode { children, .. })) => children
-                .iter()
-                .enumerate()
-                .filter_map(|(nth, inode)| self.storage.get(*inode).map(|node| (nth, node)))
-                .find_map(|(nth, node)| match node {
-                    Node::File(FileNode { inode, name, .. })
-                    | Node::OffloadedFile(OffloadedFileNode { inode, name, .. })
-                    | Node::ReadOnlyFile(ReadOnlyFileNode { inode, name, .. })
-                    | Node::CustomFile(CustomFileNode { inode, name, .. })
-                    | Node::ArcFile(ArcFileNode { inode, name, .. })
-                    | Node::Symlink(SymlinkNode { inode, name, .. })
-                        if name.as_os_str() == name_of_file =>
-                    {
-                        Some(Some((nth, InodeResolution::Found(*inode))))
-                    }
-                    _ => None,
-                })
-                .or(Some(None))
-                .ok_or(FsError::InvalidInput),
-
-            Some(Node::ArcDirectory(ArcDirectoryNode {
-                fs, path: fs_path, ..
-            })) => {
-                let mut path = fs_path.clone();
-                path.push(name_of_file);
-                Ok(Some((0, InodeResolution::Redirect(fs.clone(), path))))
-            }
-
-            _ => Err(FsError::BaseNotDirectory),
+        if let Some(Node::ArcDirectory(ArcDirectoryNode { fs, path, .. })) =
+            self.storage.get(inode_of_parent)
+        {
+            let path = path.join(name_of_file);
+            return Ok(Some((0, InodeResolution::Redirect(fs.clone(), path))));
         }
-    }
 
-    /// From the inode of a parent node (so, a directory), returns the
-    /// child index of `name_of` along with its inode, whatever the
-    /// type of inode is (directory or file).
-    fn as_parent_get_position_and_inode(
-        &self,
-        inode_of_parent: Inode,
-        name_of: &OsString,
-    ) -> Result<Option<(usize, InodeResolution)>> {
-        match self.storage.get(inode_of_parent) {
-            Some(Node::Directory(DirectoryNode { children, .. })) => children
-                .iter()
-                .enumerate()
-                .filter_map(|(nth, inode)| self.storage.get(*inode).map(|node| (nth, node)))
-                .find_map(|(nth, node)| match node {
-                    Node::File(FileNode { inode, name, .. })
-                    | Node::OffloadedFile(OffloadedFileNode { inode, name, .. })
-                    | Node::Directory(DirectoryNode { inode, name, .. })
-                    | Node::ReadOnlyFile(ReadOnlyFileNode { inode, name, .. })
-                    | Node::CustomFile(CustomFileNode { inode, name, .. })
-                    | Node::ArcFile(ArcFileNode { inode, name, .. })
-                    | Node::Symlink(SymlinkNode { inode, name, .. })
-                        if name.as_os_str() == name_of =>
-                    {
-                        Some(Some((nth, InodeResolution::Found(*inode))))
-                    }
-                    _ => None,
-                })
-                .or(Some(None))
-                .ok_or(FsError::InvalidInput),
-
-            Some(Node::ArcDirectory(ArcDirectoryNode {
-                fs, path: fs_path, ..
-            })) => {
-                let mut path = fs_path.clone();
-                path.push(name_of);
-                Ok(Some((0, InodeResolution::Redirect(fs.clone(), path))))
-            }
-
-            _ => Err(FsError::BaseNotDirectory),
-        }
-    }
-
-    /// Set a new name for the node represented by `inode`.
-    pub(super) fn update_node_name(&mut self, inode: Inode, new_name: OsString) -> Result<()> {
-        let node = self.storage.get_mut(inode).ok_or(FsError::UnknownError)?;
-
-        // as on Linux, a new name is no change of the file: `mv` keeps its time
-        node.set_name(new_name);
-
-        Ok(())
+        Ok(match self.child(inode_of_parent, name_of_file)? {
+            None | Some((_, Node::Directory(_) | Node::ArcDirectory(_))) => None,
+            Some((position, node)) => Some((position, InodeResolution::Found(node.inode()))),
+        })
     }
 
     /// Add a child to a directory node represented by `inode`.
@@ -1118,14 +1077,22 @@ impl FileSystemInner {
     /// # Safety
     ///
     /// `inode` must represents an existing directory.
-    pub(super) fn add_child_to_node(&mut self, inode: Inode, new_child: Inode) -> Result<()> {
+    pub(super) fn add_child_to_node(
+        &mut self,
+        inode: Inode,
+        name: OsString,
+        new_child: Inode,
+    ) -> Result<()> {
         match self.storage.get_mut(inode) {
             Some(Node::Directory(DirectoryNode {
                 children,
                 metadata: Metadata { modified, .. },
                 ..
             })) => {
-                children.push(new_child);
+                children.push(Child {
+                    name,
+                    inode: new_child,
+                });
                 *modified = time();
 
                 Ok(())
@@ -1150,6 +1117,31 @@ impl FileSystemInner {
                 ..
             })) => {
                 children.remove(position);
+                *modified = time();
+
+                Ok(())
+            }
+            _ => Err(FsError::UnknownError),
+        }
+    }
+
+    /// Gives the child at position `position` of a directory node another name.
+    ///
+    /// This function also updates the modified time of the directory, and not that of
+    /// the file: as on Linux, `mv` keeps the time of what it renames.
+    fn rename_child_of_node(
+        &mut self,
+        inode: Inode,
+        position: usize,
+        new_name: OsString,
+    ) -> Result<()> {
+        match self.storage.get_mut(inode) {
+            Some(Node::Directory(DirectoryNode {
+                children,
+                metadata: Metadata { modified, .. },
+                ..
+            })) => {
+                children[position].name = new_name;
                 *modified = time();
 
                 Ok(())
@@ -1227,12 +1219,12 @@ impl fmt::Debug for FileSystemInner {
         )?;
 
         fn debug(
-            nodes: Vec<&Node>,
+            nodes: Vec<(&OsStr, &Node)>,
             slf: &FileSystemInner,
             formatter: &mut fmt::Formatter<'_>,
             indentation: usize,
         ) -> fmt::Result {
-            for node in nodes {
+            for (name, node) in nodes {
                 writeln!(
                     formatter,
                     "{inode:<8}    {ty:<4}   {indentation_symbol:indentation_width$}{name}",
@@ -1247,7 +1239,7 @@ impl fmt::Debug for FileSystemInner {
                         Node::Directory { .. } => "dir",
                         Node::ArcDirectory { .. } => "arc-dir",
                     },
-                    name = node.name().to_string_lossy(),
+                    name = name.to_string_lossy(),
                     indentation_symbol = " ",
                     indentation_width = indentation * 2 + 1,
                 )?;
@@ -1256,7 +1248,9 @@ impl fmt::Debug for FileSystemInner {
                     debug(
                         children
                             .iter()
-                            .filter_map(|inode| slf.storage.get(*inode))
+                            .filter_map(|child| {
+                                Some((child.name.as_os_str(), slf.storage.get(child.inode)?))
+                            })
                             .collect(),
                         slf,
                         formatter,
@@ -1269,7 +1263,7 @@ impl fmt::Debug for FileSystemInner {
         }
 
         debug(
-            vec![self.storage.get(ROOT_INODE).unwrap()],
+            vec![(OsStr::new("/"), self.storage.get(ROOT_INODE).unwrap())],
             self,
             formatter,
             0,
@@ -1291,7 +1285,6 @@ impl Default for FileSystemInner {
         let mut slab = Slab::new();
         slab.insert(Node::Directory(DirectoryNode {
             inode: ROOT_INODE,
-            name: OsString::from("/"),
             children: Vec::new(),
             metadata: Metadata {
                 ft: FileType {
@@ -1392,10 +1385,9 @@ mod test_filesystem {
                 fs_inner.storage.get(ROOT_INODE),
                 Some(Node::Directory(DirectoryNode {
                     inode: ROOT_INODE,
-                    name,
                     children,
                     ..
-                })) if name == "/" && children.is_empty(),
+                })) if children.is_empty(),
             ),
             "storage has a well-defined root",
         );
@@ -1425,10 +1417,9 @@ mod test_filesystem {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[1]
+                    })) if holds(children, &[("foo", 1)])
                 ),
                 "the root is updated and well-defined",
             );
@@ -1437,10 +1428,9 @@ mod test_filesystem {
                     fs_inner.storage.get(1),
                     Some(Node::Directory(DirectoryNode {
                         inode: 1,
-                        name,
                         children,
                         ..
-                    })) if name == "foo" && children.is_empty(),
+                    })) if children.is_empty(),
                 ),
                 "the new directory is well-defined",
             );
@@ -1464,10 +1454,9 @@ mod test_filesystem {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[1]
+                    })) if holds(children, &[("foo", 1)])
                 ),
                 "the root is updated again and well-defined",
             );
@@ -1476,10 +1465,9 @@ mod test_filesystem {
                     fs_inner.storage.get(1),
                     Some(Node::Directory(DirectoryNode {
                         inode: 1,
-                        name,
                         children,
                         ..
-                    })) if name == "foo" && children == &[2]
+                    })) if holds(children, &[("bar", 2)])
                 ),
                 "the new directory is updated and well-defined",
             );
@@ -1488,10 +1476,9 @@ mod test_filesystem {
                     fs_inner.storage.get(2),
                     Some(Node::Directory(DirectoryNode {
                         inode: 2,
-                        name,
                         children,
                         ..
-                    })) if name == "bar" && children.is_empty()
+                    })) if children.is_empty()
                 ),
                 "the new directory is well-defined",
             );
@@ -1614,10 +1601,9 @@ mod test_filesystem {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[1, 3, 6]
+                    })) if holds(children, &[("foo", 1), ("bar", 3), ("mnt", 6)])
                 ),
                 "`/` contains `foo` and `bar` and `mnt`",
             );
@@ -1626,10 +1612,9 @@ mod test_filesystem {
                     fs_inner.storage.get(1),
                     Some(Node::Directory(DirectoryNode {
                         inode: 1,
-                        name,
                         children,
                         ..
-                    })) if name == "foo" && children == &[2]
+                    })) if holds(children, &[("qux", 2)])
                 ),
                 "`foo` contains `qux`",
             );
@@ -1638,10 +1623,9 @@ mod test_filesystem {
                     fs_inner.storage.get(2),
                     Some(Node::Directory(DirectoryNode {
                         inode: 2,
-                        name,
                         children,
                         ..
-                    })) if name == "qux" && children.is_empty()
+                    })) if children.is_empty()
                 ),
                 "`qux` is empty",
             );
@@ -1650,32 +1634,23 @@ mod test_filesystem {
                     fs_inner.storage.get(3),
                     Some(Node::Directory(DirectoryNode {
                         inode: 3,
-                        name,
                         children,
                         ..
-                    })) if name == "bar" && children == &[4, 5]
+                    })) if holds(children, &[("hello1.txt", 4), ("hello2.txt", 5)])
                 ),
                 "`bar` is contains `hello.txt`",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(4),
-                    Some(Node::File(FileNode {
-                        inode: 4,
-                        name,
-                        ..
-                    })) if name == "hello1.txt"
+                    Some(Node::File(FileNode { inode: 4, .. }))
                 ),
                 "`hello1.txt` exists",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(5),
-                    Some(Node::File(FileNode {
-                        inode: 5,
-                        name,
-                        ..
-                    })) if name == "hello2.txt"
+                    Some(Node::File(FileNode { inode: 5, .. }))
                 ),
                 "`hello2.txt` exists",
             );
@@ -1727,10 +1702,9 @@ mod test_filesystem {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[3, 6]
+                    })) if holds(children, &[("bar", 3), ("mnt", 6)])
                 ),
                 "`/` contains `bar` and `mnt`",
             );
@@ -1739,10 +1713,9 @@ mod test_filesystem {
                     fs_inner.storage.get(1),
                     Some(Node::Directory(DirectoryNode {
                         inode: 1,
-                        name,
                         children,
                         ..
-                    })) if name == "baz" && children == &[2, 5]
+                    })) if holds(children, &[("qux", 2), ("world2.txt", 5)])
                 ),
                 "`foo` has been renamed to `baz` and contains `qux` and `world2.txt`",
             );
@@ -1751,10 +1724,9 @@ mod test_filesystem {
                     fs_inner.storage.get(2),
                     Some(Node::Directory(DirectoryNode {
                         inode: 2,
-                        name,
                         children,
                         ..
-                    })) if name == "qux" && children.is_empty()
+                    })) if children.is_empty()
                 ),
                 "`qux` is empty",
             );
@@ -1763,32 +1735,23 @@ mod test_filesystem {
                     fs_inner.storage.get(3),
                     Some(Node::Directory(DirectoryNode {
                         inode: 3,
-                        name,
                         children,
                         ..
-                    })) if name == "bar" && children == &[4, 1]
+                    })) if holds(children, &[("world1.txt", 4), ("baz", 1)])
                 ),
                 "`bar` contains `bar` (ex `foo`)  and `world1.txt` (ex `hello1`)",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(4),
-                    Some(Node::File(FileNode {
-                        inode: 4,
-                        name,
-                        ..
-                    })) if name == "world1.txt"
+                    Some(Node::File(FileNode { inode: 4, .. }))
                 ),
                 "`hello1.txt` has been renamed to `world1.txt`",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(5),
-                    Some(Node::File(FileNode {
-                        inode: 5,
-                        name,
-                        ..
-                    })) if name == "world2.txt"
+                    Some(Node::File(FileNode { inode: 5, .. }))
                 ),
                 "`hello2.txt` has been renamed to `world2.txt`",
             );
@@ -1992,21 +1955,16 @@ mod test_filesystem {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children == &[1]
+                    })) if holds(children, &[("foo.txt", 1)])
                 ),
                 "`/` contains `foo.txt`",
             );
             assert!(
                 matches!(
                     fs_inner.storage.get(1),
-                    Some(Node::File(FileNode {
-                        inode: 1,
-                        name,
-                        ..
-                    })) if name == "foo.txt"
+                    Some(Node::File(FileNode { inode: 1, .. }))
                 ),
                 "`foo.txt` exists and is a file",
             );
@@ -2031,10 +1989,9 @@ mod test_filesystem {
                     fs_inner.storage.get(ROOT_INODE),
                     Some(Node::Directory(DirectoryNode {
                         inode: ROOT_INODE,
-                        name,
                         children,
                         ..
-                    })) if name == "/" && children.is_empty()
+                    })) if children.is_empty()
                 ),
                 "`/` is empty",
             );
