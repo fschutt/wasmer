@@ -29,14 +29,20 @@ impl FileSystemCache {
     }
 
     fn path(&self, key: ModuleHash, deterministic_id: &str, artifact_format: &str) -> PathBuf {
-        let artifact_version = wasmer_types::MetadataHeader::CURRENT_VERSION;
         self.cache_dir
-            .join(format!(
-                "{deterministic_id}-{artifact_format}-v{artifact_version}"
-            ))
-            .join(key.to_string())
-            .with_extension("bin")
+            .join(file_of(key, deterministic_id, artifact_format))
     }
+}
+
+/// Where a module stands below a folder of compiled code: one folder for each engine, in it one file
+/// for each module.
+pub(super) fn file_of(key: ModuleHash, deterministic_id: &str, artifact_format: &str) -> PathBuf {
+    let artifact_version = wasmer_types::MetadataHeader::CURRENT_VERSION;
+    PathBuf::from(format!(
+        "{deterministic_id}-{artifact_format}-v{artifact_version}"
+    ))
+    .join(key.to_string())
+    .with_extension("bin")
 }
 
 /// Loads a module from the filesystem cache.

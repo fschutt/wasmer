@@ -66,6 +66,8 @@ use super::handed_folder::HandedFolder;
 #[cfg(target_os = "linux")]
 use super::last_filter::LastFilter;
 use super::{CliPackageSource, ExecutableTarget};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use wasmer_wasix::runtime::module_cache::HandedCache;
 
 /// A directory of `--volume-ro` as a mount that only reads.
 fn read_only_mount(MappedDirectory { host, guest }: &MappedDirectory) -> Result<MountedDirectory> {
@@ -215,6 +217,20 @@ pub struct Wasi {
     )]
     pub(crate) folders: Vec<HandedFolder>,
 
+    /// Take compiled code only from this folder, which the program that starts this one has opened, and only read there.
+    ///
+    /// HANDLE is the number of the open folder. It is the folder `compiled` in the cache of another run of this program, with
+    /// the same options of the compiler. A module without code there is compiled at each start.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[clap(
+        long = "compiled",
+        value_name = "HANDLE",
+        require_equals = true,
+        conflicts_with = "disable_cache",
+        value_parser = |number: &str| super::handed::handed(number).map(Arc::new)
+    )]
+    pub(crate) compiled: Option<Arc<std::os::fd::OwnedFd>>,
+
     // Legacy option
     #[clap(long = "dir", group = "wasi", hide = true)]
     pub(crate) pre_opened_directories: Vec<PathBuf>,
@@ -257,7 +273,7 @@ pub struct Wasi {
     #[clap(long = "gid", name = "GID")]
     pub(crate) gid: Option<u32>,
 
-    /// List of other containers this module depends on
+    /// List of other containers this module depends on. `handle:6` is the open file of a package, as for the program itself
     #[clap(long = "use", name = "USE")]
     pub(crate) uses: Vec<String>,
 
@@ -903,10 +919,7 @@ impl Wasi {
         let registry = self.prepare_source(env, client, preferred_webc_version)?;
 
         if !self.disable_cache && !compiler_debug_dir_used {
-            let cache_dir = env.cache_dir().join("compiled");
-            let module_cache = wasmer_wasix::runtime::module_cache::in_memory()
-                .with_fallback(FileSystemCache::new(cache_dir, tokio_task_manager));
-            rt.set_module_cache(module_cache);
+            self.set_module_cache(&mut rt, env, tokio_task_manager)?;
         }
 
         rt.set_package_loader(package_loader)
@@ -914,6 +927,38 @@ impl Wasi {
             .set_engine(engine);
 
         Ok(rt)
+    }
+
+    /// Where the features that a module needs are remembered. With `--compiled` they are found again at each start, because the
+    /// program that starts this one keeps the folders then.
+    pub(super) fn features_dir<'a>(&self, env: &'a WasmerEnv) -> Option<&'a Path> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.compiled.is_some() {
+            return None;
+        }
+        Some(env.cache_dir())
+    }
+
+    /// Compiled modules stay in memory, and the first time they come from the folder of `--compiled` or from the cache folder.
+    fn set_module_cache(
+        &self,
+        rt: &mut PluggableRuntime,
+        env: &WasmerEnv,
+        tasks: Arc<TokioTaskManager>,
+    ) -> Result<()> {
+        let memory = wasmer_wasix::runtime::module_cache::in_memory();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(folder) = &self.compiled {
+            let handed = folder
+                .try_clone()
+                .and_then(|folder| HandedCache::new(folder, tasks))
+                .context("--compiled")?;
+            rt.set_module_cache(memory.with_fallback(handed));
+            return Ok(());
+        }
+        let folder = env.cache_dir().join("compiled");
+        rt.set_module_cache(memory.with_fallback(FileSystemCache::new(folder, tasks)));
+        Ok(())
     }
 
     /// Helper function for instantiating a module with Wasi imports for the `Run` command.

@@ -36,6 +36,12 @@ mod hashed_module;
 mod fallback;
 #[cfg(feature = "sys-thread")]
 mod filesystem;
+#[cfg(all(
+    feature = "sys-thread",
+    feature = "host-fs",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod handed;
 pub mod progress;
 mod shared;
 mod thread_local;
@@ -52,6 +58,12 @@ use wasmer_types::ModuleHash;
 
 #[cfg(feature = "sys-thread")]
 pub use self::filesystem::FileSystemCache;
+#[cfg(all(
+    feature = "sys-thread",
+    feature = "host-fs",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use self::handed::HandedCache;
 
 /// Get a [`ModuleCache`] which should be good enough for most in-memory use
 /// cases.

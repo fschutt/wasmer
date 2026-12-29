@@ -154,6 +154,17 @@ impl FileSystem {
         Ok(path)
     }
 
+    /// The file at `path`, open for reading, as a file of the host.
+    pub fn open_host_file(&self, path: &Path) -> io::Result<fs::File> {
+        #[cfg(unix)]
+        let flags = libc::O_RDONLY;
+        #[cfg(not(unix))]
+        let flags = 0;
+        let path = self.relative(path)?;
+        self.volume
+            .open(&path, fs::OpenOptions::new().read(true), flags, 0)
+    }
+
     /// Opens the file or folder at `path` for a change of its mode or its times. The change then goes to what was opened,
     /// whatever has the path by now.
     #[cfg(unix)]
