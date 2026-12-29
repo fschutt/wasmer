@@ -61,6 +61,8 @@ use crate::{
     },
 };
 
+#[cfg(target_os = "linux")]
+use super::last_filter::LastFilter;
 use super::{CliPackageSource, ExecutableTarget};
 
 /// Ends the guest when the folder of its job is gone: a server would wait for ever for a job that was killed.
@@ -327,6 +329,19 @@ pub struct Wasi {
         value_parser = import_list
     )]
     pub imports: Option<AllowedImports>,
+
+    /// One more filter of system calls, which this program sets for itself before it reads the module.
+    ///
+    /// HANDLE is the number of an open handle of the filter: seccomp instructions of 8 bytes each, in the byte order of this
+    /// machine. It can only take calls away. The process has the flag "no new privileges" already.
+    #[cfg(target_os = "linux")]
+    #[clap(
+        long = "last-filter",
+        value_name = "HANDLE",
+        require_equals = true,
+        value_parser = LastFilter::from_handle
+    )]
+    pub last_filter: Option<LastFilter>,
 
     /// Disables the TTY bridge
     #[clap(long = "no-tty")]

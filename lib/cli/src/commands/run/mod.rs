@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod handed;
+#[cfg(target_os = "linux")]
+mod last_filter;
 mod package_source;
 mod runtime;
 mod target;
@@ -211,6 +213,12 @@ impl Run {
         };
 
         let _guard = handle.enter();
+
+        // What follows reads the module, and that is the first file of a stranger.
+        #[cfg(target_os = "linux")]
+        if let Some(filter) = &self.wasi.last_filter {
+            filter.set().context("--last-filter")?;
+        }
 
         // Get the input file path
         let mut wasm_bytes: Option<Vec<u8>> = None;
